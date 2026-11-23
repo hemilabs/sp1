@@ -129,7 +129,7 @@ fn cases(max_pending: u32) -> Vec<(u32, bool, usize)> {
     let mut v = Vec::new();
     for pending in 0..max_pending {
         for (k, &bits) in [1usize, 5, 8, 12, 16].iter().enumerate() {
-            v.push((pending, (pending + k as u32) % 2 == 0, bits));
+            v.push((pending, (pending + k as u32).is_multiple_of(2), bits));
         }
     }
     v
@@ -260,7 +260,7 @@ mod deterministic {
     }
 }
 
-/// Grind timings (`--ignored --nocapture`): best of 20 device grinds per (challenger, bits), first
+/// Grind timings (`--ignored --nocapture`, to stderr): best of 20 device grinds per (challenger, bits), first
 /// wins, or the deterministic mode with `--features deterministic-grind` and
 /// `SP1_METAL_DETERMINISTIC_GRIND=1`.
 #[test]
@@ -280,7 +280,7 @@ fn measure_grind() {
                 mf32_grind(&mut m, bits, u64::MAX, &t);
                 best_m = best_m.min(s.elapsed().as_secs_f64());
             }
-            println!(
+            eprintln!(
                 "bits {bits}: duplex KB {:.3} ms, multi-field32 {:.3} ms (best of 20, mode {})",
                 best_d * 1e3,
                 best_m * 1e3,
