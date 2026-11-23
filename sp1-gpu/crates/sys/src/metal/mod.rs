@@ -23,3 +23,6 @@ pub const METAL_MACOS_MIN: &str = env!("SP1_METAL_MACOS_MIN");
 pub fn buildinfo_value(key: &str) -> Option<&'static str> {
     METALLIB_BUILDINFO.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
 }
+
+/// The getter -> pipeline table (H2).
+pub mod kernels;
