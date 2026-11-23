@@ -2,30 +2,38 @@
 //! section 3.5).
 //!
 //! A CUDA stream becomes a [`Stream`]: a command queue, one open command buffer with at most one
-//! open encoder, and a **timeline** `MTLSharedEvent`. The k-th command buffer the stream commits
-//! signals value k on its timeline as its last command, so "all work submitted so far is done"
-//! is `timeline >= committed`, which is what `query`, `synchronize`, events and host callbacks
-//! test.
+//! open encoder, a **timeline** `MTLSharedEvent` and an **order** `MTLEvent`. The k-th command
+//! buffer the stream commits signals value k on its timeline and then value k on its order event,
+//! as its last two commands. So "all work submitted so far is done" is `timeline >= committed`,
+//! which is what `query`, `synchronize`, events and host callbacks test from the CPU, and GPU
+//! waits use the order event, which is much cheaper to wait for on the GPU (the H1b note).
 //!
-//! - **Order inside a stream.** Each new command buffer starts by waiting for the timeline value
-//!   of the one before it (`StreamConfig::order_command_buffers`), and each encoder after the
-//!   first in a command buffer waits for a fence the previous one updated
+//! - **Order inside a stream.** Each new command buffer starts by waiting for the order value of
+//!   the one before it (`StreamConfig::order_command_buffers`), and each encoder after the first
+//!   in a command buffer waits for a fence the previous one updated
 //!   (`StreamConfig::fence_encoders`). Kernels reach memory through `gpuAddress` only, which
 //!   Metal's hazard tracking does not see, so this order is stated explicitly instead of being
-//!   left to the queue. The H1b note has the measurements.
+//!   left to the queue. Because the timeline signal comes before the order signal, the timeline
+//!   only grows.
 //! - **Cross-stream waits** (`cuda_stream_wait_event`, needed from day one: every task joins a
 //!   main and an auxiliary H2D stream with events, `cuda/src/task.rs:544-614`) encode a wait for
-//!   the recording stream's timeline in the waiter's open command buffer. Recording always
+//!   the recording stream's order event in the waiter's open command buffer. Recording always
 //!   commits, so every value a command buffer waits for belongs to a command buffer that is
 //!   already committed: no wait can deadlock, with one queue per stream or one shared queue.
 //! - **Host callbacks** (`cuda_launch_host_function`) commit the open work and hand the callback
 //!   to the stream's callback thread. The thread waits for the timeline, runs the callback, then
 //!   signals the stream's **host gate** event. The next command buffer of the stream waits for
 //!   the gate, so later work starts only after the callback has returned, as on CUDA. Callbacks
-//!   run in launch order, one at a time per stream.
-//! - **Errors.** A command buffer that ends in `MTLCommandBufferStatusError` makes the stream's
-//!   error sticky (every later call on the stream returns it) and sets the timeline from the CPU
-//!   to the last committed value, so that other streams and callbacks waiting for it do not hang.
+//!   run in launch order, one at a time per stream. The thread exits after a second without
+//!   callbacks and is spawned again by the next one.
+//! - **Errors** are sticky for the whole process, as a device fault is for a CUDA context. A
+//!   command buffer that ends in `MTLCommandBufferStatusError` makes its stream's error sticky
+//!   and sets the device error, which every later call on every stream returns
+//!   ([`device_error`]). Nothing on the CPU waits forever for a failed command buffer: host waits
+//!   look for failures every 20 ms. The timeline is never set from the CPU, so
+//!   [`Stream::completed_value`] only ever reports work the GPU finished; command buffers that
+//!   wait for a failed one stay blocked on the GPU, and never run on inputs that were not
+//!   produced.
 //!
 //! [`Stream::encode_compute`] and [`Stream::encode_blit`] are the entry points for launches and
 //! copies (H1c); [`add_queue_hook`] and [`add_commit_hook`] let the residency layer (H1e) attach
@@ -33,8 +41,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::time::Duration;
 
 use metal::foreign_types::{ForeignType, ForeignTypeRef};
 use metal::objc::rc::autoreleasepool;
@@ -89,7 +99,7 @@ impl QueueMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamConfig {
     pub queue: QueueMode,
-    /// Each command buffer waits for the timeline value of the one committed before it.
+    /// Each command buffer waits for the order value of the one committed before it.
     pub order_command_buffers: bool,
     /// Each encoder after the first in a command buffer waits for a fence the previous one
     /// updated.
@@ -109,12 +119,20 @@ pub type CommitHook = fn(&CommandBufferRef);
 
 static QUEUE_HOOKS: RwLock<Vec<QueueHook>> = RwLock::new(Vec::new());
 static COMMIT_HOOKS: RwLock<Vec<CommitHook>> = RwLock::new(Vec::new());
+static SHARED_QUEUE: OnceLock<CommandQueue> = OnceLock::new();
 
 /// Registers `hook` for every command queue: the live ones now, and every later one when it is
-/// created.
+/// created. A stream created concurrently gets the hook exactly once either way: creation holds
+/// the hook list from the moment its queue exists until the stream is registered. A hook must
+/// not create streams or add hooks.
 pub fn add_queue_hook(hook: QueueHook) {
-    QUEUE_HOOKS.write().unwrap_or_else(|e| e.into_inner()).push(hook);
+    let mut hooks = QUEUE_HOOKS.write().unwrap_or_else(|e| e.into_inner());
+    hooks.push(hook);
     let mut seen: Vec<*mut metal::MTLCommandQueue> = Vec::new();
+    if let Some(queue) = SHARED_QUEUE.get() {
+        seen.push(queue.as_ptr());
+        hook(queue);
+    }
     for stream in live_streams() {
         let queue = stream.queue.as_ptr();
         if !seen.contains(&queue) {
@@ -129,25 +147,57 @@ pub fn add_commit_hook(hook: CommitHook) {
     COMMIT_HOOKS.write().unwrap_or_else(|e| e.into_inner()).push(hook);
 }
 
-fn shared_queue() -> &'static CommandQueue {
-    static QUEUE: OnceLock<CommandQueue> = OnceLock::new();
-    QUEUE.get_or_init(|| {
+fn shared_queue(hooks: &[QueueHook]) -> &'static CommandQueue {
+    SHARED_QUEUE.get_or_init(|| {
         let queue = autoreleasepool(|| device().new_command_queue());
         queue.set_label("sp1-gpu shared");
-        run_queue_hooks(&queue);
+        hooks.iter().for_each(|hook| hook(&queue));
         queue
     })
-}
-
-fn run_queue_hooks(queue: &CommandQueueRef) {
-    for hook in QUEUE_HOOKS.read().unwrap_or_else(|e| e.into_inner()).iter() {
-        hook(queue);
-    }
 }
 
 /// How long a host wait sleeps in `waitUntilSignaledValue:timeoutMS:` before it looks for a
 /// failed command buffer.
 const WAIT_SLICE_MS: u64 = 20;
+
+/// How long a callback thread waits for a callback before it exits.
+const CALLBACK_THREAD_IDLE: Duration = Duration::from_secs(1);
+
+/// A sticky error. Its message is a `'static` C string (see `status`), so it may cross threads.
+#[derive(Clone, Copy)]
+struct Sticky(CudaRustError);
+// SAFETY: the message pointer of a sticky error is a leaked or static C string, never freed.
+unsafe impl Send for Sticky {}
+
+static DEVICE_FAILED: AtomicBool = AtomicBool::new(false);
+static DEVICE_ERROR: Mutex<Option<Sticky>> = Mutex::new(None);
+
+/// The process-wide sticky error: the first command buffer failure of any stream, as a device
+/// fault poisons a CUDA context. Once it is set, every stream call returns it, and memory freed
+/// "on a stream" must not be reused (H1a), since the GPU may never reach the free's value.
+pub fn device_error() -> Option<CudaRustError> {
+    if !DEVICE_FAILED.load(Ordering::Acquire) {
+        return None;
+    }
+    DEVICE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).map(|Sticky(e)| e)
+}
+
+fn set_device_error(error: CudaRustError) {
+    let mut slot = DEVICE_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(Sticky(error));
+        DEVICE_FAILED.store(true, Ordering::Release);
+    }
+}
+
+/// Clears the process-wide error so that one test binary can check several failures in a row.
+/// The failed streams keep their own error. Not for production use: CUDA has no equivalent short
+/// of resetting the device.
+#[doc(hidden)]
+pub fn clear_device_error() {
+    *DEVICE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    DEVICE_FAILED.store(false, Ordering::Release);
+}
 
 /// The open encoder of the open command buffer.
 enum Encoder {
@@ -167,16 +217,66 @@ struct Open {
 struct InFlight {
     value: u64,
     cb: CommandBuffer,
-    /// Committed by [`Stream::fail_next_command_buffer`]: without its timeline signal, and
-    /// treated as failed once it completes.
+    /// Committed by [`Stream::fail_next_command_buffer`]: treated as failed once it completes.
     injected: bool,
 }
 
-/// A sticky error. Its message is a `'static` C string (see `status`), so it may cross threads.
-#[derive(Clone, Copy)]
-struct Sticky(CudaRustError);
-// SAFETY: the message pointer of a sticky error is a leaked or static C string, never freed.
-unsafe impl Send for Sticky {}
+/// Drops completed command buffers from the front of `in_flight`; a failed one sets `error` and
+/// the device error.
+fn retire(id: u64, in_flight: &mut VecDeque<InFlight>, error: &mut Option<Sticky>) {
+    while let Some(front) = in_flight.front() {
+        match front.cb.status() {
+            MTLCommandBufferStatus::Completed if !front.injected => {
+                in_flight.pop_front();
+            }
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => {
+                let failed = in_flight.pop_front().unwrap();
+                if error.is_none() {
+                    let reason = if failed.injected {
+                        "injected failure (fail_next_command_buffer)".into()
+                    } else {
+                        command_buffer_error(&failed.cb)
+                    };
+                    let e = status::error_owned(format!(
+                        "sp1-gpu (Metal): stream {id} command buffer {} failed: {reason}",
+                        failed.value
+                    ));
+                    *error = Some(Sticky(e));
+                    set_device_error(e);
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+/// The in-flight command buffers of a stream that was dropped before they completed, so that a
+/// failure among them still becomes the device error.
+struct Orphan {
+    id: u64,
+    in_flight: VecDeque<InFlight>,
+    error: Option<Sticky>,
+}
+
+static ORPHANS: Mutex<Vec<Orphan>> = Mutex::new(Vec::new());
+
+fn poll_orphans() {
+    let mut orphans = ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
+    for o in orphans.iter_mut() {
+        retire(o.id, &mut o.in_flight, &mut o.error);
+    }
+    // After a failure, nothing more is learned from them (and what waits for it never runs).
+    let failed = device_error().is_some();
+    orphans.retain(|o| !failed && o.error.is_none() && !o.in_flight.is_empty());
+}
+
+/// Looks for failed command buffers on every stream, live or dropped.
+fn poll_all() {
+    for stream in live_streams() {
+        let _ = stream.poll();
+    }
+    poll_orphans();
+}
 
 struct State {
     open: Option<Open>,
@@ -189,10 +289,15 @@ struct State {
     /// The next command buffer must wait for the host gate to reach `callbacks`.
     gate_pending: bool,
     error: Option<Sticky>,
+    /// Streams this one waited for since its last synchronize, with the highest value waited
+    /// for: their failures are looked for before this stream reports its own work done.
+    deps: Vec<(Weak<Stream>, u64)>,
 }
 
-/// A host callback waiting for its stream.
+/// A host callback waiting for its stream. It holds the stream, so a stream dropped with
+/// callbacks pending lives until they have run.
 struct HostJob {
+    stream: Arc<Stream>,
     /// The timeline value the callback waits for.
     value: u64,
     /// The host gate value it signals once it has run.
@@ -203,17 +308,25 @@ struct HostJob {
 // SAFETY: CUDA hands `data` to the callback on a driver thread too; the caller owns its safety.
 unsafe impl Send for HostJob {}
 
+/// How [`Stream::fail_next_command_buffer`] ends the next command buffer.
+const FAIL_NONE: u8 = 0;
+const FAIL_WITHOUT_SIGNALS: u8 = 1;
+const FAIL_AFTER_SIGNALS: u8 = 2;
+
 /// One CUDA stream. See the module documentation.
 pub struct Stream {
     id: u64,
     config: StreamConfig,
     queue: CommandQueue,
     timeline: SharedEvent,
+    order: metal::Event,
     host_gate: SharedEvent,
     fence: Fence,
     state: Mutex<State>,
     callbacks: Mutex<Option<mpsc::Sender<HostJob>>>,
-    fail_next: AtomicBool,
+    fail_next: AtomicU8,
+    /// Set once `state.error` is: read by the callback thread without the lock.
+    failed: AtomicBool,
 }
 
 /// The open compute encoder of a stream, for [`Stream::encode_compute`].
@@ -242,26 +355,30 @@ impl Stream {
     /// A new stream.
     pub fn new(config: StreamConfig) -> Arc<Self> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let (queue, timeline, host_gate, fence) = autoreleasepool(|| {
+        // Held until the stream is registered: see `add_queue_hook`.
+        let hooks = QUEUE_HOOKS.read().unwrap_or_else(|e| e.into_inner());
+        let (queue, timeline, order, host_gate, fence) = autoreleasepool(|| {
             let queue = match config.queue {
                 QueueMode::PerStream => {
                     let queue = device().new_command_queue();
                     queue.set_label(&format!("sp1-gpu stream {id}"));
-                    run_queue_hooks(&queue);
+                    hooks.iter().for_each(|hook| hook(&queue));
                     queue
                 }
-                QueueMode::Shared => shared_queue().clone(),
+                QueueMode::Shared => shared_queue(&hooks).clone(),
             };
             let timeline = device().new_shared_event();
+            let order = device().new_event();
             let host_gate = device().new_shared_event();
             let fence = device().new_fence();
-            (queue, timeline, host_gate, fence)
+            (queue, timeline, order, host_gate, fence)
         });
         let stream = Arc::new(Self {
             id,
             config,
             queue,
             timeline,
+            order,
             host_gate,
             fence,
             state: Mutex::new(State {
@@ -271,13 +388,17 @@ impl Stream {
                 callbacks: 0,
                 gate_pending: false,
                 error: None,
+                deps: Vec::new(),
             }),
             callbacks: Mutex::new(None),
-            fail_next: AtomicBool::new(false),
+            fail_next: AtomicU8::new(FAIL_NONE),
+            failed: AtomicBool::new(false),
         });
         let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
         streams.retain(|s| s.strong_count() > 0);
         streams.push(Arc::downgrade(&stream));
+        drop(streams);
+        drop(hooks);
         stream
     }
 
@@ -300,20 +421,26 @@ impl Stream {
     }
 
     /// The stream's timeline event: value k is signaled when the k-th committed command buffer
-    /// is done.
+    /// is done. Only the GPU signals it.
     pub fn timeline(&self) -> &SharedEventRef {
         &self.timeline
     }
 
-    /// The timeline value that the open command buffer will signal once committed, or the last
-    /// committed one when nothing is open. Work freed "on the stream" now (H1a's
-    /// `cuda_free_async`) is safe to reuse once [`Stream::completed_value`] reaches it.
+    /// The timeline value that covers all work submitted so far, including host callbacks: the
+    /// value the open command buffer will signal once committed, or the last committed one when
+    /// nothing is open. A host callback still pending opens a command buffer that waits for it.
+    /// Memory freed "on the stream" now (H1a's `cuda_free_async`) is safe to reuse once
+    /// [`Stream::completed_value`] reaches it, unless [`device_error`] is set, in which case the
+    /// GPU may never reach it and the memory must not be reused.
     pub fn pending_value(&self) -> u64 {
-        let st = self.lock();
+        let mut st = self.lock();
+        if st.gate_pending && self.error_locked(&st).is_none() {
+            self.open_locked(&mut st);
+        }
         st.committed + u64::from(st.open.is_some())
     }
 
-    /// The highest timeline value the GPU has signaled.
+    /// The highest timeline value the GPU has signaled: the command buffers up to it are done.
     pub fn completed_value(&self) -> u64 {
         self.timeline.signaled_value()
     }
@@ -322,11 +449,14 @@ impl Stream {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The stream's own error, else the device error.
+    fn error_locked(&self, st: &State) -> Option<CudaRustError> {
+        st.error.map(|Sticky(e)| e).or_else(device_error)
+    }
+
     fn sticky(&self) -> Result<(), CudaRustError> {
-        match self.lock().error {
-            Some(Sticky(e)) => Err(e),
-            None => Ok(()),
-        }
+        let st = self.lock();
+        self.error_locked(&st).map_or(Ok(()), Err)
     }
 
     /// Opens a command buffer if none is open.
@@ -337,7 +467,7 @@ impl Stream {
                 && st.committed > 0
                 && self.timeline.signaled_value() < st.committed
             {
-                cb.encode_wait_for_event(&self.timeline, st.committed);
+                cb.encode_wait_for_event(&self.order, st.committed);
             }
             if st.gate_pending {
                 cb.encode_wait_for_event(&self.host_gate, st.callbacks);
@@ -368,6 +498,14 @@ impl Stream {
         open.encoders += 1;
     }
 
+    /// Ends the open encoder and drops the open command buffer without committing it (after an
+    /// error, when nothing more is submitted).
+    fn discard_open_locked(&self, st: &mut State) {
+        if let Some(mut open) = st.open.take() {
+            autoreleasepool(|| self.end_encoder(&mut open));
+        }
+    }
+
     /// Runs `f` with the stream's open compute encoder (a serial one, PLAN section 3.5), opening
     /// a command buffer and an encoder as needed. `f` runs under the stream's lock, so it must
     /// not call back into this stream.
@@ -376,7 +514,7 @@ impl Stream {
         f: impl FnOnce(ComputePass<'_>) -> R,
     ) -> Result<R, CudaRustError> {
         let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
+        if let Some(e) = self.error_locked(&st) {
             return Err(e);
         }
         let open = self.open_locked(&mut st);
@@ -404,7 +542,7 @@ impl Stream {
         f: impl FnOnce(&BlitCommandEncoderRef) -> R,
     ) -> Result<R, CudaRustError> {
         let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
+        if let Some(e) = self.error_locked(&st) {
             return Err(e);
         }
         let open = self.open_locked(&mut st);
@@ -434,9 +572,12 @@ impl Stream {
             autoreleasepool(|| {
                 self.end_encoder(&mut open);
                 let value = st.committed + 1;
-                let injected = self.fail_next.swap(false, Ordering::AcqRel);
-                if !injected {
+                let fail = self.fail_next.swap(FAIL_NONE, Ordering::AcqRel);
+                if fail != FAIL_WITHOUT_SIGNALS {
+                    // Timeline first: a command buffer that waits for order value k starts only
+                    // once timeline value k is signaled, so the timeline only grows.
                     open.cb.encode_signal_event(&self.timeline, value);
+                    open.cb.encode_signal_event(&self.order, value);
                 }
                 for hook in COMMIT_HOOKS.read().unwrap_or_else(|e| e.into_inner()).iter() {
                     hook(&open.cb);
@@ -446,7 +587,11 @@ impl Stream {
                 if force {
                     committed = Some(open.cb.clone());
                 }
-                st.in_flight.push_back(InFlight { value, cb: open.cb, injected });
+                st.in_flight.push_back(InFlight {
+                    value,
+                    cb: open.cb,
+                    injected: fail != FAIL_NONE,
+                });
             });
         }
         self.retire_locked(st);
@@ -457,70 +602,115 @@ impl Stream {
     /// covers all work submitted so far.
     pub fn flush(&self) -> Result<u64, CudaRustError> {
         let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
+        if let Some(e) = self.error_locked(&st) {
             return Err(e);
         }
         Ok(self.flush_locked(&mut st, false).0)
     }
 
-    /// Drops completed command buffers from the in-flight list and makes a failed one's error
-    /// sticky.
     fn retire_locked(&self, st: &mut State) {
-        while let Some(front) = st.in_flight.front() {
-            match front.cb.status() {
-                MTLCommandBufferStatus::Completed if !front.injected => {
-                    st.in_flight.pop_front();
+        let State { in_flight, error, .. } = st;
+        retire(self.id, in_flight, error);
+        if error.is_some() {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+
+    /// [`Stream::poll`] when the lock is free; otherwise nothing (the holder polls).
+    fn try_poll(&self) {
+        let mut st = match self.state.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        self.retire_locked(&mut st);
+    }
+
+    /// The callback thread's wait for timeline value `value`: like [`Stream::wait_value`], but
+    /// it never blocks on a stream's lock. A thread that enqueues work can hold the lock while
+    /// Metal blocks it in `commandBuffer` (a queue has at most 64 command buffers in flight),
+    /// until a command buffer completes that waits for this thread's next callback.
+    fn wait_for_callback(&self, value: u64) {
+        loop {
+            if self.failed.load(Ordering::Acquire) || DEVICE_FAILED.load(Ordering::Acquire) {
+                return;
+            }
+            if self.timeline.signaled_value() >= value
+                || wait_until_signaled(&self.timeline, value, WAIT_SLICE_MS)
+            {
+                return;
+            }
+            for stream in live_streams() {
+                stream.try_poll();
+            }
+            if let Ok(mut orphans) = ORPHANS.try_lock() {
+                for o in orphans.iter_mut() {
+                    retire(o.id, &mut o.in_flight, &mut o.error);
                 }
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => {
-                    let front = st.in_flight.pop_front().unwrap();
-                    self.fail_locked(st, &front);
-                }
-                _ => break,
             }
         }
     }
 
-    fn fail_locked(&self, st: &mut State, failed: &InFlight) {
-        if st.error.is_none() {
-            let message = format!(
-                "sp1-gpu (Metal): stream {} command buffer {} failed: {}",
-                self.id,
-                failed.value,
-                if failed.injected {
-                    "injected failure (fail_next_command_buffer)".into()
-                } else {
-                    command_buffer_error(&failed.cb)
-                }
-            );
-            st.error = Some(Sticky(status::error_owned(message)));
-        }
-        // Waiters on other streams and the callback thread must not hang on a value that will
-        // never be signaled. The timeline only grows.
-        if self.timeline.signaled_value() < st.committed {
-            self.timeline.set_signaled_value(st.committed);
-        }
-    }
-
-    /// Looks for failed command buffers without waiting.
+    /// Looks for failed command buffers without waiting; returns the stream's error, else the
+    /// device error.
     pub fn poll(&self) -> Result<(), CudaRustError> {
         let mut st = self.lock();
         self.retire_locked(&mut st);
-        match st.error {
-            Some(Sticky(e)) => Err(e),
-            None => Ok(()),
+        self.error_locked(&st).map_or(Ok(()), Err)
+    }
+
+    /// Polls the streams this one waited for since its last synchronize, so that a failure
+    /// there becomes the device error before this stream reports its work done. This matters
+    /// when a failed command buffer still signals its events; one that stops before its last
+    /// commands leaves the waiters blocked on the GPU, and the host wait finds the failure.
+    fn poll_dependencies(&self) {
+        let deps = std::mem::take(&mut self.lock().deps);
+        let mut dropped = false;
+        for (dep, value) in deps {
+            match dep.upgrade() {
+                Some(stream) => stream.settle(value),
+                None => dropped = true,
+            }
+        }
+        if dropped {
+            poll_orphans();
         }
     }
 
-    /// Makes the next command buffer this stream commits behave like one the GPU failed: it is
-    /// committed without its timeline signal (as a command buffer aborted before its last
-    /// command would be) and reported as failed once it completes. For tests of the error path,
-    /// since a real GPU fault cannot be provoked reliably (the H1b note).
-    #[doc(hidden)]
-    pub fn fail_next_command_buffer(&self) {
-        self.fail_next.store(true, Ordering::Release);
+    /// Polls for failures up to timeline value `value`. When the GPU has signaled it, the command
+    /// buffers up to it are waited for first: a command buffer reports its status a moment after
+    /// its last signal, and a failed one must not be missed in that window. A value not signaled
+    /// is not waited for (a failed command buffer may never signal it).
+    pub(crate) fn settle(&self, value: u64) {
+        if self.completed_value() >= value {
+            let pending: Vec<CommandBuffer> = {
+                let st = self.lock();
+                st.in_flight.iter().filter(|f| f.value <= value).map(|f| f.cb.clone()).collect()
+            };
+            for cb in pending {
+                cb.wait_until_completed();
+            }
+        }
+        let _ = self.poll();
     }
 
-    /// Blocks until the timeline reaches `value`, or a command buffer of this stream fails.
+    /// Makes the next command buffer this stream commits behave like one the GPU failed, and be
+    /// reported as failed once it completes. It is committed without its timeline and order
+    /// signals, as a command buffer aborted before its last commands would be. For tests of the
+    /// error path, since a real GPU fault cannot be provoked (the H1b note).
+    #[doc(hidden)]
+    pub fn fail_next_command_buffer(&self) {
+        self.fail_next.store(FAIL_WITHOUT_SIGNALS, Ordering::Release);
+    }
+
+    /// Like [`Stream::fail_next_command_buffer`], but the command buffer still signals its events
+    /// (the other way a failed command buffer could end).
+    #[doc(hidden)]
+    pub fn fail_next_command_buffer_after_signals(&self) {
+        self.fail_next.store(FAIL_AFTER_SIGNALS, Ordering::Release);
+    }
+
+    /// Blocks until the timeline reaches `value`, or a command buffer of any stream fails.
     pub fn wait_value(&self, value: u64) -> Result<(), CudaRustError> {
         loop {
             self.sticky()?;
@@ -529,35 +719,36 @@ impl Stream {
             {
                 break;
             }
-            // Still waiting after a slice: look for a failed command buffer on any stream, since
-            // this stream may be waiting for another stream's timeline, which is unblocked only
-            // once its failure is seen.
-            for stream in live_streams() {
-                let _ = stream.poll();
-            }
-            self.poll()?;
+            // Still waiting after a slice: look for a failed command buffer on every stream,
+            // since this stream may be waiting on the GPU for another stream that failed.
+            poll_all();
         }
-        self.poll()
+        self.settle(value);
+        self.sticky()
     }
 
     /// `cuda_stream_query`: commits the open work; `NOT_READY` until it and every host callback
     /// launched so far are done.
     pub fn query(&self) -> CudaRustError {
-        let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
-            return e;
-        }
-        let (value, _) = self.flush_locked(&mut st, false);
-        if let Some(Sticky(e)) = st.error {
-            return e;
-        }
-        if self.timeline.signaled_value() >= value
-            && self.host_gate.signaled_value() >= st.callbacks
-        {
-            status::SUCCESS
-        } else {
-            status::NOT_READY
-        }
+        let value = {
+            let mut st = self.lock();
+            if let Some(e) = self.error_locked(&st) {
+                return e;
+            }
+            let (value, _) = self.flush_locked(&mut st, false);
+            if let Some(e) = self.error_locked(&st) {
+                return e;
+            }
+            if self.timeline.signaled_value() < value
+                || self.host_gate.signaled_value() < st.callbacks
+            {
+                return status::NOT_READY;
+            }
+            value
+        };
+        self.settle(value);
+        self.poll_dependencies();
+        status::from_result(self.sticky())
     }
 
     /// `cuda_stream_synchronize`: commits the open work and waits for it and for every host
@@ -565,7 +756,7 @@ impl Stream {
     pub fn synchronize(&self) -> Result<(), CudaRustError> {
         let (value, callbacks) = {
             let mut st = self.lock();
-            if let Some(Sticky(e)) = st.error {
+            if let Some(e) = self.error_locked(&st) {
                 return Err(e);
             }
             (self.flush_locked(&mut st, false).0, st.callbacks)
@@ -575,6 +766,7 @@ impl Stream {
             // The callback thread always signals the gate, also after a failure.
             wait_until_signaled(&self.host_gate, callbacks, WAIT_SLICE_MS);
         }
+        self.poll_dependencies();
         self.sticky()
     }
 
@@ -584,7 +776,7 @@ impl Stream {
     /// last command buffer is covered too: a command buffer that waits for it is committed.
     pub fn record(&self, need_command_buffer: bool) -> Result<Mark, CudaRustError> {
         let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
+        if let Some(e) = self.error_locked(&st) {
             return Err(e);
         }
         let force = need_command_buffer || st.gate_pending;
@@ -592,19 +784,29 @@ impl Stream {
         Ok(Mark { value, command_buffer: command_buffer.filter(|_| need_command_buffer) })
     }
 
-    /// `cuda_stream_wait_event`: work submitted to this stream from now on waits until `event`
-    /// reaches `value`. The value must belong to a command buffer that is already committed
-    /// (events commit when recorded).
-    pub fn wait_for_event(&self, event: &SharedEventRef, value: u64) -> Result<(), CudaRustError> {
+    /// `cuda_stream_wait_event`: work submitted to this stream from now on waits until `source`
+    /// has completed the command buffer that signals `value`, which must already be committed
+    /// (events commit when recorded). Nothing is encoded when it is already done.
+    pub fn wait_for_event(&self, source: &Arc<Stream>, value: u64) -> Result<(), CudaRustError> {
         let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
+        if let Some(e) = self.error_locked(&st) {
             return Err(e);
+        }
+        match st.deps.iter_mut().find(|(d, _)| std::ptr::eq(d.as_ptr(), Arc::as_ptr(source))) {
+            Some((_, v)) => *v = (*v).max(value),
+            None => {
+                st.deps.retain(|(d, _)| d.strong_count() > 0);
+                st.deps.push((Arc::downgrade(source), value));
+            }
+        }
+        if source.completed_value() >= value {
+            return Ok(());
         }
         let open = self.open_locked(&mut st);
         // Metal encodes event waits between encoders; the fence keeps the encoders after it in
         // order with the ones before.
         self.end_encoder(open);
-        open.cb.encode_wait_for_event(event, value);
+        open.cb.encode_wait_for_event(&source.order, value);
         Ok(())
     }
 
@@ -617,13 +819,14 @@ impl Stream {
         data: *mut c_void,
     ) -> Result<(), CudaRustError> {
         let mut st = self.lock();
-        if let Some(Sticky(e)) = st.error {
+        if let Some(e) = self.error_locked(&st) {
             return Err(e);
         }
         let (value, _) = self.flush_locked(&mut st, false);
         st.callbacks += 1;
-        let job = HostJob { value, gate: st.callbacks, func, data };
-        // Sent under the state lock, so callbacks queue in launch order.
+        let job = HostJob { stream: Arc::clone(self), value, gate: st.callbacks, func, data };
+        // Sent under the state lock, so callbacks queue in launch order; and under the sender
+        // lock, which an idle callback thread takes before it exits, so no job is left behind.
         let mut sender = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
         let sender = sender.get_or_insert_with(|| self.spawn_callback_thread());
         if sender.send(job).is_err() {
@@ -635,21 +838,40 @@ impl Stream {
         Ok(())
     }
 
+    /// The callback thread holds only a weak reference to the stream; each queued job holds a
+    /// strong one, so a stream dropped with callbacks pending is released after the last one, and
+    /// the thread exits once the stream (and with it the sender) is gone.
     fn spawn_callback_thread(self: &Arc<Self>) -> mpsc::Sender<HostJob> {
         let (sender, receiver) = mpsc::channel::<HostJob>();
-        let stream = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         std::thread::Builder::new()
             .name(format!("sp1-metal-callbacks-{}", self.id))
-            .spawn(move || {
-                for job in receiver {
-                    // After a failure the callback still runs (the stream's error is sticky, and
-                    // cudart's futures read it through `cuda_stream_query`), so nothing waits
-                    // for a callback forever.
-                    let _ = stream.wait_value(job.value);
+            .spawn(move || loop {
+                let job = match receiver.recv_timeout(CALLBACK_THREAD_IDLE) {
+                    Ok(job) => job,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Idle: exit, unless a job arrived while the sender lock was being taken.
+                        let Some(stream) = weak.upgrade() else { return };
+                        let mut slot = stream.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                        match receiver.try_recv() {
+                            Ok(job) => job,
+                            Err(_) => {
+                                *slot = None;
+                                return;
+                            }
+                        }
+                    }
+                };
+                autoreleasepool(|| {
+                    // After a failure the callback still runs (the error is sticky, and cudart's
+                    // futures read it through `cuda_stream_query`), so nothing waits for a
+                    // callback forever.
+                    job.stream.wait_for_callback(job.value);
                     // SAFETY: the caller of `cuda_launch_host_function` vouches for the pair.
                     unsafe { (job.func)(job.data) };
-                    stream.host_gate.set_signaled_value(job.gate);
-                }
+                    job.stream.host_gate.set_signaled_value(job.gate);
+                });
             })
             .expect("sp1-gpu (Metal): cannot spawn a callback thread");
         sender
@@ -658,9 +880,40 @@ impl Stream {
     /// `cuda_stream_destroy`: commits the open work and releases the stream. As on CUDA, work
     /// and callbacks already submitted still run; the callback thread exits after the last one.
     pub fn destroy(self: Arc<Self>) -> Result<(), CudaRustError> {
-        let result = self.flush().map(|_| ());
+        let result = {
+            let mut st = self.lock();
+            match self.error_locked(&st) {
+                Some(e) => {
+                    self.discard_open_locked(&mut st);
+                    Err(e)
+                }
+                None => {
+                    self.flush_locked(&mut st, false);
+                    Ok(())
+                }
+            }
+        };
         self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).take();
         result
+    }
+}
+
+impl Drop for Stream {
+    /// A stream dropped without `destroy` commits its open work too. Command buffers still in
+    /// flight are kept in a list that host waits poll, so that a failure among them is not lost.
+    fn drop(&mut self) {
+        let mut st = self.lock();
+        if self.error_locked(&st).is_some() {
+            self.discard_open_locked(&mut st);
+            return;
+        }
+        self.flush_locked(&mut st, false);
+        if self.error_locked(&st).is_none() && !st.in_flight.is_empty() {
+            let orphan =
+                Orphan { id: self.id, in_flight: std::mem::take(&mut st.in_flight), error: None };
+            drop(st);
+            ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).push(orphan);
+        }
     }
 }
 
@@ -674,7 +927,19 @@ pub fn synchronize_all() -> Result<(), CudaRustError> {
             first = result;
         }
     }
-    first
+    // Work of dropped streams: wait until it is done, or a failure makes waiting pointless.
+    loop {
+        poll_orphans();
+        let idle = ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if idle || device_error().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    match (first, device_error()) {
+        (Ok(()), Some(e)) => Err(e),
+        (first, _) => first,
+    }
 }
 
 /// `waitUntilSignaledValue:timeoutMS:` (macOS 12; metal-rs 0.29 has no binding).
@@ -702,8 +967,9 @@ pub fn gpu_end_time(cb: &CommandBufferRef) -> f64 {
 
 /// The `localizedDescription` of a command buffer's `error`.
 fn command_buffer_error(cb: &CommandBufferRef) -> String {
+    // The error and its description are autoreleased; this may run on a thread without a pool.
     // SAFETY: plain messages on live objects; nil results are checked.
-    unsafe {
+    autoreleasepool(|| unsafe {
         let obj = &*(cb.as_ptr() as *const Object);
         let Ok(err) = obj.send_message::<(), *mut Object>(Sel::register("error"), ()) else {
             return "unknown error".into();
@@ -727,7 +993,7 @@ fn command_buffer_error(cb: &CommandBufferRef) -> String {
             return "unknown error".into();
         }
         CStr::from_ptr(text).to_string_lossy().into_owned()
-    }
+    })
 }
 
 // ---- handles --------------------------------------------------------------------------------

@@ -2,7 +2,8 @@
 //!
 //! Run under `gpu-run --light` (each test allocates at most a few MiB of shared buffers). The
 //! `#[ignore]` test `measure_queue_modes` takes the shared-queue vs queue-per-stream measurement;
-//! run it with `--ignored --nocapture --test-threads=1` on a quiet machine.
+//! run it with `--ignored --nocapture --test-threads=1` on a quiet machine. Failures are
+//! sticky for the whole process, so the tests that inject them live in `metal_stream_fault.rs`.
 #![cfg(all(target_os = "macos", metal_backend))]
 
 mod metal_stream_common;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use metal::{Buffer, MTLSize};
+use metal::Buffer;
 use metal_stream_common::*;
 use sp1_gpu_sys::metal::event::Event;
 use sp1_gpu_sys::metal::status::{self, NOT_READY, SUCCESS};
@@ -404,6 +405,28 @@ fn cudart_callback_future_protocol() {
     ok(unsafe { cuda_stream_destroy(s) });
 }
 
+/// A stream that enqueues far ahead of its host callbacks: each aux command buffer waits for the
+/// callback before it, so aux soon has more than the 64 command buffers a Metal queue allows in
+/// flight, and the enqueuing thread blocks in Metal while it holds the stream's lock. The
+/// callback thread must still make progress (it once waited for that lock: a deadlock that the
+/// GPU watchdog ended with a timeout error after 5 s).
+#[test]
+fn enqueue_far_ahead_of_callbacks_does_not_deadlock() {
+    let (main, aux) = (Stream::new(StreamConfig::default()), Stream::new(StreamConfig::default()));
+    let e = Event::new(false);
+    let a = buffer(256, 0);
+    let t = Instant::now();
+    for i in 0..3000 {
+        launch(&main, &kernels().slow_write, slow(&a, 256, 1, i), &[&a]);
+        e.record(&main).must();
+        e.make_wait(&aux).must();
+        aux.launch_host_function(noop_callback, std::ptr::null_mut()).must();
+    }
+    main.synchronize().must();
+    aux.synchronize().must();
+    eprintln!("3000 records, waits and callbacks: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+}
+
 static DESTROY_RAN: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "C" fn destroy_callback(_: *mut c_void) {
@@ -527,86 +550,110 @@ fn timing_events_measure_gpu_time() {
     }
 }
 
-// ---- failures -------------------------------------------------------------------------------
+// ---- lifecycle ------------------------------------------------------------------------------
 
-static FAIL_CALLBACK_RAN: AtomicU32 = AtomicU32::new(0);
+static DROP_CALLBACKS: AtomicU32 = AtomicU32::new(0);
 
-unsafe extern "C" fn fail_callback(_: *mut c_void) {
-    FAIL_CALLBACK_RAN.fetch_add(1, Ordering::SeqCst);
+unsafe extern "C" fn drop_callback(_: *mut c_void) {
+    std::thread::sleep(Duration::from_millis(5));
+    DROP_CALLBACKS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// A failed command buffer (injected: committed without its timeline signal, as one the GPU
-/// aborted, then reported as failed) makes the stream's error sticky, and nothing that waits for
-/// it hangs: not the stream's own next command buffer, not a waiter on another stream, not a
-/// host callback.
+/// A stream used through the Rust API and dropped without `destroy` (as H1a, H1c and H1e may do):
+/// its open work is committed, its pending callbacks still run, and then the stream and its
+/// callback thread are released.
 #[test]
-fn failed_command_buffer_is_sticky_and_unblocks_waiters() {
-    for mode in MODES {
-        FAIL_CALLBACK_RAN.store(0, Ordering::SeqCst);
-        let (sa, sb) = (Stream::new(config(mode)), Stream::new(config(mode)));
-        let (a, b) = (buffer(N as usize, 0), buffer(N as usize, 0));
-        launch(&sa, &kernels().slow_write, slow(&a, N, ITERS, 5), &[&a]);
-        sa.fail_next_command_buffer();
-        let e = Event::new(false);
-        e.record(&sa).must();
-        // Another stream waits for the failed command buffer's value.
-        e.make_wait(&sb).must();
-        launch(&sb, &kernels().copy, copy(&a, &b, N), &[&a, &b]);
-        sb.flush().must();
-        // A callback on the failed stream.
-        sa.launch_host_function(fail_callback, std::ptr::null_mut()).must();
-        let t = Instant::now();
-        // The waiter is released (polled from its own wait); its own work succeeds.
-        sb.synchronize().must();
-        let err = match sa.synchronize() {
-            Err(err) => err,
-            Ok(()) => panic!("{mode:?}: the injected failure was not reported"),
-        };
-        assert!(t.elapsed() < Duration::from_secs(5), "{mode:?}: {:?}", t.elapsed());
-        let msg = status::message(err).unwrap();
-        assert!(msg.contains("failed") && msg.contains("injected"), "{msg}");
-        // Sticky on the stream and its events; later calls fail fast.
-        assert!(sa.query() == err);
-        assert!(e.query() == err);
-        assert!(e.synchronize().is_err());
-        assert!(sa.flush().is_err());
-        assert!(sa.encode_compute(|_| ()).is_err());
-        assert!(
-            wait_until(Duration::from_secs(5), || FAIL_CALLBACK_RAN.load(Ordering::SeqCst) == 1)
-        );
-        // Other streams are unaffected.
-        assert!(sb.query() == SUCCESS);
-    }
-}
-
-/// Real faults (informational): a write through an unmapped address, and a write far past a
-/// bound buffer. On the M5 Max neither fails the command buffer, with or without
-/// `MTL_SHADER_VALIDATION=1` (the H1b note), which is why the test above injects its failure.
-#[test]
-fn probe_real_gpu_faults() {
+fn drop_without_destroy_runs_pending_work_and_releases_the_stream() {
+    DROP_CALLBACKS.store(0, Ordering::SeqCst);
     let s = Stream::new(StreamConfig::default());
-    let bad = Params { a: 0x7f00_0000_0000, b: 0, n: 4096, iters: 0, tag: 1, never: 0 };
-    launch(&s, &kernels().fault, bad, &[]);
-    let r1 = s.synchronize();
-    let small = buffer(1024, 0);
-    s.encode_compute(|pass| {
-        let p = Params { n: 4096, tag: 1, ..Params::default() };
-        pass.encoder.set_compute_pipeline_state(&kernels().fault_bound);
-        pass.encoder.set_bytes(
-            0,
-            std::mem::size_of::<Params>() as u64,
-            &p as *const Params as *const c_void,
-        );
-        pass.encoder.set_buffer(1, Some(&small), 0);
-        pass.encoder.dispatch_thread_groups(MTLSize::new(16, 1, 1), MTLSize::new(256, 1, 1));
-    })
-    .must();
-    let r2 = s.synchronize();
-    eprintln!(
-        "probe real faults: unmapped address -> {:?}; past a bound buffer -> {:?}",
-        r1.map_err(status::message),
-        r2.map_err(status::message)
-    );
+    let weak = Arc::downgrade(&s);
+    let a = buffer(N as usize, 0);
+    for i in 1..=5 {
+        launch(&s, &kernels().slow_write, slow(&a, N, ITERS, i), &[&a]);
+        s.launch_host_function(drop_callback, std::ptr::null_mut()).must();
+    }
+    // Left open: the drop commits it.
+    launch(&s, &kernels().slow_write, slow(&a, N, ITERS, 6), &[&a]);
+    drop(s);
+    assert!(wait_until(Duration::from_secs(10), || DROP_CALLBACKS.load(Ordering::SeqCst) == 5));
+    assert!(wait_until(Duration::from_secs(10), || weak.upgrade().is_none()), "stream leaked");
+    assert!(wait_until(Duration::from_secs(10), || mismatches(&a, N as usize, 6) == 0));
+}
+
+/// The callback thread exits when idle and comes back for the next callback.
+#[test]
+fn callback_thread_exits_when_idle_and_restarts() {
+    let s = Stream::new(StreamConfig::default());
+    let flag = AtomicU32::new(0);
+    for round in 0..2 {
+        flag.store(0, Ordering::SeqCst);
+        s.launch_host_function(flag_callback, &flag as *const AtomicU32 as *mut c_void).must();
+        s.synchronize().must();
+        assert_eq!(flag.load(Ordering::SeqCst), 1, "round {round}");
+        // Longer than the thread's idle timeout (1 s).
+        std::thread::sleep(Duration::from_millis(1300));
+    }
+    let weak = Arc::downgrade(&s);
+    drop(s);
+    assert!(weak.upgrade().is_none());
+}
+
+static SLOW_CALLBACK_DONE: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn slow_callback(_: *mut c_void) {
+    std::thread::sleep(Duration::from_millis(20));
+    SLOW_CALLBACK_DONE.store(1, Ordering::SeqCst);
+}
+
+/// `pending_value` covers a host callback that is still pending, as CUDA's stream-ordered free is
+/// ordered after it.
+#[test]
+fn pending_value_covers_a_pending_callback() {
+    SLOW_CALLBACK_DONE.store(0, Ordering::SeqCst);
+    let s = Stream::new(StreamConfig::default());
+    let a = buffer(N as usize, 0);
+    launch(&s, &kernels().slow_write, slow(&a, N, ITERS, 1), &[&a]);
+    s.launch_host_function(slow_callback, std::ptr::null_mut()).must();
+    let value = s.pending_value();
+    s.flush().must();
+    assert!(wait_until(Duration::from_secs(10), || s.completed_value() >= value));
+    assert_eq!(SLOW_CALLBACK_DONE.load(Ordering::SeqCst), 1, "value reached before the callback");
+    s.synchronize().must();
+}
+
+static HOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Records the queue's label, which names its stream (queue addresses are reused once a queue
+/// is freed, so they cannot tell queues apart).
+fn record_queue(queue: &metal::CommandQueueRef) {
+    HOOKED.lock().unwrap().push(queue.label().to_string());
+}
+
+/// `add_queue_hook` reaches every queue exactly once: streams created before, after, and while
+/// it runs, and the shared queue.
+#[test]
+fn queue_hook_reaches_every_queue_once() {
+    let before = Stream::new(config(QueueMode::PerStream));
+    let shared = Stream::new(config(QueueMode::Shared));
+    let streams = std::thread::scope(|scope| {
+        let creators: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    (0..50).map(|_| Stream::new(config(QueueMode::PerStream))).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(2));
+        sp1_gpu_sys::metal::stream::add_queue_hook(record_queue);
+        creators.into_iter().flat_map(|c| c.join().unwrap()).collect::<Vec<_>>()
+    });
+    let after = Stream::new(config(QueueMode::PerStream));
+    let hooked = HOOKED.lock().unwrap().clone();
+    for s in streams.iter().chain([&before, &shared, &after]) {
+        let label = s.queue().label().to_string();
+        let n = hooked.iter().filter(|h| **h == label).count();
+        assert_eq!(n, 1, "queue {label:?} of stream {} hooked {n} times", s.id());
+    }
 }
 
 // ---- handles and the default stream -------------------------------------------------------
@@ -790,4 +837,71 @@ fn measure_queue_modes() {
     }
     s.synchronize().must();
     eprintln!("MEASURE one stream 80 slow dispatches: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+}
+
+/// Tiny command buffers, one dispatch each, committed one after another on one stream: the cost
+/// of a command-buffer boundary, with the order wait on and off, in microseconds per command
+/// buffer.
+fn per_command_buffer_us(order: bool, n: u32) -> f64 {
+    let s = Stream::new(StreamConfig {
+        queue: QueueMode::PerStream,
+        order_command_buffers: order,
+        fence_encoders: true,
+    });
+    let a = buffer(64, 0);
+    let t = Instant::now();
+    for i in 0..n {
+        launch(&s, &kernels().slow_write, slow(&a, 64, 1, i), &[&a]);
+        s.flush().must();
+    }
+    s.synchronize().must();
+    t.elapsed().as_secs_f64() * 1e6 / n as f64
+}
+
+/// The H2D shape of `TaskScope` (`cuda/src/task.rs:544-600`): main records, aux waits and
+/// copies, aux records, main waits; microseconds per iteration.
+fn h2d_pattern_us(iters: u32) -> f64 {
+    let (main, aux) = (Stream::new(StreamConfig::default()), Stream::new(StreamConfig::default()));
+    let (a, b) = (buffer(1024, 0), buffer(1024, 0));
+    let (e1, e2) = (Event::new(false), Event::new(false));
+    let t = Instant::now();
+    for i in 0..iters {
+        launch(&main, &kernels().slow_write, slow(&a, 1024, 1, i), &[&a]);
+        e1.record(&main).must();
+        e1.make_wait(&aux).must();
+        aux.encode_blit(|enc| enc.copy_from_buffer(&a, 0, &b, 0, a.length())).must();
+        e2.record(&aux).must();
+        e2.make_wait(&main).must();
+    }
+    main.synchronize().must();
+    aux.synchronize().must();
+    assert_eq!(mismatches(&b, 1024, iters - 1), 0);
+    t.elapsed().as_secs_f64() * 1e6 / iters as f64
+}
+
+#[test]
+#[ignore = "measurement; run explicitly on a quiet machine"]
+fn measure_command_buffer_boundaries() {
+    per_command_buffer_us(true, 200);
+    per_command_buffer_us(false, 200);
+    h2d_pattern_us(100);
+    let mut on = Vec::new();
+    let mut off = Vec::new();
+    let mut h2d = Vec::new();
+    for _ in 0..5 {
+        on.push(per_command_buffer_us(true, 2000));
+        off.push(per_command_buffer_us(false, 2000));
+        h2d.push(h2d_pattern_us(1000));
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[0], v[v.len() - 1])
+    };
+    let (om, ol, oh) = median(&mut on);
+    let (fm, fl, fh) = median(&mut off);
+    let (hm, hl, hh) = median(&mut h2d);
+    eprintln!("MEASURE per command buffer: order on median {om:.2} us [{ol:.2}, {oh:.2}], order off median {fm:.2} us [{fl:.2}, {fh:.2}] (2000 tiny command buffers, 5 reps)");
+    eprintln!(
+        "MEASURE H2D pattern: median {hm:.1} us/iter [{hl:.1}, {hh:.1}] (1000 iters, 5 reps)"
+    );
 }

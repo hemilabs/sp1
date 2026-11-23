@@ -10,7 +10,9 @@
 //! - an event that was never recorded is complete: query succeeds, synchronize returns at once
 //!   and a stream waiting for it does not wait;
 //! - a wait uses the most recent record at the time of the wait call;
-//! - destroying an event whose work is still running is allowed.
+//! - destroying an event whose work is still running is allowed;
+//! - a failure on the recording stream is the device's error, so the waiting stream reports it
+//!   too (`stream.rs`, "Errors").
 //!
 //! Timing events (`cuda_event_create_timing`) record into a command buffer of their own, and the
 //! elapsed time is the difference of the two command buffers' `GPUEndTime`. That is the time at
@@ -74,11 +76,11 @@ impl Event {
         if let Err(e) = r.stream.poll() {
             return e;
         }
-        if r.stream.completed_value() >= r.value {
-            status::SUCCESS
-        } else {
-            status::NOT_READY
+        if r.stream.completed_value() < r.value {
+            return status::NOT_READY;
         }
+        r.stream.settle(r.value);
+        status::from_result(r.stream.poll())
     }
 
     /// `cuda_event_synchronize`.
@@ -90,13 +92,12 @@ impl Event {
     }
 
     /// `cuda_stream_wait_event`: later work on `stream` waits for this event's last record.
+    /// A failure of the recording stream (or any other) is returned here, and makes the waiter
+    /// fail too: the error is the device's.
     pub fn make_wait(&self, stream: &Stream) -> Result<(), CudaRustError> {
         let Some(r) = self.last() else { return Ok(()) };
-        if r.stream.completed_value() >= r.value {
-            // Already done (or failed, which the recording stream reports): nothing to wait for.
-            return Ok(());
-        }
-        stream.wait_for_event(r.stream.timeline(), r.value)
+        r.stream.poll()?;
+        stream.wait_for_event(&r.stream, r.value)
     }
 
     /// `cuda_event_elapsed_time`, in milliseconds.

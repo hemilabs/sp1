@@ -26,6 +26,19 @@ impl<T> Must<T> for Result<T, CudaRustError> {
     }
 }
 
+/// Compiles `source` and returns a pipeline for each of `names`, in order.
+pub fn pipelines(source: &str, names: &[&str]) -> Vec<ComputePipelineState> {
+    let opts = metal::CompileOptions::new();
+    let lib: Library = device().new_library_with_source(source, &opts).expect("probe kernels");
+    names
+        .iter()
+        .map(|name| {
+            let f = lib.get_function(name, None).unwrap();
+            device().new_compute_pipeline_state_with_function(&f).unwrap()
+        })
+        .collect()
+}
+
 pub const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -43,17 +56,6 @@ kernel void h1b_copy(constant P& p [[buffer(0)]], uint i [[thread_position_in_gr
     if (i >= p.n) return;
     p.b[i] = p.a[i];
 }
-// Writes through `a`, which the test points at unmapped GPU memory.
-kernel void h1b_fault(constant P& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    if (i >= p.n) return;
-    p.a[(ulong)i * 1048576ul] = p.tag;
-}
-// Writes far past the end of the buffer bound at index 1 (caught by shader validation).
-kernel void h1b_fault_bound(constant P& p [[buffer(0)]], device uint* out [[buffer(1)]],
-                            uint i [[thread_position_in_grid]]) {
-    if (i >= p.n) return;
-    out[(ulong)i * 1048576ul + 4096ul] = p.tag;
-}
 "#;
 
 #[repr(C)]
@@ -70,25 +72,13 @@ pub struct Params {
 pub struct Kernels {
     pub slow_write: ComputePipelineState,
     pub copy: ComputePipelineState,
-    pub fault: ComputePipelineState,
-    pub fault_bound: ComputePipelineState,
 }
 
 pub fn kernels() -> &'static Kernels {
     static K: OnceLock<Kernels> = OnceLock::new();
     K.get_or_init(|| {
-        let opts = metal::CompileOptions::new();
-        let lib: Library = device().new_library_with_source(SOURCE, &opts).expect("probe kernels");
-        let pso = |name: &str| {
-            let f = lib.get_function(name, None).unwrap();
-            device().new_compute_pipeline_state_with_function(&f).unwrap()
-        };
-        Kernels {
-            slow_write: pso("h1b_slow_write"),
-            copy: pso("h1b_copy"),
-            fault: pso("h1b_fault"),
-            fault_bound: pso("h1b_fault_bound"),
-        }
+        let mut p = pipelines(SOURCE, &["h1b_slow_write", "h1b_copy"]).into_iter();
+        Kernels { slow_write: p.next().unwrap(), copy: p.next().unwrap() }
     })
 }
 
