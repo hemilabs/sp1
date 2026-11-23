@@ -119,15 +119,18 @@ SP1_FN void mds4(thread uint& s0, thread uint& s1, thread uint& s2, thread uint&
 // elements at its position in every quarter.
 SP1_FN void ext_layer(thread uint (&s)[WIDTH]) {
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i += 4) {
         mds4(s[i], s[i + 1], s[i + 2], s[i + 3]);
     }
     uint sums[4];
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
         sums[k] = add(add(s[k], s[4 + k]), add(s[8 + k], s[12 + k]));
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
         s[i] = add(s[i], sums[i & 3]);
     }
@@ -138,12 +141,14 @@ SP1_FN void ext_layer(thread uint (&s)[WIDTH]) {
 SP1_FN void int_layer(thread uint (&s)[WIDTH]) {
     ulong sum = 0;
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
         sum += ulong(s[i]);
     }
     s[0] = reduce(sum + (ulong(2 * P - s[0]) << 1));
     s[1] = reduce(sum + ulong(s[1]));
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 2; i < WIDTH - 1; i++) {
         s[i] = reduce(sum + (ulong(s[i]) << (i - 1)));
     }
@@ -152,6 +157,7 @@ SP1_FN void int_layer(thread uint (&s)[WIDTH]) {
 
 SP1_FN void ext_round(thread uint (&s)[WIDTH], uint r) {
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
         s[i] = cube(add(s[i], EXT_RC[r * WIDTH + i]));
     }
@@ -162,15 +168,18 @@ SP1_FN void ext_round(thread uint (&s)[WIDTH], uint r) {
 SP1_FN void permute(thread uint (&s)[WIDTH]) {
     ext_layer(s);
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = 0; r < ROUNDS_F / 2; r++) {
         ext_round(s, r);
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = 0; r < ROUNDS_P; r++) {
         s[0] = cube(add(s[0], INT_RC[r]));
         int_layer(s);
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = ROUNDS_F / 2; r < ROUNDS_F; r++) {
         ext_round(s, r);
     }
@@ -182,13 +191,16 @@ SP1_FN void permute(thread uint (&s)[WIDTH]) {
 SP1_FN void hash_row(thread uint (&s)[WIDTH], const device uint* input, ulong row, ulong widths,
                      ulong height) {
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
         s[i] = 0;
     }
     const device uint* col = input + row;
     ulong j = 0;
+    // @sp1-loop: stores precede the inlined permute; tiers A/S/P = 0 at every setting
     for (; j + RATE <= widths; j += RATE) {
 #pragma unroll
+        // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
         for (uint k = 0; k < RATE; k++) {
             s[k] = col[(j + k) * height];
         }
@@ -197,6 +209,7 @@ SP1_FN void hash_row(thread uint (&s)[WIDTH], const device uint* input, ulong ro
     const ulong rem = widths - j;
     if (rem != 0) {
 #pragma unroll
+        // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
         for (uint k = 0; k < RATE; k++) {
             if (ulong(k) < rem) {
                 s[k] = col[(j + k) * height];
@@ -219,25 +232,42 @@ struct ctx {
     uint lane;
 };
 
-// The value of `v` in the lane `lane ^ m` (m = 1 or 2: inside the quad).
-SP1_FN uint xor_lane(uint v, ushort m) { return metal::simd_shuffle_xor(v, m); }
+// The value of `v` in the lane `lane ^ M` (M = 1 or 2: inside the quad; a compile-time constant,
+// so the G-IR lane audit proves it in range).
+template <ushort M>
+SP1_FN uint xor_lane(uint v) {
+    static_assert(M == 1 || M == 2, "inside the quad");
+    return metal::simd_shuffle_xor(v, M);
+}
 
-// Quad lane 0's `v`, in every lane of the quad.
-SP1_FN uint lane0(uint v, uint lane) { return metal::simd_shuffle(v, ushort(lane & ~3u)); }
+// The 64-bit `v` plus its value in the lane `lane ^ M`.
+template <ushort M>
+SP1_FN ulong add_xor_lane(ulong v) {
+    const uint lo = xor_lane<M>(uint(v));
+    const uint hi = xor_lane<M>(uint(v >> 32));
+    return v + ((ulong(hi) << 32) | ulong(lo));
+}
 
-template <typename RcPtr>
+// Quad lane 0's `v`, in every lane of the quad. `lane & 28` is `lane & ~3` for a SIMD lane (< 32),
+// written so that the G-IR lane audit proves the source lane in range.
+SP1_FN uint lane0(uint v, uint lane) { return metal::simd_shuffle(v, ushort(lane & 28u)); }
+
+// The external linear layer on the quad's state.
 SP1_FN void ext_layer(thread uint (&x)[4]) {
     mds4(x[0], x[1], x[2], x[3]);
     uint c[4];
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
-        c[k] = add(x[k], xor_lane(x[k], 1));
+        c[k] = add(x[k], xor_lane<1>(x[k]));
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
-        c[k] = add(c[k], xor_lane(c[k], 2));
+        c[k] = add(c[k], xor_lane<2>(c[k]));
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
         x[k] = add(x[k], c[k]);
     }
@@ -246,10 +276,11 @@ SP1_FN void ext_layer(thread uint (&x)[4]) {
 template <typename RcPtr>
 SP1_FN void ext_round(thread uint (&x)[4], uint r, thread const ctx<RcPtr>& c) {
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
         x[k] = cube(add(x[k], c.rc[r * WIDTH + 4 * c.j + k]));
     }
-    ext_layer<RcPtr>(x);
+    ext_layer(x);
 }
 
 // One partial round. Every lane computes element 0's S-box (only quad lane 0's is kept) while the
@@ -258,18 +289,14 @@ template <typename RcPtr>
 SP1_FN void int_round(thread uint (&x)[4], uint r, thread const ctx<RcPtr>& c) {
     const uint c0 = cube(add(x[0], INT_RC[r]));
     ulong part = ulong(c.j == 0 ? 0u : x[0]) + ulong(x[1]) + ulong(x[2]) + ulong(x[3]);
-#pragma unroll
-    for (ushort m = 1; m <= 2; m <<= 1) {
-        const uint lo = xor_lane(uint(part), m);
-        const uint hi = xor_lane(uint(part >> 32), m);
-        part += (ulong(hi) << 32) | ulong(lo);
-    }
+    part = add_xor_lane<2>(add_xor_lane<1>(part));
     const uint s0 = lane0(c0, c.lane);
     const ulong sum = part + ulong(s0);
     if (c.j == 0) {
         x[0] = s0;
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
         const uint i = 4 * c.j + k;
         ulong term;
@@ -287,16 +314,19 @@ SP1_FN void int_round(thread uint (&x)[4], uint r, thread const ctx<RcPtr>& c) {
 // The permutation of the quad's state, in place: lane j holds elements 4j..4j+3.
 template <typename RcPtr>
 SP1_FN void permute(thread uint (&x)[4], thread const ctx<RcPtr>& c) {
-    ext_layer<RcPtr>(x);
+    ext_layer(x);
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = 0; r < ROUNDS_F / 2; r++) {
         ext_round(x, r, c);
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = 0; r < ROUNDS_P; r++) {
         int_round(x, r, c);
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = ROUNDS_F / 2; r < ROUNDS_F; r++) {
         ext_round(x, r, c);
     }

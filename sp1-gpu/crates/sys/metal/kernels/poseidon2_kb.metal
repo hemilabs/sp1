@@ -1,21 +1,22 @@
-// Poseidon2 KoalaBear-16 Merkle tree kernels of the Metal backend (docs/metal-port/PLAN.md section 6,
-// item X1): leaf hashing, layer compression, opening paths and openings.
+// Poseidon2 KoalaBear-16 Merkle tree kernels of the Metal backend (docs/metal-port/PLAN.md
+// section 6, item X1): leaf hashing, layer compression, opening paths and openings.
 //
-// Ported from `lib/merkle_tree/merkle_tree.cu`, the kernels the KoalaBear getters return on CUDA and
-// HIP by default (the "fast" kernels; the permutation is `metal/include/poseidon2/poseidon2_kb31_16.h`):
+// Ported from `lib/merkle_tree/merkle_tree.cu`, the kernels the KoalaBear getters return on CUDA
+// and HIP by default (the "fast" kernels). The permutation is
+// `metal/include/poseidon2/poseidon2_kb31_16.h`.
 //
-// | getter                                                    | CUDA kernel (merkle_tree.cu)        |
-// |-----------------------------------------------------------|-------------------------------------|
-// | leaf_hash_merkle_tree_koala_bear_16_kernel                | leafHashKbFast, :97-131             |
-// | compress_merkle_tree_koala_bear_16_kernel                 | compressKbFast, :133-154            |
-// | compress_small_layer_merkle_tree_koala_bear_16_kernel     | compressKbQuad, :156-183            |
-// | compress_batched_small_merkle_tree_koala_bear_16_kernel   | compressBatchedKbQuad, :185-207     |
-// | compress_batched_merkle_tree_koala_bear_16_kernel         | compressBatched<KoalaBear>, :635-654|
-// | recompute_bottom_paths_merkle_tree_koala_bear_16_kernel   | recomputeBottomPathsKbFast, :209-280|
-// | compute_paths_merkle_tree_koala_bear_16_kernel            | computePaths<KoalaBear>, :688-716   |
-// | compute_openings_merkle_tree_koala_bear_16_kernel         | computeOpenings<KoalaBear>, :826-851|
-// | compute_paths_merkle_tree_bn254_kernel                    | computePaths<Bn254>, :688-716       |
-// | compute_openings_merkle_tree_bn254_kernel                 | computeOpenings<Bn254>, :826-851    |
+// | getter | CUDA kernel (merkle_tree.cu) |
+// |---|---|
+// | leaf_hash_merkle_tree_koala_bear_16_kernel | leafHashKbFast, :97-131 |
+// | compress_merkle_tree_koala_bear_16_kernel | compressKbFast, :133-154 |
+// | compress_small_layer_merkle_tree_koala_bear_16_kernel | compressKbQuad, :156-183 |
+// | compress_batched_small_merkle_tree_koala_bear_16_kernel | compressBatchedKbQuad, :185-207 |
+// | compress_batched_merkle_tree_koala_bear_16_kernel | compressBatched<KoalaBear>, :635-654 |
+// | recompute_bottom_paths_merkle_tree_koala_bear_16_kernel | recomputeBottomPathsKbFast, :209-280 |
+// | compute_paths_merkle_tree_koala_bear_16_kernel | computePaths<KoalaBear>, :688-716 |
+// | compute_openings_merkle_tree_koala_bear_16_kernel | computeOpenings<KoalaBear>, :826-851 |
+// | compute_paths_merkle_tree_bn254_kernel | computePaths<Bn254>, :688-716 |
+// | compute_openings_merkle_tree_bn254_kernel | computeOpenings<Bn254>, :826-851 |
 //
 // The last two do no hashing: a BN254 digest (one bn254_t) is 8 words like a KoalaBear digest, and
 // the openings are KoalaBear values for both trees, so the BN254 getters are the same kernels under
@@ -27,9 +28,10 @@
 // because its getter is live, but the Merkle prover never launches it on Metal (the small-layer
 // getters are non-null, so it takes the quad path).
 //
-// Layouts (as on CUDA): `input` is column-major, `widths` columns of `2^tree_height` KoalaBear words;
-// `digests` is the tree in heap order (root at 0, children of node i at 2i+1 and 2i+2), 8 words per
-// node, so a node is 32 bytes and 32-byte aligned; `paths[q * path_stride + level]` is a digest.
+// Layouts (as on CUDA): `input` is column-major, `widths` columns of `2^tree_height` KoalaBear
+// words; `digests` is the tree in heap order (root at 0, children of node i at 2i+1 and 2i+2),
+// 8 words per node, so a node is 32 bytes and 32-byte aligned; `paths[q * path_stride + level]` is
+// a digest.
 //
 // Barriers: the batched kernels pass digests between threads of the threadgroup through device
 // memory, so they use a device-memory threadgroup barrier (`__syncthreads_device`), where CUDA's
@@ -45,8 +47,8 @@ using namespace metal;
 
 // The hasher argument. Rust passes `MerkleTreeHasherRaw<SP1Field>` (merkle_tree/src/hasher.rs,
 // `#[repr(C)]`: three pointers and the Montgomery inverse, 32 bytes). CUDA's KoalaBearHasher is an
-// empty struct and reads none of it; the round constants are compiled in. Its pointers are not device
-// pointers for KoalaBear (empty buffers), so the annotation does not mark it `ptrs`.
+// empty struct and reads none of it; the round constants are compiled in. Its pointers are not
+// device pointers for KoalaBear (empty buffers), so the annotation does not mark it `ptrs`.
 struct KbHasherRaw {
     ulong internal_constants;
     ulong external_constants;
@@ -54,6 +56,13 @@ struct KbHasherRaw {
     uint monty_inverse;
 };
 static_assert(sizeof(KbHasherRaw) == 32, "MerkleTreeHasherRaw<SP1Field> is 32 bytes");
+
+// The index parameters. Kernels that use no SIMD-group function declare CUDA's four index
+// variables themselves instead of taking SP1_KERNEL_INDEX_ARGS: that macro also declares the SIMD
+// lane and width, and metal_audit.py (G-IR) requires `simd32` of any kernel whose metallib
+// signature has a SIMD-group index argument. `simd32` would make the launch check demand block
+// sizes that are multiples of 32, which these kernels do not need (recompute_bottom_paths
+// launches min(2^bottom, 256) threads).
 
 // ---- Digest loads and stores (8 words, 32-byte aligned) ----
 
@@ -88,6 +97,7 @@ SP1_FN void compress_node(device uint* digests, ulong idx) {
 
 // Fills the quad kernels' threadgroup copy of the external round constants (CUDA's KBQUAD_SETUP).
 SP1_FN void load_round_constants(threadgroup uint* rc, uint rank, uint threads) {
+    // @sp1-loop: copies constants to threadgroup memory; no private array, no call
     for (uint i = rank; i < p2kb::ROUNDS_F * p2kb::WIDTH; i += threads) {
         rc[i] = p2kb::EXT_RC[i];
     }
@@ -121,9 +131,15 @@ struct LeafHashParams {
 // One thread per row: digests[row + 2^tree_height - 1] = sponge(row).
 // @sp1-kernel leaf_hash_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,ptr,u64,u64
 SP1_LAUNCH_BOUNDS(256)
-kernel void leaf_hash_merkle_tree_koala_bear_16_kernel(constant LeafHashParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS) {
+kernel void leaf_hash_merkle_tree_koala_bear_16_kernel(
+    constant LeafHashParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]) {
     const ulong height = 1ul << p.tree_height;
     const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: fresh private state per iteration (inlined hash), stored to device
     for (ulong idx = ulong(blockIdx.x) * blockDim.x + threadIdx.x; idx < height; idx += stride) {
         uint s[p2kb::WIDTH];
         p2kb::hash_row(s, p.input, idx, p.widths, height);
@@ -145,9 +161,15 @@ struct CompressParams {
 // generic launch shape (single_layer.rs) fits too.
 // @sp1-kernel compress_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,u64
 SP1_LAUNCH_BOUNDS(512)
-kernel void compress_merkle_tree_koala_bear_16_kernel(constant CompressParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS) {
+kernel void compress_merkle_tree_koala_bear_16_kernel(
+    constant CompressParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]) {
     const ulong layer = 1ul << p.layer_height;
     const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: fresh private state per iteration (inlined hash), stored to device
     for (ulong i = ulong(blockIdx.x) * blockDim.x + threadIdx.x; i < layer; i += stride) {
         compress_node(p.digests, i + layer - 1);
     }
@@ -159,13 +181,16 @@ kernel void compress_merkle_tree_koala_bear_16_kernel(constant CompressParams& p
 // either wholly inside the layer or wholly outside it, so its shuffles never read an inactive lane.
 // @sp1-kernel compress_small_layer_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,u64 tg=512 simd32
 SP1_LAUNCH_BOUNDS(1024)
-kernel void compress_small_layer_merkle_tree_koala_bear_16_kernel(constant CompressParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS) {
+kernel void compress_small_layer_merkle_tree_koala_bear_16_kernel(
+    constant CompressParams& p [[buffer(0)]],
+    SP1_KERNEL_INDEX_ARGS) {
     SP1_SHARED_ARRAY(uint, rc, [p2kb::ROUNDS_F * p2kb::WIDTH]);
     load_round_constants(rc, sp1_thread_rank, blockDim.x);
     __syncthreads();
     const p2kb::quad::ctx<threadgroup const uint*> c{rc, sp1_lane & 3u, sp1_lane};
     const ulong layer = 1ul << p.layer_height;
     const ulong stride = (ulong(blockDim.x) * gridDim.x) >> 2;
+    // @sp1-loop: fresh private state per iteration (inlined hash), stored to device
     for (ulong q = (ulong(blockIdx.x) * blockDim.x + threadIdx.x) >> 2; q < layer; q += stride) {
         compress_node_quad(p.digests, q + layer - 1, true, c);
     }
@@ -185,13 +210,15 @@ struct BatchedParams {
 // node 0 without storing it.
 // @sp1-kernel compress_batched_small_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,u64,u64 tg=512 simd32
 SP1_LAUNCH_BOUNDS(1024)
-kernel void compress_batched_small_merkle_tree_koala_bear_16_kernel(constant BatchedParams& p [[buffer(0)]],
-                                     SP1_KERNEL_INDEX_ARGS) {
+kernel void compress_batched_small_merkle_tree_koala_bear_16_kernel(
+    constant BatchedParams& p [[buffer(0)]],
+    SP1_KERNEL_INDEX_ARGS) {
     SP1_SHARED_ARRAY(uint, rc, [p2kb::ROUNDS_F * p2kb::WIDTH]);
     load_round_constants(rc, sp1_thread_rank, blockDim.x);
     __syncthreads();
     const p2kb::quad::ctx<threadgroup const uint*> c{rc, sp1_lane & 3u, sp1_lane};
     const uint q = threadIdx.x >> 2;
+    // @sp1-loop: layers, uniform trip count (barrier inside); no private state crosses iterations
     for (int k = int(p.start_layer); k >= int(p.end_layer); k--) {
         const uint layer = 1u << uint(k);
         if (((threadIdx.x & ~31u) >> 2) < layer) {
@@ -208,7 +235,13 @@ kernel void compress_batched_small_merkle_tree_koala_bear_16_kernel(constant Bat
 // compressBatched, launched with 128 threads for layers below 2^7 nodes).
 // @sp1-kernel compress_batched_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,u64,u64
 SP1_LAUNCH_BOUNDS(128)
-kernel void compress_batched_merkle_tree_koala_bear_16_kernel(constant BatchedParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS) {
+kernel void compress_batched_merkle_tree_koala_bear_16_kernel(
+    constant BatchedParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]) {
+    // @sp1-loop: layers, uniform trip count (barrier inside); no private state crosses iterations
     for (int k = int(p.start_layer); k >= int(p.end_layer); k--) {
         const ulong layer = 1ul << uint(k);
         if (ulong(threadIdx.x) < layer) {
@@ -241,21 +274,29 @@ struct RecomputeParams {
 // input), or, with leaf_rows, query q's subtree at row leaf_rows[q] of a leaf_height-row input.
 // @sp1-kernel recompute_bottom_paths_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,ptr,ptr,u64,u64,u64,u64,ptr,u64
 SP1_LAUNCH_BOUNDS(256)
-kernel void recompute_bottom_paths_merkle_tree_koala_bear_16_kernel(constant RecomputeParams& p [[buffer(0)]], SP1_SMEM_ARG,
-                                      SP1_KERNEL_INDEX_ARGS) {
+kernel void recompute_bottom_paths_merkle_tree_koala_bear_16_kernel(
+    constant RecomputeParams& p [[buffer(0)]],
+    SP1_SMEM_ARG,
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]) {
     SP1_EXTERN_SHARED(uint, nodes);
     const bool windows = p.leaf_rows != nullptr;
     const ulong height = windows ? p.leaf_height : (1ul << p.tree_height);
     const ulong subtree = 1ul << p.bottom_levels;
+    // @sp1-loop: one query per threadgroup (uniform); per-query state is scalar
     for (ulong q = blockIdx.x; q < p.num_indices; q += gridDim.x) {
         const ulong leaf = p.indices[q];
         const ulong base = (leaf >> p.bottom_levels) << p.bottom_levels;
         const ulong local = leaf - base;
         const ulong row = windows ? p.leaf_rows[q] : base;
+        // @sp1-loop: fresh private state per iteration (inlined permute), stored to threadgroup
         for (ulong t = threadIdx.x; t < subtree; t += blockDim.x) {
             uint s[p2kb::WIDTH];
             p2kb::hash_row(s, p.input, row + t, p.widths, height);
 #pragma unroll
+            // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
             for (uint i = 0; i < p2kb::DIGEST_WIDTH; i++) {
                 nodes[t * p2kb::DIGEST_WIDTH + i] = s[i];
             }
@@ -263,11 +304,13 @@ kernel void recompute_bottom_paths_merkle_tree_koala_bear_16_kernel(constant Rec
         __syncthreads();
         ulong level_base = 0;
         ulong level_len = subtree;
+        // @sp1-loop: levels, uniform trip count (barriers inside); scalar indices only
         for (ulong k = 0; k < p.bottom_levels; k++) {
             if (threadIdx.x == 0) {
                 const ulong sibling = level_base + ((local >> k) ^ 1);
                 device uint* out = p.paths + (q * p.tree_height + k) * p2kb::DIGEST_WIDTH;
 #pragma unroll
+                // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
                 for (uint i = 0; i < p2kb::DIGEST_WIDTH; i++) {
                     out[i] = nodes[sibling * p2kb::DIGEST_WIDTH + i];
                 }
@@ -276,15 +319,19 @@ kernel void recompute_bottom_paths_merkle_tree_koala_bear_16_kernel(constant Rec
                 break;
             }
             const ulong next_base = level_base + level_len;
+            // @sp1-loop: fresh private state per iteration (inlined permute), stored to threadgroup
             for (ulong t = threadIdx.x; t < (level_len >> 1); t += blockDim.x) {
                 uint s[p2kb::WIDTH];
 #pragma unroll
+                // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
                 for (uint i = 0; i < p2kb::DIGEST_WIDTH; i++) {
                     s[i] = nodes[(level_base + 2 * t) * p2kb::DIGEST_WIDTH + i];
-                    s[p2kb::DIGEST_WIDTH + i] = nodes[(level_base + 2 * t + 1) * p2kb::DIGEST_WIDTH + i];
+                    s[p2kb::DIGEST_WIDTH + i] =
+                        nodes[(level_base + 2 * t + 1) * p2kb::DIGEST_WIDTH + i];
                 }
                 p2kb::permute(s);
 #pragma unroll
+                // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
                 for (uint i = 0; i < p2kb::DIGEST_WIDTH; i++) {
                     nodes[(next_base + t) * p2kb::DIGEST_WIDTH + i] = s[i];
                 }
@@ -317,10 +364,17 @@ struct PathsParams {
 // Tree: 0 for KoalaBear-16, 1 for BN254 (the same code under two getter names).
 template <uint Tree>
 SP1_LAUNCH_BOUNDS(1024)
-kernel void compute_paths(constant PathsParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS) {
+kernel void compute_paths(
+    constant PathsParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]) {
     const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over queries; the path walk inside is scalar
     for (ulong i = ulong(blockIdx.x) * blockDim.x + threadIdx.x; i < p.num_indices; i += stride) {
         ulong idx = (1ul << p.stored_height) - 1 + (p.indices[i] >> p.index_shift);
+        // @sp1-loop: path walk: scalar index and uint4 copies, no private array, no call
         for (ulong k = 0; k < p.stored_height; k++) {
             const ulong sibling = ((idx - 1) ^ 1) + 1;
             const device uint4* from =
@@ -335,12 +389,21 @@ kernel void compute_paths(constant PathsParams& p [[buffer(0)]], SP1_KERNEL_INDE
 }
 
 // @sp1-kernel compute_paths_merkle_tree_koala_bear_16_kernel args=ptr,u64,u64,ptr,u64,u64,ptr,u64
-template [[host_name("compute_paths_merkle_tree_koala_bear_16_kernel")]] kernel void compute_paths<0>(
-    constant PathsParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS);
+template [[host_name("compute_paths_merkle_tree_koala_bear_16_kernel")]] kernel void
+compute_paths<0>(
+    constant PathsParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]);
 
 // @sp1-kernel compute_paths_merkle_tree_bn254_kernel args=ptr,u64,u64,ptr,u64,u64,ptr,u64
 template [[host_name("compute_paths_merkle_tree_bn254_kernel")]] kernel void compute_paths<1>(
-    constant PathsParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS);
+    constant PathsParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]);
 
 // ---- Openings ----
 
@@ -360,17 +423,25 @@ struct OpeningsParams {
 // (computeOpenings): z over the input batches, x over the queries, y over the columns.
 template <uint Tree>
 SP1_LAUNCH_BOUNDS(1024)
-kernel void compute_openings(constant OpeningsParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS) {
+kernel void compute_openings(
+    constant OpeningsParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]) {
     const ulong stride_x = ulong(blockDim.x) * gridDim.x;
     const ulong stride_y = ulong(blockDim.y) * gridDim.y;
     const ulong stride_z = ulong(blockDim.z) * gridDim.z;
+    // @sp1-loop: grid-stride copy, scalar indices, no private array, no call
     for (ulong b = ulong(blockIdx.z) * blockDim.z + threadIdx.z; b < p.num_inputs; b += stride_z) {
         const device uint* in = p.inputs[b].p;
         const ulong offset = p.batch_offsets[b];
         const ulong batch_size = p.batch_sizes[b];
+        // @sp1-loop: grid-stride copy, scalar indices, no private array, no call
         for (ulong i = ulong(blockIdx.x) * blockDim.x + threadIdx.x; i < p.num_indices;
              i += stride_x) {
             const ulong row = p.indices[i];
+            // @sp1-loop: grid-stride copy, scalar indices, no private array, no call
             for (ulong j = ulong(blockIdx.y) * blockDim.y + threadIdx.y; j < batch_size;
                  j += stride_y) {
                 p.outputs[i * p.num_opening_values + j + offset] = in[j * p.matrix_height + row];
@@ -381,8 +452,17 @@ kernel void compute_openings(constant OpeningsParams& p [[buffer(0)]], SP1_KERNE
 
 // @sp1-kernel compute_openings_merkle_tree_koala_bear_16_kernel args=ptr,ptr,ptr,u64,u64,ptr,ptr,u64,u64
 template [[host_name("compute_openings_merkle_tree_koala_bear_16_kernel")]] kernel void
-compute_openings<0>(constant OpeningsParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS);
+compute_openings<0>(
+    constant OpeningsParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]);
 
 // @sp1-kernel compute_openings_merkle_tree_bn254_kernel args=ptr,ptr,ptr,u64,u64,ptr,ptr,u64,u64
 template [[host_name("compute_openings_merkle_tree_bn254_kernel")]] kernel void compute_openings<1>(
-    constant OpeningsParams& p [[buffer(0)]], SP1_KERNEL_INDEX_ARGS);
+    constant OpeningsParams& p [[buffer(0)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]],
+    uint3 gridDim [[threadgroups_per_grid]]);

@@ -17,11 +17,13 @@ kernel void x1_permute(device const uint* in [[buffer(0)]], device uint* out [[b
     }
     uint s[p2kb::WIDTH];
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < p2kb::WIDTH; k++) {
         s[k] = in[i * p2kb::WIDTH + k];
     }
     p2kb::permute(s);
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < p2kb::WIDTH; k++) {
         out[i * p2kb::WIDTH + k] = s[k];
     }
@@ -35,6 +37,7 @@ kernel void x1_permute_quad(device const uint* in [[buffer(0)]], device uint* ou
                             uint threads [[threads_per_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint rc[p2kb::ROUNDS_F * p2kb::WIDTH];
+    // @sp1-loop: copies constants to threadgroup memory; no private array, no call
     for (uint k = rank; k < p2kb::ROUNDS_F * p2kb::WIDTH; k += threads) {
         rc[k] = p2kb::EXT_RC[k];
     }
@@ -44,12 +47,14 @@ kernel void x1_permute_quad(device const uint* in [[buffer(0)]], device uint* ou
     const uint state = min(q, n - 1);
     uint x[4];
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < 4; k++) {
         x[k] = in[state * p2kb::WIDTH + 4 * c.j + k];
     }
     p2kb::quad::permute(x, c);
     if (q < n) {
 #pragma unroll
+        // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
         for (uint k = 0; k < 4; k++) {
             out[q * p2kb::WIDTH + 4 * c.j + k] = x[k];
         }
@@ -65,13 +70,16 @@ kernel void x1_permute_bench(device uint* io [[buffer(0)]], constant uint& n [[b
     }
     uint s[p2kb::WIDTH];
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < p2kb::WIDTH; k++) {
         s[k] = io[i * p2kb::WIDTH + k];
     }
+    // @sp1-loop: test-only: inlined permute repeated in registers
     for (uint r = 0; r < reps; r++) {
         p2kb::permute(s);
     }
 #pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint k = 0; k < p2kb::WIDTH; k++) {
         io[i * p2kb::WIDTH + k] = s[k];
     }
