@@ -3,7 +3,9 @@
 //! On CUDA, HIP and SYCL, `sys/lib/zerocheck/layout_check.cu` exports one
 //! `extern "C" const uint32_t* zerocheck_layout_*()` per `#[repr(C)]` struct that the zerocheck
 //! kernels read, returning `[sizeof(T), offsetof(T, f0), ...]` of the C side. Only the test
-//! `zerocheck/tests/ffi_layout.rs` calls them; no crate on the server path does.
+//! `zerocheck/tests/ffi_layout.rs` calls them; no crate on the server path does. On Metal they are
+//! also declared in `sys/src/kernels.rs`, so H2's ABI coverage audit knows every symbol this
+//! backend exports (they count as "not required": no non-test user).
 //!
 //! On Metal the C side of those structs is the MSL zerocheck headers, which I3a/I3b write. Until
 //! then each probe panics with "not ported" and the probe's name, exactly like an unported getter

@@ -73,6 +73,9 @@ def list_tests(exe, cwd, ignored):
 def classify(rc, output, timed_out):
     if timed_out:
         return "timeout", ""
+    # A pass wins over every message below: some tests provoke a budget refusal on purpose.
+    if rc == 0 and re.search(r"test result: ok\. 1 passed", output):
+        return "pass", ""
     m = re.search(r"sp1-gpu-sys \(Metal\): a ([0-9.]+ GiB) allocation does not fit in the Metal working-set "
                   r"budget: ([0-9.]+ GiB) in use of ([0-9.]+ GiB)", output)
     if m:
@@ -88,8 +91,6 @@ def classify(rc, output, timed_out):
     for pat in ELF_PATTERNS:
         if pat.search(output):
             return "needs-elf", ""
-    if rc == 0 and re.search(r"test result: ok\. 1 passed", output):
-        return "pass", ""
     if rc == 0 and re.search(r"test result: ok\. 0 passed", output):
         return "fail", "the test did not run (0 passed; name filter?)"
     panic = ""

@@ -487,6 +487,16 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaises(g.GenError):
             g.cfg_eval("mystery_flag")
 
+    def test_test_cut(self):
+        # T3: a `#[cfg(test)] mod name;` declaration does not end the production part of a file;
+        # an inline `#[cfg(test)] mod name {` does.
+        decl = "mod a;\n#[cfg(test)]\nmod host_path_tests;\npub fn f() { live_getter(); }\n"
+        self.assertEqual(g.test_cut(decl), decl)
+        inline = "pub fn f() { live_getter(); }\n#[cfg(test)]\nmod tests {\n    use_it();\n}\n"
+        self.assertEqual(g.test_cut(inline), "pub fn f() { live_getter(); }\n")
+        both = decl + "#[cfg(test)]\npub mod tests\n{\n}\n"
+        self.assertEqual(g.test_cut(both), decl)
+
 
 class RealTreeTests(unittest.TestCase):
     """The checked-in sources: counts the PLAN states (with the H2 erratum for 272 -> 267)."""
