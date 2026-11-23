@@ -115,6 +115,15 @@ fn air_targets_reads_triples() {
     assert_eq!(triples, ["air64_v28-apple-macosx26.0.0", "air64_v29-apple-macosx27.2.0"]);
 }
 
+/// F2: with function constants, metallib's string table puts `air.static_init` and
+/// `air.fc_initializer` right after the triple, with no separator.
+#[test]
+fn air_targets_stop_after_the_os_version() {
+    let bytes = b"\x0032023.922.4air64_v28-apple-macosx26.0.0air.static_initair.fc_initializer\0                  air64_v28-apple-macosx26.0.0\0air64_v28-applex\0";
+    let triples: Vec<String> = air_targets(bytes).into_iter().collect();
+    assert_eq!(triples, ["air64_v28-apple-macosx26.0.0"]);
+}
+
 #[test]
 fn key_follows_sources_includes_and_min_macos() {
     let tc = toolchain();

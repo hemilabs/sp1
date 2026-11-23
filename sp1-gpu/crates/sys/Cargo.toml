@@ -22,6 +22,13 @@ metal = "0.29"
 [dev-dependencies]
 slop-algebra = { workspace = true }
 
+# F2's field conformance test (tests/metal_fields_f2.rs) checks the MSL septic and BN254 Fr
+# headers against these Rust references. Workspace path crates only; macOS-only like `metal`.
+# (F2 also uses slop-algebra, which F1's [dev-dependencies] entry above already provides.)
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sp1-hypercube = { workspace = true }
+slop-bn254 = { workspace = true }
+
 [build-dependencies]
 sp1-core-executor = { workspace = true }
 sp1-core-machine = { workspace = true }
