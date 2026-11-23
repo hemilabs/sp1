@@ -7735,6 +7735,7 @@ dependencies = [
  "slop-commit",
  "slop-futures",
  "slop-koala-bear 6.8.1",
+ "slop-matrix",
  "slop-merkle-tree",
  "slop-multilinear",
  "slop-stacked",
