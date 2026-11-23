@@ -17,6 +17,11 @@ sp1-primitives = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.29"
 
+# F1: the field conformance test (`tests/metal_fields.rs`) checks the Metal KoalaBear headers against
+# Plonky3's field traits. slop-algebra is a workspace crate (it re-exports p3-field).
+[dev-dependencies]
+slop-algebra = { workspace = true }
+
 [build-dependencies]
 sp1-core-executor = { workspace = true }
 sp1-core-machine = { workspace = true }
