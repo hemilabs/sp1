@@ -98,6 +98,9 @@ fn size_classes_follow_the_sycl_rounding() {
     assert_eq!(alloc::size_class(3 * MIB), 3 * MIB);
     assert_eq!(alloc::size_class(3 * MIB - 1000), 3 * MIB);
     assert_eq!(alloc::size_class((1 << 30) + 1), (1 << 30) + (1 << 26));
+    // Near the top of the range the rounding saturates instead of overflowing.
+    assert_eq!(alloc::size_class(u64::MAX), u64::MAX);
+    assert_eq!(alloc::size_class(u64::MAX - (1 << 40)), u64::MAX);
     for bytes in [1, 4095, 4097, MIB - 1, MIB + 1, 7 * MIB + 3, (5 << 30) + 12345] {
         let c = alloc::size_class(bytes);
         assert!(c >= bytes && c <= bytes + bytes / 16 + 4096, "{bytes} -> {c}");
@@ -302,6 +305,57 @@ fn a_new_block_reuses_a_larger_cached_one_before_evicting() {
     alloc::release_cached();
 }
 
+/// SYCL's floor: a request under 16 MiB near the budget evicts rather than pinning a larger
+/// cached block, so that the next request still fits.
+#[test]
+fn small_requests_under_pressure_evict_instead_of_reusing_a_larger_block() {
+    let _g = setup();
+    budget::set_limit_override(Some(64 * MIB));
+    unsafe {
+        let held = malloc_async(32 * MIB as usize, 1);
+        let a = malloc_async(32 * MIB as usize, 1);
+        free_async(a, 1);
+        let before = alloc::stats();
+        assert_eq!(before.cached_bytes, 32 * MIB);
+        let small = malloc_async(8192, 1);
+        let after = alloc::stats();
+        // (Metal may hand the evicted block's address out again, so the capacity tells them apart.)
+        assert_eq!(after.counters.pressure_reuses, before.counters.pressure_reuses);
+        assert_eq!(after.counters.evicted_bytes - before.counters.evicted_bytes, 32 * MIB);
+        assert_eq!(addr::resolve_device(small).unwrap().region.capacity, 8192);
+        // The room the eviction made serves the next request.
+        let next = malloc_async(16 * MIB as usize, 1);
+        free_async(next, 1);
+        free_async(small, 1);
+        free_async(held, 1);
+    }
+    alloc::release_cached();
+}
+
+/// Pressure reuse takes a block of at most four times the request; a larger one is evicted.
+#[test]
+fn pressure_reuse_is_bounded_to_four_times_the_request() {
+    let _g = setup();
+    budget::set_limit_override(Some(256 * MIB));
+    unsafe {
+        let held = malloc_async(140 * MIB as usize, 1);
+        let a = malloc_async(100 * MIB as usize, 1);
+        free_async(a, 1);
+        let before = alloc::stats();
+        assert_eq!(before.cached_bytes, 100 * MIB);
+        // 20 MiB fresh does not fit beside 140 MiB live and 100 MiB cached; the cached block is
+        // five times the request, so it is evicted rather than held.
+        let b = malloc_async(20 * MIB as usize, 1);
+        let after = alloc::stats();
+        assert_eq!(addr::resolve_device(b).unwrap().region.capacity, 20 * MIB);
+        assert_eq!(after.counters.pressure_reuses, before.counters.pressure_reuses);
+        assert_eq!(after.counters.evicted_bytes - before.counters.evicted_bytes, 100 * MIB);
+        free_async(b, 1);
+        free_async(held, 1);
+    }
+    alloc::release_cached();
+}
+
 #[test]
 fn eviction_makes_room_largest_first_only_until_it_fits() {
     let _g = setup();
@@ -325,6 +379,10 @@ fn eviction_makes_room_largest_first_only_until_it_fits() {
         // Past the cache's cap a freed block is released, after waiting for the streams.
         assert_eq!(alloc::stats().cached_bytes, 8 * MIB);
         assert_eq!(take_calls(), vec![Call::SynchronizeAll]);
+        let counted = alloc::stats().counters;
+        assert_eq!(counted.over_cap_releases - after.counters.over_cap_releases, 1);
+        assert_eq!(counted.over_cap_bytes - after.counters.over_cap_bytes, 100 * MIB);
+        assert!(counted.over_cap_wait_ns > after.counters.over_cap_wait_ns);
     }
     alloc::release_cached();
 }
@@ -366,8 +424,34 @@ fn single_buffers_are_capped_at_max_buffer_length() {
         assert!(r != SUCCESS && r != OUT_OF_MEMORY, "a clear error, not out of memory");
         assert!(matches!(alloc::last_error(), Some(AllocError::TooLarge { .. })));
         assert!(cuda_malloc_host(&mut p, max as usize + 1) != SUCCESS);
+        // A caller's underflow: too large, not out of memory, and no abort or cache drain.
+        let drains = alloc::stats().counters.drain_retries;
+        for bytes in [usize::MAX, usize::MAX - (1 << 40)] {
+            assert!(cuda_malloc(&mut p, bytes) != OUT_OF_MEMORY);
+            assert!(matches!(alloc::last_error(), Some(AllocError::TooLarge { .. })));
+            assert!(cuda_malloc_async(&mut p, bytes, stream(1)) != OUT_OF_MEMORY);
+            assert!(matches!(alloc::last_error(), Some(AllocError::TooLarge { .. })));
+        }
+        assert_eq!(alloc::stats().counters.drain_retries, drains);
     }
     assert_eq!(alloc::stats().counters.fresh_allocs, fresh);
+}
+
+/// A request at most `maxBufferLength` whose size class is above it gets a block of its own size
+/// rounded to pages, not a refusal. Only the block size is checked (no buffer is created).
+#[test]
+fn requests_whose_class_passes_max_buffer_length_still_fit() {
+    let max = budget::budget().unwrap().max_buffer_length;
+    let class = alloc::size_class(max);
+    if class == max {
+        println!("maxBufferLength {max} is a size class; nothing to check");
+        return;
+    }
+    assert!(class > max);
+    assert_eq!(alloc::block_size(max, max), Some(max));
+    assert_eq!(alloc::block_size(max - 1, max), Some(max));
+    assert_eq!(alloc::block_size(max + 1, max), None);
+    assert_eq!(alloc::block_size(MIB + 1, max), Some(alloc::size_class(MIB + 1)));
 }
 
 #[test]
@@ -428,6 +512,10 @@ fn registered_host_memory_reaches_the_gpu() {
         // Overlapping again is refused; the neighbouring memory on a shared page is not.
         assert!(cuda_host_register(base.add(10) as *const c_void, 64) != SUCCESS);
         assert_eq!(alloc::last_error(), Some(AllocError::AlreadyRegistered));
+        assert!(
+            cuda_host_register(base.sub(1) as *const c_void, 8) != SUCCESS,
+            "overlaps the start"
+        );
         let next = base.add(4000);
         assert!(cuda_host_register(next as *const c_void, 4096) == SUCCESS);
 
@@ -473,6 +561,11 @@ fn refused_registrations_succeed_without_a_buffer() {
         assert_eq!(alloc::stats().counters.unbacked_registrations - before, 1);
         assert!(addr::resolve_host(v.as_ptr() as usize).is_none());
         assert!(cuda_host_register(v.as_ptr() as *const c_void, v.len()) != SUCCESS);
+        // An overlap at another start pointer is refused too.
+        assert!(cuda_host_register(v.as_ptr().add(5000) as *const c_void, 64) != SUCCESS);
+        assert_eq!(alloc::last_error(), Some(AllocError::AlreadyRegistered));
+        // A range past the address space is refused, not wrapped.
+        assert!(cuda_host_register(v.as_ptr() as *const c_void, usize::MAX) != SUCCESS);
         assert!(cuda_host_unregister(v.as_ptr() as *const c_void) == SUCCESS);
         assert!(cuda_host_unregister(v.as_ptr() as *const c_void) != SUCCESS);
     }
@@ -528,6 +621,40 @@ fn the_device_scope_counts_every_metal_allocation() {
         free_async(q, 1);
     }
     drop(outside);
+    alloc::release_cached();
+}
+
+/// The default scope under pressure: eviction is checked against `currentAllocatedSize`, which
+/// drops when an evicted buffer is released, and a request that cannot fit is refused.
+#[test]
+fn the_device_scope_evicts_and_refuses_against_current_allocated_size() {
+    let _g = setup();
+    budget::set_scope_override(Some(BudgetScope::Device));
+    let device = alloc::device().unwrap();
+    unsafe {
+        let a = malloc_async(48 * MIB as usize, 1);
+        let b = malloc_async(48 * MIB as usize, 1);
+        free_async(a, 1);
+        free_async(b, 1);
+        // Everything else in the process, plus room for 200 MiB of this allocator.
+        let base = device.current_allocated_size() - 96 * MIB;
+        budget::set_limit_override(Some(base + 200 * MIB));
+        let before = alloc::stats();
+        assert_eq!(before.cached_bytes, 96 * MIB);
+        // 120 MiB beside 96 MiB cached is 16 MiB over: one 48 MiB block is evicted.
+        let c = malloc_async(120 * MIB as usize, 1);
+        let after = alloc::stats();
+        assert_eq!(after.counters.evicted_bytes - before.counters.evicted_bytes, 48 * MIB);
+        assert_eq!(after.cached_bytes, 48 * MIB);
+        assert!(device.current_allocated_size() <= base + 168 * MIB + MIB);
+        // A second 120 MiB cannot fit even with the cache evicted.
+        let mut p: *mut c_void = ptr::null_mut();
+        assert!(cuda_malloc_async(&mut p, 120 * MIB as usize, stream(1)) == OUT_OF_MEMORY);
+        assert!(matches!(alloc::last_error(), Some(AllocError::OverBudget { .. })));
+        assert_eq!(alloc::stats().cached_bytes, 0);
+        free_async(c, 1);
+    }
+    budget::set_limit_override(None);
     alloc::release_cached();
 }
 
@@ -608,8 +735,38 @@ fn first_touch_cost_of_fresh_and_reused_blocks() {
         free_async(small, 1);
         println!(
             "256 MiB fresh: alloc {alloc_fresh:?} + first touch {touch_fresh:?}; reused: alloc \
-             {alloc_reused:?} + touch {touch_reused:?}; fresh 4 KiB alloc {alloc_small:?}"
+             {alloc_reused:?} + touch {touch_reused:?}; first fresh 4 KiB alloc {alloc_small:?}"
         );
+        // Steady state: fresh blocks once the device and the allocator are warm (each held, so
+        // none comes from the cache), then alloc+free cycles of a cached block.
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        for bytes in [4096usize, MIB as usize, 8 * MIB as usize] {
+            let mut times = Vec::new();
+            let mut held = Vec::new();
+            for _ in 0..20 {
+                let t = Instant::now();
+                held.push(malloc_async(bytes, 1));
+                times.push(t.elapsed());
+            }
+            for p in held {
+                free_async(p, 1);
+            }
+            alloc::release_cached();
+            times.sort();
+            println!(
+                "{profile}: fresh {bytes} B alloc min {:?} median {:?} max {:?}",
+                times[0], times[10], times[19]
+            );
+        }
+        let p = malloc_async(64 * 1024, 1);
+        free_async(p, 1);
+        let n = 10_000u32;
+        let t = Instant::now();
+        for _ in 0..n {
+            let p = malloc_async(64 * 1024, 1);
+            free_async(p, 1);
+        }
+        println!("{profile}: cached 64 KiB alloc+free cycle {:?}", t.elapsed() / n);
     }
     alloc::release_cached();
 }

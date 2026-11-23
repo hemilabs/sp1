@@ -12,8 +12,9 @@
 //! - a request takes a cached block of its size, else one up to twice its size (the sumcheck
 //!   rounds halve their buffers);
 //! - **first touch is the cost** (a fresh 1 GiB buffer costs about 58 ms on first touch, E17):
-//!   when a new block would not fit in the budget, the smallest cached block that is large enough
-//!   is reused before anything is evicted, and only then are cached blocks evicted, largest
+//!   when a new block of at least 16 MiB would not fit in the budget, the smallest cached block
+//!   that is large enough (and at most four times its size) is reused before anything is evicted
+//!   (SYCL's floor; the ratio bound is Metal's), and only then are cached blocks evicted, largest
 //!   first, only until the request fits;
 //! - when Metal itself refuses a buffer (nil), the whole cache is released and the allocation
 //!   is tried once more (drain and retry), then it fails with out-of-memory;
@@ -54,10 +55,11 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{c_int, c_void, CStr},
     fmt,
     sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock},
+    time::Instant,
 };
 
 use metal::{
@@ -341,14 +343,45 @@ fn page_size() -> usize {
 }
 
 /// The size class of a request (SYCL's `round_alloc_size`): up to 1 MiB, a multiple of 4 KiB;
-/// above it, a multiple of a sixteenth of its power of two.
+/// above it, a multiple of a sixteenth of its power of two. Saturates at `u64::MAX` (no class
+/// that large can be allocated; [`alloc_device`] refuses it as too large).
 pub fn size_class(bytes: u64) -> u64 {
     if bytes <= 1 << 20 {
         return bytes.max(1).div_ceil(4096) * 4096;
     }
     let step = 1u64 << (63 - bytes.leading_zeros() - 4);
-    bytes.div_ceil(step) * step
+    bytes.div_ceil(step).saturating_mul(step)
 }
+
+/// The capacity [`alloc_device`] gives a request of `bytes`, or `None` when no buffer can be that
+/// large: its size class, or, when only the rounding goes past `maxBufferLength`, the request
+/// rounded up to whole pages (or the request itself).
+pub fn block_size(bytes: u64, max_buffer_length: u64) -> Option<u64> {
+    if bytes > max_buffer_length {
+        return None;
+    }
+    let class = size_class(bytes);
+    if class <= max_buffer_length {
+        return Some(class);
+    }
+    let page = page_size() as u64;
+    let paged = bytes.div_ceil(page).saturating_mul(page);
+    Some(if paged <= max_buffer_length { paged } else { bytes })
+}
+
+/// Pressure reuse (a larger cached block instead of a fresh one) only serves requests of at least
+/// this many bytes, as SYCL's `cached_malloc` (`s >= 16 MiB`): smaller requests evict instead, so
+/// that a small request near the budget does not pin a large block.
+pub const PRESSURE_REUSE_MIN_BYTES: u64 = 16 << 20;
+
+/// Pressure reuse takes a cached block of at most this many times the request (a Metal addition:
+/// SYCL takes any larger block). Past it the cached blocks are evicted, so that a request does not
+/// hold a block far larger than itself while later requests are refused.
+pub const PRESSURE_REUSE_MAX_RATIO: u64 = 4;
+
+/// How many ended phases [`phase_report`] keeps (the oldest are dropped past it), so that a
+/// long-running server that begins phases per proof does not grow without bound.
+pub const PHASE_HISTORY: usize = 4096;
 
 // ---------------------------------------------------------------------------------------------
 // Allocator state
@@ -392,8 +425,12 @@ pub struct PhaseStats {
 struct State {
     live: HashMap<u64, Live>,
     cache: BTreeMap<u64, Vec<Cached>>,
-    /// Host memory `cuda_host_register` accepted without a buffer (Metal refused its pages).
-    unbacked_registrations: HashSet<usize>,
+    /// Host memory `cuda_host_register` accepted without a buffer (Metal refused its pages):
+    /// start to end of each range.
+    unbacked_registrations: BTreeMap<usize, usize>,
+    /// Host ranges being registered (start to end), so that two concurrent registrations of
+    /// overlapping memory cannot both pass the overlap check.
+    registering: BTreeMap<usize, usize>,
     live_device_bytes: u64,
     cached_bytes: u64,
     host_bytes: u64,
@@ -405,10 +442,11 @@ struct State {
     peak_resident_bytes: u64,
     peak_device_allocated_bytes: u64,
     counters: Counters,
-    /// After `cuda_free_live_blocks`: frees of unknown pointers do nothing.
+    /// After `cuda_free_live_blocks`: `cuda_free_async` of an unknown pointer does nothing.
     live_blocks_freed: bool,
     phase: PhaseStats,
-    phases: Vec<PhaseStats>,
+    /// The last [`PHASE_HISTORY`] ended phases.
+    phases: VecDeque<PhaseStats>,
 }
 
 /// Counts since process start (see [`MemStats`]).
@@ -426,6 +464,12 @@ pub struct Counters {
     pub evicted_bytes: u64,
     /// Bytes released to Metal (evictions, frees past the cache cap, drains, host frees).
     pub released_bytes: u64,
+    /// Device frees that found the cache full ([`super::budget::POOL_CAP_ENV`]) and released the
+    /// block at once, their bytes, and the host time they spent waiting for every stream and
+    /// releasing (nanoseconds): the cost a larger cache cap would save (W6 tuning).
+    pub over_cap_releases: u64,
+    pub over_cap_bytes: u64,
+    pub over_cap_wait_ns: u64,
     /// Times the whole cache was released after Metal refused a buffer.
     pub drain_retries: u64,
     /// Allocations refused (budget or Metal).
@@ -479,9 +523,15 @@ impl State {
         self.take_at(size)
     }
 
-    /// The smallest cached block of at least `class`.
-    fn take_at_least(&mut self, class: u64) -> Option<(u64, Cached)> {
-        let (&size, _) = self.cache.range(class..).find(|(_, v)| !v.is_empty())?;
+    /// Under budget pressure: the smallest cached block of at least `class` and at most
+    /// [`PRESSURE_REUSE_MAX_RATIO`] times it, for requests of at least
+    /// [`PRESSURE_REUSE_MIN_BYTES`].
+    fn take_for_pressure(&mut self, class: u64) -> Option<(u64, Cached)> {
+        if class < PRESSURE_REUSE_MIN_BYTES {
+            return None;
+        }
+        let max = class.saturating_mul(PRESSURE_REUSE_MAX_RATIO);
+        let (&size, _) = self.cache.range(class..=max).find(|(_, v)| !v.is_empty())?;
         self.take_at(size)
     }
 
@@ -544,17 +594,18 @@ fn no_device() -> AllocError {
 pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>, AllocError> {
     let device = device().ok_or_else(no_device)?;
     let budget = budget::budget().ok_or_else(no_device)?;
-    let class = size_class(bytes);
-    if class > budget.max_buffer_length {
+    let Some(class) = block_size(bytes, budget.max_buffer_length) else {
         state().counters.failures += 1;
         return Err(AllocError::TooLarge { bytes, max_buffer_length: budget.max_buffer_length });
-    }
+    };
     let mut drained = false;
     loop {
         let mut s = state();
         let taken = match s.take_close(class) {
             Some(t) => Some((t, false)),
-            None if !s.fits(class, &budget, device) => s.take_at_least(class).map(|t| (t, true)),
+            None if !s.fits(class, &budget, device) => {
+                s.take_for_pressure(class).map(|t| (t, true))
+            }
             None => None,
         };
         if let Some(((size, cached), pressure)) = taken {
@@ -590,10 +641,9 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
         }
         s.pending_bytes += class;
         drop(s);
-        let buffer = new_shared_buffer(device, class);
-        let mut s = state();
-        s.pending_bytes -= class;
-        let Some(buffer) = buffer else {
+        let Some(buffer) = new_shared_buffer(device, class) else {
+            let mut s = state();
+            s.pending_bytes -= class;
             if drained {
                 s.counters.failures += 1;
                 return Err(AllocError::OutOfMemory { bytes });
@@ -605,11 +655,13 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
             release_moved(all);
             continue;
         };
-        drop(s);
+        // Still counted as pending, so that a concurrent budget check sees these bytes.
         observe_created(&buffer);
         let region = Arc::new(device_region(buffer, bytes, class));
-        addr::insert(region.clone());
+        // Pending to live in one critical section.
         let mut s = state();
+        addr::insert(region.clone());
+        s.pending_bytes -= class;
         s.live.insert(region.gpu, Live { region: region.clone(), is_async: stream.is_some() });
         s.live_device_bytes += class;
         s.counters.fresh_allocs += 1;
@@ -640,7 +692,13 @@ pub fn free_device(gpu: u64, stream: Option<StreamKey>) -> Result<(), AllocError
     }
     let mut s = state();
     let Some(live) = s.live.remove(&gpu) else {
-        return if s.live_blocks_freed { Ok(()) } else { Err(AllocError::InvalidPointer) };
+        // As CUDA's `cuda_free_async` (`stream.cu`): only the stream-ordered free of a block
+        // `cuda_free_live_blocks` already freed is a no-op; `cudaFree` still refuses it.
+        return if s.live_blocks_freed && stream.is_some() {
+            Ok(())
+        } else {
+            Err(AllocError::InvalidPointer)
+        };
     };
     addr::remove(gpu);
     let size = live.region.capacity;
@@ -655,7 +713,13 @@ pub fn free_device(gpu: u64, stream: Option<StreamKey>) -> Result<(), AllocError
     }
     s.releasing_bytes += size;
     drop(s);
+    let t = Instant::now();
     release_moved(vec![buffer]);
+    let waited = t.elapsed().as_nanos() as u64;
+    let mut s = state();
+    s.counters.over_cap_releases += 1;
+    s.counters.over_cap_bytes += size;
+    s.counters.over_cap_wait_ns += waited;
     Ok(())
 }
 
@@ -666,23 +730,28 @@ pub fn release_cached() -> u64 {
 }
 
 /// Frees every block `cuda_malloc_async` handed out that is still live, once every stream is
-/// idle, and makes frees of unknown pointers do nothing from then on (as CUDA's
-/// `cuda_free_live_blocks`, for a process about to stop using the GPU). Returns the bytes freed.
+/// idle, releases the cache (CUDA trims its pool to 0), and makes a later `cuda_free_async` of an
+/// unknown pointer do nothing (as CUDA's `cuda_free_live_blocks`, for a process about to stop
+/// using the GPU). Returns the requested bytes of the live blocks freed, as CUDA's.
 pub fn free_live_blocks() -> u64 {
     let mut s = state();
+    s.live_blocks_freed = true;
     let keys: Vec<u64> = s.live.iter().filter(|(_, l)| l.is_async).map(|(&k, _)| k).collect();
     let mut buffers = Vec::with_capacity(keys.len());
+    let mut freed = 0;
     for k in keys {
         if let Some(live) = s.live.remove(&k) {
             addr::remove(k);
             s.live_device_bytes -= live.region.capacity;
             s.releasing_bytes += live.region.capacity;
+            freed += live.region.len;
             buffers.push(live.region.buffer.clone());
         }
     }
-    s.live_blocks_freed = true;
+    buffers.extend(s.drain());
     drop(s);
-    release_moved(buffers)
+    release_moved(buffers);
+    freed
 }
 
 /// Tells the allocator that `stream` is being destroyed with its work finished: blocks it freed no
@@ -725,10 +794,9 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
         }
         s.pending_bytes += bytes;
         drop(s);
-        let buffer = new_shared_buffer(device, bytes);
-        let mut s = state();
-        s.pending_bytes -= bytes;
-        let Some(buffer) = buffer else {
+        let Some(buffer) = new_shared_buffer(device, bytes) else {
+            let mut s = state();
+            s.pending_bytes -= bytes;
             if drained {
                 s.counters.failures += 1;
                 return Err(AllocError::OutOfMemory { bytes });
@@ -740,7 +808,7 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
             release_moved(all);
             continue;
         };
-        drop(s);
+        // Still counted as pending, so that a concurrent budget check sees these bytes.
         observe_created(&buffer);
         let region = Arc::new(Region {
             gpu: buffer.gpu_address(),
@@ -751,8 +819,10 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
             len: bytes,
             capacity: bytes,
         });
-        addr::insert(region.clone());
+        // Pending to pinned in one critical section.
         let mut s = state();
+        addr::insert(region.clone());
+        s.pending_bytes -= bytes;
         s.host_bytes += bytes;
         s.note_peaks(device);
         return Ok(region);
@@ -784,16 +854,29 @@ pub fn free_host(ptr: usize) -> Result<(), AllocError> {
 /// The memory must stay allocated until [`unregister_host`].
 pub unsafe fn register_host(ptr: usize, bytes: u64) -> Result<bool, AllocError> {
     let device = device().ok_or_else(no_device)?;
-    if addr::host_overlaps(ptr, bytes) || state().unbacked_registrations.contains(&ptr) {
-        return Err(AllocError::AlreadyRegistered);
-    }
     let page = page_size();
+    // The caller's range and its pages; a range past the address space is not memory.
+    let user_end = usize::try_from(bytes)
+        .ok()
+        .and_then(|b| ptr.checked_add(b))
+        .ok_or(AllocError::InvalidPointer)?;
+    let end = user_end.checked_next_multiple_of(page).ok_or(AllocError::InvalidPointer)?;
+    {
+        let mut s = state();
+        if addr::host_overlaps(ptr, bytes)
+            || overlaps(&s.unbacked_registrations, ptr, user_end)
+            || overlaps(&s.registering, ptr, user_end)
+        {
+            return Err(AllocError::AlreadyRegistered);
+        }
+        s.registering.insert(ptr, user_end);
+    }
     let start = ptr & !(page - 1);
-    let end = (ptr + bytes as usize).div_ceil(page) * page;
     let buffer = new_no_copy_buffer(device, start as *mut c_void, (end - start) as u64);
     let Some(buffer) = buffer else {
         let mut s = state();
-        s.unbacked_registrations.insert(ptr);
+        s.registering.remove(&ptr);
+        s.unbacked_registrations.insert(ptr, user_end);
         s.counters.unbacked_registrations += 1;
         return Ok(false);
     };
@@ -808,18 +891,24 @@ pub unsafe fn register_host(ptr: usize, bytes: u64) -> Result<bool, AllocError> 
         len: bytes,
         capacity: bytes,
     });
-    addr::insert(region);
     let mut s = state();
+    addr::insert(region);
+    s.registering.remove(&ptr);
     s.registered_bytes += end as u64 - start as u64;
     s.note_peaks(device);
     Ok(true)
+}
+
+/// Whether `[start, end)` overlaps a range of `ranges` (start to end, disjoint).
+fn overlaps(ranges: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
+    ranges.range(..end).next_back().is_some_and(|(_, &e)| e > start)
 }
 
 /// Unregisters host memory registered at `ptr` (after every stream is idle).
 pub fn unregister_host(ptr: usize) -> Result<(), AllocError> {
     let Some(region) = addr::starting_at_host(ptr).filter(|r| r.kind == RegionKind::Registered)
     else {
-        return if state().unbacked_registrations.remove(&ptr) {
+        return if state().unbacked_registrations.remove(&ptr).is_some() {
             Ok(())
         } else {
             Err(AllocError::NotRegistered)
@@ -922,13 +1011,16 @@ pub fn begin_phase(name: &str) {
     if ended.name.is_empty() {
         ended.name = "start".to_string();
     }
-    s.phases.push(ended);
+    if s.phases.len() == PHASE_HISTORY {
+        s.phases.pop_front();
+    }
+    s.phases.push_back(ended);
 }
 
-/// Every ended phase, then the current one (peaks so far).
+/// The last [`PHASE_HISTORY`] ended phases, then the current one (peaks so far).
 pub fn phase_report() -> Vec<PhaseStats> {
     let s = state();
-    let mut report = s.phases.clone();
+    let mut report: Vec<PhaseStats> = s.phases.iter().cloned().collect();
     let mut current = s.phase.clone();
     if current.name.is_empty() {
         current.name = "start".to_string();

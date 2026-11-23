@@ -1,6 +1,7 @@
 //! H1a: `cuda_free_live_blocks` on Metal frees the blocks `cuda_malloc_async` handed out that are
-//! still live, and later frees of them do nothing (the Metal form of `free_live_blocks.rs`, which
-//! needs H1b's streams). A test binary of its own: afterwards every free in the process is a no-op.
+//! still live, releases the cache (CUDA trims its pool to 0), and later `cuda_free_async` calls of
+//! those blocks do nothing (the Metal form of `free_live_blocks.rs`, which needs H1b's streams). A
+//! test binary of its own: afterwards every stream-ordered free of an unknown pointer is a no-op.
 #![cfg(all(target_os = "macos", metal_backend))]
 
 use std::{ffi::c_void, ptr};
@@ -34,12 +35,17 @@ fn live_blocks_are_freed_and_their_later_frees_do_nothing() {
         assert_eq!(cuda_free_live_blocks(), SIZE, "only the live async block is freed");
         let after = alloc::stats();
         assert_eq!(before.live_device_bytes - after.live_device_bytes, SIZE as u64);
-        assert_eq!(after.cached_bytes, before.cached_bytes, "the cache is untouched");
+        assert_eq!(before.cached_bytes, SIZE as u64);
+        assert_eq!(after.cached_bytes, 0, "the cache is released, as CUDA trims its pool");
         assert!(addr::resolve_device(live as u64).is_none());
         assert!(addr::resolve_device(sync as u64).is_some());
-        // The owner's free comes later and does nothing: not a second free.
+        // The owner's stream-ordered free comes later and does nothing: not a second free.
         assert!(cuda_free_async(live, stream) == SUCCESS);
+        // A synchronous free of an unknown pointer is still an error, as `cudaFree`'s.
+        assert!(cuda_free(live) != SUCCESS);
+        assert_eq!(alloc::last_error(), Some(alloc::AllocError::InvalidPointer));
         assert!(cuda_free(sync) == SUCCESS);
         assert!(addr::resolve_device(sync as u64).is_none());
+        assert!(cuda_free(sync) != SUCCESS, "a double cudaFree is refused");
     }
 }
