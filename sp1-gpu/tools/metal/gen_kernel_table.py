@@ -99,11 +99,11 @@ MAX_THREADS_PER_THREADGROUP = 1024
 # extern blocks of `sys/src/logup_gkr.rs`; 267 are declared in compiled code.
 EXPECTED = {
     # X2 adds the two Metal-only deterministic-grind getters (`sys/src/challenger.rs`,
-    # `cfg(metal_backend)`): 269 declared. Live: 175 at H2 minus `G0`'s drop to 174 (the stale
-    # count every W1 kernel item reported), plus the two X2 getters, which sp1-gpu-challenger
-    # references: 176.
+    # `cfg(metal_backend)`): 269 declared. Live: 175 (T3's test_cut fix made
+    # `riscv_add_lookup_counts_kernel` live again), plus the two X2 getters, which
+    # sp1-gpu-challenger references: 177.
     "getters_declared": 269,
-    "getters_live": 176,
+    "getters_live": 177,
     "runtime_fns": 49,
     "runtime_statics": 4,
     "entry_points": 7,
