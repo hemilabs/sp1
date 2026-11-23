@@ -1,0 +1,611 @@
+# Metal port of sp1-gpu (SP1 GPU prover) to Apple Metal: master plan
+
+**Status: binding plan, revision 2 (2026-11-22).** This revision applies every erratum (E1–E17), missing item, re-ordering (R1–R5) and estimate change from `CRITIQUE.md`, plus the owner decisions of 2026-11-22 (section 12). Section 13 lists what changed from the draft and why. `CRITIQUE.md` stays unchanged as the evidence record; where this plan cites "E*n*", "R*n*" or "X*n*", the evidence is there.
+
+Repo: `/Users/user/zkminer/deps/sp1-metal`, branch `zkminer/metal` at `d20bbb645`. This equals hemilabs/sp1 `zkminer/pin-2026-11-17`, which zk-miner main pins; hemilabs/sp1 main `820d55ef6` contains it.
+Crate root for every relative path below: `sp1-gpu/crates/`. Kernels live in `sys/{include,lib}`. The runtime ABI is in `sys/src/runtime.rs`; the other live C entry points are in `sys/src/{dft,kernels}.rs` (E5).
+Consumer: zk-miner beta branch `metal-3.1-v2` (worktree `/Users/user/zkminer/zk-miner-wt-rebase-full`, `4d61d56`), crate `zkminer-prove-sp1`, which drives `sp1-gpu-server` through `sp1-sdk`/`sp1-cuda`.
+Pattern source: the finished risc0 Metal port, `/Users/user/zkminer/deps/risc0-3.1-rebased` (`docs/metal-port/{PLAN,CRITIQUE,BASELINES}.md`, `r17/`, `zkp/src/hal/metal`, `tools/metal_audit`).
+Target machine: Mac Studio M5 Max (32 GPU cores), 36 GB unified memory, macOS 27.2, Apple `metal` 32023.922 (offline toolchain via `source /Users/user/zkminer/env.sh`). No sudo, CLT only.
+
+Inputs: `scratch/sp1/P0/{arch,integration,lessons}/REPORT.md`, `arch/kernel-table.md` (279 `__global__`), `CRITIQUE.md` and its probes in `scratch/sp1/P0/critic/` (`probes/run.sh` reruns them). Statements marked **verified** were read in code or measured by the P0 agents or the critic. Section 11 lists claims that are still **unverified**.
+
+---
+
+## 1. Goals, scope, non-goals, status today
+
+### Goals
+1. **Run the full SP1 proving pipeline on the Apple GPU.** The order is:
+   - shard proving for core (tracegen, then commit, logup-GKR, zerocheck, jagged sumcheck, jagged eval, basefold/FRI);
+   - then compress and shrink with the same shard prover on the recursion machine;
+   - then the wrap STARK (Poseidon2-BN254 merkle plus MultiField32 challenger);
+   - then Groth16 on the GPU (goal 4).
+
+   Proofs must verify with the unchanged SP1 CPU verifier. **Determinism is defined up to the grinding witness** (E1): PoW grinding is a first-wins race on CUDA (`challenger.cuh:176-210`) and on the CPU (`find_any`), and the witness is observed, so later query indices depend on it. Required:
+   - every transcript is equal to the CPU (slop/p3) backend up to and including each grind, for every deterministic stage: commitments, sumcheck messages, openings;
+   - every proof verifies;
+   - in **deterministic-grind test mode** (smallest witness; section 3.0) the full proof bytes equal the CPU prover's for a fixed shard and 20 repeated runs are byte-identical.
+2. **Ship `sp1-gpu-server-metal`.** It is a macOS arm64 server binary that speaks the unchanged `sp1-cuda` bincode protocol (Setup / ProveWithMode / Destroy over the unix socket). zk-miner's `zkminer-prove-sp1` must discover it, size it, schedule it and benchmark it on Macs, as the risc0 Metal worker is today.
+3. **Performance first, ship decision later** (owner, 2026-11-22). The target is risc0-parity scoring: about 2.7 M SP1 c/s on `zkop-mix` (50,007,139 cycles in about 18.5 s of `stark_secs`) on the M5 Max, with a correct and deterministic path first. No speed bar gates the beta yet; the owner decides from measurements whether it is fast enough. The blended-score analysis (section 8, E10/X1) is information for that decision, not a gate.
+4. **Groth16 on the GPU (in scope, mainline).** A Metal Groth16 prover for the gnark proof format (R1CS solve, MSM G1/G2, computeH NTT), reusing the risc0 Metal MSM/NTT/computeH. It is scheduled after the server works end to end (W5). Rationale: section 6 W5.
+5. **Full parity with CUDA (end goal).** Everything that runs on the CUDA server path must eventually run on Metal. Metal-only starting defaults (section 2.2, X4) are allowed only as recorded deviations. Each has a parity item in W7 (or elsewhere, listed in the W7 ledger) with an acceptance test against CUDA behaviour and the CPU.
+
+### Scope
+- `sys`:
+  - a new Metal backend: `SP1_GPU_BACKEND=metal`, a `build.rs` branch, a Rust Metal runtime implementing the 49-function runtime ABI **plus the 7 live non-getter C entry points** (E5), and a getter→pipeline table for **272 declared / 175 live getters** (E5);
+  - MSL rewrites of the server-path kernels: 126 templates plus the NTT (about 18k CUDA lines; 73 simple, 42 medium, 11 hard);
+  - shared MSL headers: KoalaBear, KoalaBear ext4 (x^4 = 3), septic, BN254 Fr/Fq/Fq2 and curve points, Poseidon2 KB16 and BN254-3;
+  - the Groth16 kernels (W5) and, for parity, the PLONK, tracegen and off-default kernels (W7).
+- Rust GPU crates on the server path:
+  - `cuda` (runtime wrapper), `host_alloc`, `commit`, `merkle_tree`, `challenger`, `logup_gkr`, `zerocheck`, `jagged_*`, `basefold`, `tracegen`, `shard_prover`, `prover_components`, `server`, `utils`; later `groth16` (W5) and `plonk` (W7);
+  - backend branches: **61 `BACKEND`/cfg references across 21 files** (E15), each given an explicit Metal arm by H3; the rest of the crates is untouched.
+- SP1-side blockers S1–S12 from the integration report: `crates/cuda`, `crates/sdk`, `gnark-ffi`.
+- The zk-miner integration items Z2–Z22, plus ZS11/ZS12/KS1.
+- Conformance harnesses (T2′, T3), end-to-end tests, benchmarks, packaging, CI build, and fork build checks for Linux/Windows (C1).
+
+### Non-goals
+- **Grid-sync kernels, CUDA graphs and dynamic parallelism.** The STARK server path uses none of them (**verified**). The one grid sync in the Groth16 path (`r1cs_solver.cu:424`) becomes multi-pass in B1.
+- **Metal 4 tensors.** `MTLResidencySet` is **not** a Metal 4 API (macOS 15+) and is required (E2, section 3.3).
+- **HIP-only and SYCL-only variants** (RDNA NTT variants, wave64 paths). Parity (goal 5) is with CUDA. Vendor libraries used only by CUDA (sppark, cuPQC `nvidia-ntt`) are matched functionally by the Metal NTT, not ported.
+- Multi-GPU, cloud/EC2 (out of scope for now), sandbox/cgroup confinement on macOS. Confinement is documented parity with risc0 (Z4/Z11).
+- The native JIT executor (x86_64-Linux only; a CPU feature, not a GPU one). The Mac uses the portable executor.
+- Signing and notarization. The beta ships unsigned, as risc0 did.
+
+Everything else that CUDA runs (cooperative zerocheck, logup device rounds, all GPU tracegen chips, all challenger paths, separate recursion stream, `lde_fused`, GPU Groth16, PLONK wrap, CUDA's memory defaults) is in scope: initially deferred, then delivered by the parity ledger (W7).
+
+### Status today (verified)
+| Area | State |
+|---|---|
+| CUDA sources | 51,648 lines in `sys` (include 19.3k, lib 25.2k, sppark 9.2k); 279 `__global__`; Rust declares **272 getters, 175 called from non-test code** (`critic/live_getters.py`; the P0 count of 267/174 was low). |
+| Non-getter C ABI | 7 live entry points beyond `runtime.rs`: `sppark_init` (via `dft_init_default_stream`), `dft_init_twiddles`, `batch_coset_dft` (`sys/src/dft.rs:20-34`, used by `basefold/src/encoder.rs:127-155`); `zerocheck_coop_smem_cap`, `jagged_fold_metadata_block_dim`, `jagged_fold_metadata_section_size`, `logup_gkr_device_rounds` (`sys/src/kernels.rs:68,142,143,213`). On CUDA `batch_coset_dft` is sppark, not `kb_ntt` (`lib/ntt/CMakeLists.txt:29-31`); HIP uses `kb_ntt.cu`, SYCL `lib/sycl/ntt.cpp`. |
+| Portability layers | HIP: `hipcc` compiles the same `.cu` with a `gpu_compat.cuh` cg shim plus `kb_ntt.cu`. SYCL: `icpx` compiles 52 sources with a forced `gpu_backend.cuh`; getters return launch thunks that unpack `void**` by C++ parameter types; runtime is `lib/sycl/runtime.cpp` (1,085 lines), `ntt.cpp` (434). The CUDA runtime is `lib/runtime/stream.cu` (1,607 lines). Every PTX has a portable C++ path. **The same-.cu trick does not work for MSL** (address spaces, no `void**` launch). |
+| Runtime ABI | `sys/src/runtime.rs`: 49 extern fns. Categories: malloc/free/mem_get_info/release_cached; host/huge/register; memset/memcpy H2D/D2H/D2D sync and async; device sync; events create/timing/destroy/record/sync/elapsed/query; streams create/destroy/sync/wait_event/query; malloc_async/free_async; `cuda_launch_host_function`; `cuda_launch_kernel(ptr, grid, block, void** args, shmem, stream)`; mem pools; nvtx; `sp1_hip_*`, `sp1_video_memory_budget`, `sm_count`, `device_name`. |
+| Backend policy branches | 61 `BACKEND`/cfg references in 21 files. With `BACKEND="metal"`, every `!= "cuda"` test silently picks the AMD/Intel arm: `zerocheck/src/prover.rs:1275,1320` (`tuned_defaults()`), `prover_components/src/builder.rs:49-55,500` plus the tier code, `logup_gkr/src/sumcheck.rs:82`, `merkle_tree/src/single_layer.rs:315`, `server/src/main.rs` (removes `CUDA_VISIBLE_DEVICES`; fine). |
+| Forced GPU tracegen | `GlobalChip::supports_device_main_tracegen` returns `true` unconditionally (`tracegen/src/riscv/global.rs:59-61`), as do 8 recursion chips for main and preprocessed traces (`tracegen/src/recursion/*.rs:101`, dispatch `recursion/mod.rs:21-33,129-141`, partition `tracegen/src/lib.rs:82,170`). Only the RISC-V ALU chips have a switch (`SP1_GPU_TRACEGEN`, `riscv/mod.rs:31-49`). |
+| Server-path features | No thrust/CUB, no grid sync, no 64-bit atomics, no dynamic parallelism, no graphs; cg only 32-wide reductions. Rewrite counts: `cg::` 107, `__syncthreads` 127, `__shfl` 77, `__constant__` 75, `printf` 69, `__shared__` 36 (+12 extern). |
+| Inter-threadgroup waits | `scan.cuh:99` and `fold_metadata.cu:104` are **ticketed** look-backs (dynamic ticket from `atomicAdd(BlockCounter)`, `scan.cuh:69-75`, `fold_metadata.cu:50-55`). `logup_gkr/round.cu:357-359` is a threadfence last-block reduction with no spin; SYCL disables it with `logup_gkr_device_rounds() = 0` (host rounds). `scan.cuh` is used only by the Global-chip septic scan (`cuda/src/scan.rs`), not by the IOP. |
+| Zerocheck bytecode | 37 live interpreter entry points from about 5 templates (`lib/zerocheck/sequential.cu:126,439,542,644,785,942`): sequential kb/ext × {32…1024} (12), wave-uniform (5), bivariate (6), bivariate_vec 2/4/12 (3), vec4_uniform (3), cooperative (4). Core RiscvAir: 122 chips, 6,235 chunks, 1.67 M instructions, **max_reg ≤ 94**, tier use {32: 4,359; 64: 1,783; 128: 93}; compress max_reg 76; wrap 17 (`critic/zcstats.log`). |
+| Memory sizing | `gpu_memory_gb()` = `ceil(total) + 4` (`builder.rs:88-91`): 33 on this Mac, which selects the largest tier (402,653,184 elements, `:157`), `trace_buffer_count = 4` (`:98-104`), `separate_recursion_stream` (`:49-55`), `groth16_gpu = true` (`:500`), `drop_ldes`/`recompute_gkr` off. Four provers pre-allocate about 10.3 GiB of pinned trace buffers at Setup (`builder.rs:462-485`). A 16 GB Mac gets 15 and panics at `builder.rs:115`. |
+| CUDA 5090 profile | Kernels about 33% of wall, GPU idle about 61%, CPU executor 38% (`docs/5090_optimization_plan.md`). Per-shard peak: logup-GKR about 13 GiB, jagged about 9, zerocheck about 4.5, overall about 17.7 GiB. At 2^25: zerocheck 1.21 s, commit 0.41, jagged 0.19. |
+| CPU baseline on this Mac | Core proof of 14,966 cycles: 7.72 s / 10.8 GB RSS. Groth16 of 14,966 cycles: 108.2 s (core+compress 36.6, shrink 2.0, wrap STARK 46.9, gnark 22.7), 28 GB RSS. 4.5M cycles: 20.5 s (220K c/s). 31.5M cycles: runaway at defaults (80 GB + 43 GB swap, killed); 148.5 s (212K c/s), 24.9 GB with `SP1_GPU_ELEMENT_THRESHOLD=134217728 TRACE_CHUNK_SLOTS=2`. CPU floor about 0.21 M c/s. |
+| Benchmark metric | `stark_secs` (**verified**, E9): the benchmark times `prove(...).compressed().run()` = execution + core + compress tree, key setup outside the timer (`zkminer-prove-sp1/src/main.rs:3355-3371`); wrap timed as Groth16 minus compressed (`:3387-3406`); median of up to 3 runs within 60 s after a 200-iteration warm-up (`types.rs:200-226`). |
+| zk-miner | `sp1_server_name` metal→`None` (`discovery.rs:2079-2086`); `sp1-cuda` `start_server` panics on arm64 (`crates/cuda/src/server.rs:3,250-257`); worker device check is CUDA-only (`main.rs:1466-1488`); reaper reads `/proc` (`main.rs:969-1240`). |
+| Compiler facts (probed) | `-std=metal3.2` accepts lambdas (3.1 rejects them); lambdas in a loop with runtime-indexed registers are correct at -O2/-O0 for 4- and 16-byte registers up to 16 KB private per thread (E17). Template kernel plus `[[host_name]]` plus simdgroup reduce works. `unsigned __int128` in a kernel crashes the AGX compiler service at PSO creation. `[[max_total_threads_per_threadgroup]]` must precede `kernel void`. `device T* device*` struct members are rejected in metal 3.1/3.2/4.0; unqualified pointer members are rejected in 4.0 (E3). Default compile records `macosx27.2.0`/AIR v29; `-mmacosx-version-min=26.0` gives AIR v28 (E14). |
+| Metal runtime facts (probed, M5) | Missing residency on a pointer reached through a struct gives 1,048,575/1,048,576 wrong with status Completed (E2). Queue-level `MTLResidencySet`: 0 wrong, 4.4 µs per added buffer, 93–141 µs per commit. Serial encoder orders `gpuAddress`-only write→read with or without barriers; barriers cost nothing measurable; tiny dispatch 0.17 µs encode + 0.7 µs GPU (E12). 64 B readback round trip 106–154 µs mean for every wait mechanism (E11). Ticketed look-back correct at 1K/16K/64K threadgroups, 0.4 µs per hop; last-threadgroup counter with device-scope fences 2,000/2,000 (E7). `maxBufferLength` 21.06 GiB; working set 28.08 GiB; 1 GiB first touch 58 ms (E17). |
+| Disk | About 213 GB free after the owner's cleanup (2026-11-22). |
+
+---
+
+## 2. Target hardware and memory strategy
+
+### 2.1 Hardware matrix (SP1; owner decision D2)
+| Tier | Hardware | SP1 status |
+|---|---|---|
+| Not supported | Intel Macs, 8 GB, A-series | Worker refuses with a clear message. |
+| **Refused cleanly** | 16 GB base chips (working set about 10.7 GiB) | Clean refusal in the server (V1′) and in zk-miner sizing (ZS3/ZS12). **Never a panic** (today `builder.rs:115` panics). |
+| **Minimum target** | 24 GB M4/M5 base and Pro | Smallest Metal tier, one core worker, sequenced recursion/wrap/Groth16, lazy provers. Validated on owner hardware (ZS12). |
+| First tuned tier | 32–48 GB Pro/Max | Default tier. Tune on M4/M5 Pro (16–20 cores) and validate on the 32-core M5 Max. |
+| High end | 64 GB+ Max/Ultra | Larger tiers, concurrent core workers, CUDA-default memory configuration where it fits (PAR8). |
+
+Rules carried from risc0 section 9:
+- Never assume a fraction of RAM. Use `recommendedMaxWorkingSetSize` (28.08 GiB measured here) minus a host reserve.
+- Tune for 8–20 GPU cores. Never hard-code 32.
+- Cold start must be warmed at install or start, never inside a job deadline.
+
+### 2.2 Memory strategy (unified memory: one budget)
+On CUDA, VRAM (8.9–11.5 GB at the 134M/268M tiers) and host RSS (24–45 GB on the 5090 host) are separate. On a Mac they share one pool, and the unchanged CUDA sizing code picks the worst configuration for this Mac (E8). The strategy:
+1. **Metal sizing before any server run (V1′, W1).** `gpu_memory_gb()`'s `ceil(total) + 4` rule must never reach the >30 GB branch on Metal. An explicit Metal tier table keyed by the working-set budget sets `ELEMENT_THRESHOLD`, trace buffers and the flags below. S12 (`local_gpu_opts` sizing) and S8 (pinned allocator) land in W1, before any in-process E2E or server run (R1).
+2. **Metal starting defaults (X4, approved as starting defaults; parity in PAR7/PAR8/W5):**
+   - 1–2 trace buffers per prover, instead of 4;
+   - shrink and wrap provers built lazily (not in compressed mode), instead of at Setup;
+   - `drop_ldes` and `recompute_gkr` on;
+   - `groth16_gpu = false` (CPU gnark helper) until W5 passes, then the Metal GPU Groth16 becomes the default;
+   - a single stream (no `separate_recursion_stream`) until PAR7 measures it;
+   - one Metal core worker, one or two recursion provers, `TRACE_CHUNK_SLOTS=2` (`config.rs:219-239` defaults to 4 core workers, 8 recursion provers and buffers 4/8 with no backpressure).
+   Each deviation is listed in `docs/metal-port/PARITY.md` with its parity item.
+3. **Host↔device copies.** `cuda_malloc_host`, `host_alloc` and the pinned allocator (S8) return `contents()` of shared `MTLBuffer`s registered in the address map, so H2D/D2H between a registered host buffer and a device buffer is an in-stream blit or a host `memcpy` after the stream drains. Pageable host memory goes through a pooled shared staging buffer. **This is not yet zero-copy:** tracegen output is copied H2D into separate device tensors (`jagged_tracegen/src/lib.rs:941,1580`), so both copies live in the one pool. O13 lets the device tensor view the pinned buffer directly (Metal only); until then the tier table counts both copies.
+4. **Single budget, from the working set.** `cuda_mem_get_info` returns `(budget − allocated_by_us − host_reserve, budget)`, where `budget = SP1_METAL_MAX_WORKING_SET_BYTES` or `recommendedMaxWorkingSetSize`. The Metal tier table and `SP1_GPU_ELEMENT_THRESHOLD` derive from it.
+5. **Sequencing.** Core-phase pools are released before compress, compress before wrap, wrap before Groth16. CPU wrap needs about 18 GiB heap plus 7 GiB shared memory (4090 data, `main.rs:1900-1930`), which does not fit a 24 GB Mac: V5 (Metal wrap) is required for the 24 GB tier. gnark solve and prove (about 14 GiB peak for the stripped circuit) or the W5 Metal Groth16 (pk 5.86 GB + R1CS 2.44 GB) run only after the STARK pools are released.
+6. **Caching allocator (performance requirement too).** A fresh 1 GiB buffer costs 58 ms on first touch (E17), so reuse is mandatory. It is stream-ordered and size-pooled, with deferred returns (the SYCL runtime pattern plus risc0 F0). When an allocation fails it drains the pool and retries once, then errors (no silent OOM). It releases everything at `Destroy` and on job end. `sp1-gpu-cudart` already keeps a per-stream block cache (`cuda/src/stream.rs:471-545`): H1a must not double-cache. Single buffers are capped at `maxBufferLength` (21.06 GiB here).
+7. **Measurement (binding metric).** **GPU-resident bytes** (`currentAllocatedSize` plus the per-phase peak of allocator-held bytes) are the binding metric, next to `phys_footprint` of the whole server process group (`macos_group_footprint`), never RSS. memguard stops at 24 GiB and kills at 28 GiB of GPU-resident memory on this Mac. CPU-path memory (P1-MEM-CPU in the draft) does not predict this and is no longer a gate.
+
+---
+
+## 3. Architecture of the Metal backend
+
+### 3.0 Cross-cutting decisions
+| Topic | Decision |
+|---|---|
+| Backend selection | `SP1_GPU_BACKEND=metal` (auto-selected on `target_os="macos"`, `aarch64`). The cfg is `metal_backend`, alongside `hip_backend` and `sycl_backend`. `compile_error!` if `metal_backend` is enabled on a non-macOS target. **Every fork change is gated to macOS+metal** (the risc0 "Gate to Metal" rule); C1 proves Linux/Windows still build. |
+| Backend policy | Every `BACKEND`/cfg comparison (61 sites) gets an explicit Metal arm, owned by H3 (E15). No Metal behaviour may come from falling into a `!= "cuda"` arm by accident. |
+| Host language | **Rust over metal-rs 0.29**, the same as risc0, plus **hand-written `objc` `msg_send!` bindings for `MTLResidencySet`** (owner-approved X3; `objc` is already a metal-rs dependency, so no new crate). No ObjC++ and no C++ runtime. The Metal runtime lives in `sys/src/metal/` and exports the same symbols as `#[no_mangle] extern "C"`, so callers and every crate above `sys` are unchanged. |
+| Kernel source | Hand-written MSL in `sys/metal/{include,kernels}`, ported from SP1's **portable HIP/SYCL C++ paths**, not the PTX paths. No generated code, except the getter table and possibly zerocheck specialisation (I3d). |
+| Device pointer | A **device pointer is the buffer's `gpuAddress()`** (u64, valid inside device structs and pointer tables). Pointer arithmetic is preserved. An interval map (`BTreeMap<gpu_addr, (MTLBuffer, len, cpu_ptr)>`) resolves any `[addr, addr+len)` to `(buffer, offset)` for copies and host access. |
+| Residency (mandatory) | Every buffer the allocator hands out joins a **queue-level `MTLResidencySet`** (macOS 15+, fine for the macOS 26 minimum), committed only at flush time and only if it changed (E2). Fallback: untracked `MTLHeap` + `useHeap`. There is **no explicit-bind fallback**: SP1 keeps pointers in device memory (`JaggedMle`, `ChunkStatic`, `ChipLayout` tables), which binds cannot cover. Missing residency fails silently, so `SP1_METAL_DEBUG` checks that every pointer stored in a struct resolves to a resident buffer. |
+| Determinism and grinding | Determinism is "up to the grinding witness" (E1). A **deterministic-grind test mode** (owner-approved X2), `SP1_METAL_DETERMINISTIC_GRIND=1`, compiled only into test builds: on Metal the grind returns the smallest witness through a fixed-tree minimum; on the CPU it uses `find_first` (or replays the Metal witness). It touches shared challenger code in the fork, test builds only. Used by T2′, G-DET and I6/V4/V5/B4. |
+| Groth16 / R1CS | Until W5 the Groth16/R1CS hooks return `None` on Metal and the server uses the CPU gnark helper (S11). W5 implements them in MSL, reusing the risc0 Metal MSM/NTT/computeH, and flips the Metal default to GPU Groth16 once B4/B5 pass. S9: never enable `groth16-cuda` or ICICLE. |
+| HAL reuse from risc0 | **Copy and adapt, not share** (owner decision D3). The risc0 HAL is tied to risc0-zkp's `Hal` traits, while SP1 needs a C-ABI shim. Extracting a shared `zkminer-metal-rt` crate (pool, batching, archive loader, budget) is a later item (W8). |
+| Field headers | One MSL header set owned by F1/F2/B0. Never copy risc0 `fpext.h` math: KoalaBear has x^4 = 3 where BabyBear has x^4 = −11. Bit-exactness is checked against p3. BN254 headers for Groth16 may be copied from risc0 (gnark layout) and are conformance-tested again. |
+| Deployment target | All MSL is compiled with the kit's minimum macOS (`-mmacosx-version-min=26.0`, from `ZKMINER_MACOS_MIN`, never `MACOSX_DEPLOYMENT_TARGET`, which the kit refuses: `Makefile.mac:134`). The minimum is part of the metallib cache key; IR gates and archives use the same flags (E14). |
+| Setup checks | `core_setup_checks()` is 2 for CUDA GPU components (`prover_components/src/components.rs`). **Metal uses 1** (X5), documented in PARITY.md; a reviewer may object, and PAR12 makes CUDA's 2 selectable and tested. |
+| Parity ledger | `docs/metal-port/PARITY.md` lists every CUDA server-path feature, option, env var and getter with its Metal status (ported / deviation + parity item / approved exception). It is updated by every item that adds a deviation and closed by PAR13. |
+
+### 3.1 Runtime ABI (49 functions plus 7 entry points)
+| Group | CUDA fns | Metal implementation |
+|---|---|---|
+| Device memory | `cuda_malloc`, `cuda_free`, `cuda_malloc_async`, `cuda_free_async`, `cuda_mem_get_info`, `cuda_release_cached_memory`, `cuda_free_live_blocks`, mem-pool trio | Stream-ordered caching allocator over `newBufferWithLength(StorageModeShared)`; buckets by size class; every buffer joins the residency set (H1e) and leaves it on real release; async free returns the buffer to the pool when the stream's shared-event value passes. Mem-pool fns are config no-ops plus a release threshold. |
+| Host memory | `cuda_malloc_host`, `_huge`, `cuda_free_host(_huge)`, `cuda_host_register`/`unregister` | Shared `MTLBuffer` and its `contents()`, registered in the host map and the residency set. `host_register` wraps page-aligned memory with `newBufferWithBytesNoCopy` (falls back to an unregistered no-op when misaligned). |
+| Copies / memset | `cuda_mem_set(_async)`, `cuda_mem_copy_{h2d,d2h,d2d,h2h}(_async)` | Blit encoder in the stream's current command buffer (`fillBuffer`, `copyFromBuffer`). Sync variants flush and wait. Pageable host memory goes through the staging pool. D2H to pageable memory flushes, waits, then does a CPU `memcpy`. |
+| Streams | `cuda_stream_create`/`destroy`/`synchronize`/`query`/`wait_event` | Each task owns a main stream and an auxiliary H2D stream joined by events (`task.rs:272-287`), so **cross-queue event waits are required from day one** (E17). Start with one `MTLCommandQueue` per stream, each with a current command buffer plus a serial compute encoder; H1b measures one shared queue against one per stream (not covered by the probes). `synchronize` = flush + wait; `query` = completed value ≥ last submitted. |
+| Events | `cuda_event_create(_timing)`, `destroy`, `record`, `synchronize`, `query`, `elapsed_time` | `MTLSharedEvent` plus a monotonically increasing value. `record` = end the encoder and `encodeSignalEvent`. `stream_wait_event` = `encodeWaitForEvent` on the waiter's queue. Timing events use CB `GPUStartTime`/`GPUEndTime` (profiling only). |
+| Host callbacks | `cuda_launch_host_function` | Flush, signal, then an `MTLSharedEventListener` `notifyListener` block runs the fn (measured 147 µs mean round trip). This is the stream-callback future machinery `sp1-gpu-cudart` relies on. |
+| Launch | `cuda_launch_kernel(ptr, grid, block, args, shmem, stream)` | `ptr` is a `KernelPtr` from a getter, which maps to a pipeline id. Args are packed per the layout descriptor (3.3). **On every launch** the host checks: threadgroup memory (static plus dynamic) ≤ 32,768 bytes; `block ≤ pso.maxTotalThreadsPerThreadgroup`; and `block` is a multiple of `threadExecutionWidth` where the kernel assumes 32-wide simdgroups (E13; Rust hard-codes block sizes such as 256/512 in `challenger/src/grinding_challenger.rs`). Failures name the kernel. Then `setThreadgroupMemoryLength(shmem)` and `dispatchThreadgroups(grid, block)`. |
+| Device info | `cuda_device_synchronize`, `cuda_get_device_name`, `cuda_sm_count`, `sp1_video_memory_budget`, `sp1_hip_wave64`, `sp1_hip_arena_*` | Drain all queues. Name from `MTLDevice.name`. GPU core count from IOKit `gpu-core-count`. Budget per 2.2. `wave64` returns false and the arena fns return 0. |
+| Profiling | `nvtx_range_start`/`end`, `sp1_profile_flush` | `os_signpost` ranges or no-op. With `SP1_GPU_KERNEL_PROFILE=1`, per-dispatch GPU timestamps by pipeline name. With `SP1_METAL_PROFILE=1`, counters of host waits, small readbacks and host callbacks per stage (E11; replaces the draft's W0 count). |
+| **Non-getter entry points (E5)** | `sppark_init`/`dft_init_default_stream`, `dft_init_twiddles`, `batch_coset_dft` (`sys/src/dft.rs:20-34`) | Implemented by X3 over the Metal NTT; H1d provides the symbols. |
+| | `zerocheck_coop_smem_cap`, `jagged_fold_metadata_block_dim`, `jagged_fold_metadata_section_size`, `logup_gkr_device_rounds` (`sys/src/kernels.rs:68,142,143,213`) | Policy values owned by H3: coop cap 32 KB (cooperative kernel auto-disabled until PAR4), fold-metadata geometry matching the Metal I4b kernels, device rounds 0 (host rounds) until I2c passes. |
+
+### 3.2 Getter / pipeline table
+- Rust declares **272 getters** (`extern "C" fn X() -> KernelPtr`), of which **175 are live** (`critic/getters_live.txt`). Metal implements them in Rust: each getter returns a stable small integer id (cast to `KernelPtr`) indexing a static `KERNELS: [KernelDesc; N]`.
+- `KernelDesc { name: &'static str /* [[host_name]] in metallib */, args: &'static [ArgKind], max_tg: u32, static_tg_bytes: u32, simd32: bool, fallback: Option<CpuFn> }`.
+- The table is **generated by `tools/metal/gen_kernel_table.py`** from two inputs: the Rust getter declarations, and the MSL `[[host_name]]` instantiations plus a parameter annotation comment. It is **checked in**, with a `--check` golden test that fails on any mismatch. Live getters without an MSL kernel are listed with an explicit `Unported` marker and panic with the kernel name, never silently.
+- Getter count gate: 175 live entries resolved, 97 test-only/off-path entries marked `Unported` or `CpuOnly` and listed in PARITY.md (PAR13 closes them).
+- **Coverage test (H2):** every `extern "C"` declared in `sys/src/*.rs` that a non-test crate references, not just `runtime.rs`, resolves to a Metal symbol.
+
+### 3.3 Argument packing and residency
+- CUDA passes `void** args`, a pointer to each parameter value.
+- Scheme (probed on M5, E2/E3):
+  - All parameters are packed in declaration order into one POD `Params` struct (natural alignment, ≤ 4 KB) bound via `setBytes` at `[[buffer(0)]]`. Device pointers are stored as their `gpuAddress` in `device T*` fields.
+  - Pointer tables in device memory use `struct PtrBox { device T* p; }` arrays (`device const PtrBox*`) or `device const ulong*` address tables with `reinterpret_cast<device T*>(addr)`. `device T* device*` members do not compile in any MSL version.
+  - Residency is the allocator's queue-level `MTLResidencySet` (3.0). No per-encoder `useResource` is needed; adding a buffer costs about 4.4 µs and is done at allocation, and a set commit (93–141 µs) happens only at flush when membership changed. Pooled reuse keeps membership stable.
+  - Fallback if residency sets misbehave on M1–M4 or macOS 26 (P1-M14): allocate from a few large untracked `MTLHeap`s and `useHeap` once per encoder.
+- `ArgKind ∈ {DevPtr, U32, U64, I32, F32, Pod(size, align)}`. The packer asserts that `args.len()` matches and that every `DevPtr` resolves in the interval map. With `SP1_METAL_DEBUG=1` it fails fast on unresolved, out-of-range or non-resident pointers, including pointers found in `Pod` structs marked as holding pointers.
+
+### 3.4 Buffer address mapping
+- Interval map keyed by `gpuAddress`, plus a reverse map for CPU pointers of shared buffers (`contents()` → gpu addr).
+- Lookup cost is one `range(..=addr).next_back()`, under a `parking_lot::RwLock`. The map is only touched on alloc/free/copy, never per element.
+- `slop` `Buffer`/`Tensor` never dereferences a device pointer on the host (to be verified by an audit in H1a). Any site that does is converted to an explicit D2H.
+
+### 3.5 Command batching and sync
+- Per stream: one open command buffer plus a **serial** compute encoder. The serial encoder orders `gpuAddress`-only write→read correctly (E12). `memoryBarrier(scope: .buffers)` between dependent dispatches is kept as free insurance (cost not measurable). **Never use a concurrent encoder without explicit barriers** (the probe control gave 17.2 M bad reads).
+- Flush (commit) on: 2,048 dispatches; any sync, D2H, event record or synchronize, stream query, host callback, or `free` of a buffer the CB references (deferred); and the end of `ProveWithMode`. The residency set is committed at flush if changed.
+- Cost model (measured here): about 0.17 µs encode + 0.7 µs GPU per tiny dispatch, versus **106–154 µs per host round trip whatever the wait mechanism** (E11). **Host waits are the unit of cost**; reducing their number (GPU device rounds, GPU challenger use, batched readbacks: I2c, O2) pays, choosing another wait mechanism does not.
+- Device asserts become a per-launch fault word in a shared buffer, checked at each flush in debug mode and at stage boundaries in release mode. A non-zero fault makes the request fail with the kernel name.
+
+### 3.6 PSO caching and offline archives
+- Per-process `HashMap<pipeline_id, MTLComputePipelineState>`, created lazily and with `SP1_METAL_PREWARM=1` at server start in a background thread.
+- An offline `MTLBinaryArchive` per GPU family and **per OS**, built by the risc0 `metal_aot` tool adapted for SP1 (O8). Archives for macOS 26 need a macOS 26 machine (owner). The archive lives beside the binary and is loaded with fail-on-miss.
+- The archive's SHA-256 is checksummed **before** it is handed to Metal: a corrupt archive is an uncatchable abort. On a mismatch, ignore the archive and compile from source.
+- risc0 reference: 92–102 s cold down to 2.3 s with archives.
+
+### 3.7 Budget and env knobs
+- `SP1_METAL_MAX_WORKING_SET_BYTES` (simulate 10.7/16–18/28 GiB budgets for 16/24/36 GB Macs). `gpu-run` currently exports only `RISC0_METAL_MAX_WORKING_SET_BYTES` (`gpu-run:100`); T4 makes SP1 honour it as an alias or extends gpu-run.
+- `SP1_METAL_DEBUG` (fault flag sync per flush, pointer and residency checks)
+- `SP1_METAL_PROFILE` (host-wait, readback and callback counters)
+- `SP1_METAL_PREWARM`
+- `SP1_METAL_ARCHIVE_DIR`
+- `SP1_METAL_DISPATCHES_PER_CB`
+- `SP1_METAL_GPU_TRACEGEN` (comma list of chips allowed to use GPU tracegen on Metal; empty by default until PAR1/PAR2; G0)
+- `SP1_METAL_LOOKBACK=multipass` (kill switch: forces the multi-pass fallback for ticketed look-back scans)
+- `SP1_METAL_DETERMINISTIC_GRIND` (test builds only)
+- `SP1_METAL_CPU_STAGES` (kill switch per stage, for development only; in-shard CPU fallback is not a product path)
+- `SP1_GPU_KERNEL_PROFILE`, and the existing `SP1_GPU_TRACEGEN`, `SP1_GPU_ELEMENT_THRESHOLD`, `TRACE_CHUNK_SLOTS` with their CUDA meaning
+
+---
+
+## 4. Translation conventions (binding for every kernel item)
+
+1. **Language: MSL 3.2 only** (`-std=metal3.2`; `-O2` default; `-mmacosx-version-min=26.0`). The metal4.0 question is closed: it does not allow unqualified or pointer-to-pointer struct members either (E3).
+2. **Address spaces.** Every pointer and reference carries `device`/`constant`/`threadgroup`/`thread`. `__constant__` tables become program-scope `constant` arrays. Constants set at runtime (`cudaMemcpyToSymbol`) become a `constant Params` field or a device buffer. **Pointer-to-pointer arguments become `PtrBox` arrays or u64 address tables** in device memory (3.3), never `device T* device*`.
+3. **Fields.**
+   - KoalaBear is 32-bit Montgomery with `mulhi(uint,uint)`. 64-bit multiply only where measured faster for that kernel: risc0 saw about 4.7× slower in a microbenchmark but a faster int64 Poseidon2 in one case.
+   - Ext4 uses x^4 = 3. Septic extension for the Global chip.
+   - BN254 Fr/Fq use 8×32-bit limbs (port `bn254_t.cuh`'s portable path; W5 may reuse risc0's gnark-layout headers).
+   - **All field ops `inline __attribute__((always_inline))`**, constructors initialise in place, and headers use internal linkage per TU.
+4. **R17/R18 defences from day 1:**
+   - No out-of-line by-value aggregate ops.
+   - No non-unrolled loop calling a noinline fn that stores the last element of a private array.
+   - No two 32-byte loads into a private matrix in an outlined helper.
+   - One shared helper per `.air`, or internal linkage (R17b: the linker binds a shared helper to the first `.air`).
+   - Every metallib passes `emit_ir.sh` plus `ir_scan.py --fail-tiers ASP` at -O2/-O0/-Oz and with compiler-inlining variants, plus `--scan-loops` and `--scan-metallib`, with the same deployment-target flags as the build.
+5. **Threadgroup memory ≤ 32 KB.**
+   - Host-checked every launch, because oversize silently corrupts.
+   - Kernels sized for 48–96 KB (the cooperative zerocheck, some sumcheck tiles) are re-tiled to ≤ 32 KB or split into passes; the cooperative zerocheck is deferred to PAR4 (auto-disabled by the 32 KB cap). Dynamic shared memory becomes a `threadgroup uchar* smem [[threadgroup(0)]]` reinterpreted per kernel.
+6. **No `__int128` on the GPU**, because it crashes the AGX compiler service at PSO creation. SP1 uses it only in host `int128.hpp`. An IR gate greps for `i128` in every `.air`.
+7. **Lambdas.**
+   - Allowed under 3.2. The interpreter shape (runtime-indexed registers, switch, lambda in loop) was probed correct at -O2/-O0 (E17), but lambda-in-loop shapes are still R17 suspects: they need the IR gates and the amplified stress gate.
+   - The zerocheck interpreter's 7 lambdas may stay lambdas or become always_inline functors, whichever passes the gates.
+8. **cg / warp.**
+   - 32-wide `cg::reduce` becomes `simd_sum`/`simd_shuffle_down`.
+   - `__shfl_sync` becomes `simd_shuffle*` with out-of-range lane audit.
+   - `__syncthreads` becomes `threadgroup_barrier(mem_flags::mem_threadgroup)` (plus `mem_device` where the CUDA code relies on global visibility).
+   - Warp-size assumptions are `static_assert`ed as 32 and flagged `simd32` in the kernel table for the launch check.
+9. **Inter-threadgroup waits (E7).** Apple guarantees no forward progress across threadgroups in general, so:
+   - **Ticketed look-back is allowed**: a threadgroup takes a dynamic ticket from an atomic counter and only waits on lower tickets, which have already started (`scan.cuh:99`, `fold_metadata.cu:104`). Every such kernel has a multi-pass fallback (tile reduce → scan of tile sums, recursive above 1,024 tiles → downsweep) behind `SP1_METAL_LOOKBACK=multipass`, and `check_this_mac.sh` must pass on M1–M4 (P1-M14) before ticketed look-back is the default there.
+   - **Spinning on a static `threadgroup_position_in_grid` is forbidden** (probe control: deadlock or wrong results 20/20).
+   - **Last-threadgroup counters** with `atomic_thread_fence(mem_device, seq_cst, thread_scope_device)` are allowed (2,000/2,000 correct). `logup_gkr/round.cu:357-359` starts on host rounds (`device_rounds = 0`, the SYCL path) and is ported with device-scope fences in I2c.
+10. **Launch bounds and templates.** `__launch_bounds__(N)` becomes `[[max_total_threads_per_threadgroup(N)]]` **before** `kernel void`. Templates use explicit instantiation with `[[host_name("<getter base name>")]]` matching the table generator. The host launch check (3.1) enforces the PSO's actual limit, which can be below `N` for register-heavy kernels and on older GPUs.
+11. **printf / assert.** `printf` is removed (69 sites). `assert` becomes the fault word: OR once per thread at kernel end, and untrusted indices are clamped.
+12. **No 64-bit atomics.** Any 64-bit counter becomes a 32-bit pair or a multi-pass. None are on the server path today (**verified**).
+13. **Determinism.** No `atomic_fetch_add` on field values or ordering-dependent float-like accumulations: reductions use fixed trees. Atomics are allowed only for counters whose values do not reach the transcript, or with order-independent results. The PoW grind is the one sanctioned race (first witness wins, as on CUDA); in deterministic-grind mode it is a fixed-tree minimum.
+
+---
+
+## 5. Process rules (learned from risc0; binding)
+
+- **Item flow and branches.**
+  - One agent per item and one worktree per item: `deps/sp1-wt-<ID>` on branch `sp1metal/<ID>` (`zkminer/metal` blocks `zkminer/metal/*`); zk-miner items at `zk-miner-wt-<ID>` on `item/<ID>`.
+  - File ownership is disjoint per wave. Shared files (`sys/build.rs`, `sys/src/metal/mod.rs`, the kernel table, `Cargo.toml`s, `PARITY.md`) are edited only by their foundation owner or the single item that lists them; other items append PARITY.md rows through their notes, merged at the wave gate.
+  - Each item runs implement → parallel reviewers (spec/correctness, independent test runner, perf for runtime items) → fix, with at most 3 rounds.
+  - Item notes go in `sp1-gpu/docs/metal-port/notes/<ID>.md`.
+- **Git.** Merge with `--no-ff` and run the gate commands at merge. Commit as Max Sanchez <max@hemi.xyz>. **Never push before owner review.**
+- **Gate to Metal and fork CI.** Every fork change is cfg-gated to macOS+metal. At every wave gate, and before zk-miner bumps the pin, **the fork's Linux (CUDA/HIP/SYCL) and Windows builds must compile in zk-miner's existing Docker build** (C1; owner decision X7). A failure blocks the gate.
+- **GPU and memory admission.**
+  - Every GPU or heavy test runs under `~/zkminer/bin/gpu-run` with the SP1 classes defined by T4 (kernel unit tests `--light`, up to 3 at once; an SP1 shard test is "heavy exclusive"; full E2E and Groth16 runs are "huge exclusive"). `memguard` must be running (`memguard-start`); its 24 GiB stop / 28 GiB kill lines apply to GPU-resident memory.
+  - At most 4 concurrent agent chains. **SP1-specific:** at most one heavy SP1 process at a time on 36 GB, because one CPU-path proof uses 25–32 GB and one unsized server run can reach 28 GiB GPU-resident (E8). risc0 had two reboots from parallel tests wiring 34.5 GiB.
+- **Scratch.** Persistent scratch is `~/zkminer/scratch/sp1/<wave>/`, never `/private/tmp`, which a reboot wipes. Fixtures (shard traces, ELFs, proofs) go in `~/zkminer/fixtures/sp1/` with a restore script.
+- **Disk (213 GB free on 2026-11-22).** One `CARGO_TARGET_DIR` per worktree, kept inside that worktree's own target directory (no shared targets across chains). Delete `target/` of merged, idle worktrees at each wave gate. Check `df -h /System/Volumes/Data` at every wave gate; stop agents below 15 GB free and aim for at least 40 GB free. With the current headroom, 4 server-building chains (5–49 GiB each) fit; the draft's 2-chain cap (X6) is lifted. Do not download the Groth16 circuit (7.8 GB) more than once: share `~/.sp1/circuits`.
+- **Foreground runs only.** Agents never background long tests and end their turn (`timeout 600000`, split suites). Tests touching process-wide state take a test lock.
+- **Nondeterminism is P0.** Any run-to-run difference other than the grinding witness blocks the item, and in deterministic-grind mode no difference at all is allowed. It is never left opt-in. GPU paths ship as default only once determinism gates pass.
+- **Parity discipline.** Any Metal-only default or unported feature is a PARITY.md row with a parity item and an acceptance test, never an undocumented gap.
+- **Rebase early.** Rebase `zkminer/metal` onto the hemilabs/sp1 pin at every wave gate. risc0 drifted 88 commits and hit 15 conflicts. The zk-miner side tracks `metal-3.1-v2`.
+- **Safety rules are imperatives, not questions.** risc0's baseline agent skipped benchmarks because a rule read like a question.
+- **Workflow resumes** use a label cache embedded in the script. `resumeFromRunId` does not survive parallel chains.
+- **Measurements.** Quiet machine, interleaved A/B (A-vs-A within ±1% first), GPU-resident bytes and `phys_footprint`, never fake or simulated results. VM paravirtual GPUs are useless for GPU checks.
+- **Docs.** `BASELINES-SP1.md` per wave, `TRANSLATION.md` (F3), `PARITY.md` (3.0), user/kit docs (ZS6). After each wave gate append a dated **errata section** to this PLAN, as risc0 did; the plan body is edited only for owner decisions.
+- **Re-check list after any macOS or toolchain update:** IR gates, R17/R18 reproducers, stress gates, residency and look-back probes (`critic/probes/run.sh`), archive rebuild.
+
+---
+
+## 6. Item list, waves and dependencies
+
+ID prefixes:
+- P = W0 probes and measurements
+- H = HAL/runtime
+- F = fields/headers
+- T = tooling/harness
+- C = fork CI
+- K = small kernels
+- X = crypto primitives
+- I = IOP stages
+- G = tracegen gate (G0)
+- V = server end to end; SEC = security review
+- Z = zk-miner (ZS*), KS = product kill switch
+- B = Metal Groth16 (mainline, W5)
+- O = optimisation
+- PAR = CUDA parity
+
+S1–S12 and Z2–Z22 are the integration report's IDs, kept verbatim inside items.
+
+### Wave 0: measurements (no port code; 7 items, about 0.5 day)
+The critic's probes (CRITIQUE section 5) already answered the draft's P1-PTR, P1-ORD, P1-LB and the cost half of P1-RB on M5; their verdicts are written into sections 3.3, 3.5 and 4.9 (R3). The readback/callback **count** per shard moves to H1c's `SP1_METAL_PROFILE` counter (or a CUDA box, D6).
+
+| ID | Item | Output / acceptance | Dep |
+|---|---|---|---|
+| **P1-ZKOP** | One bounded `zkop-mix` compressed CPU run (replaces the draft's P1-MEM-CPU sweep, which does not predict GPU-resident Metal memory, E8): `SP1_GPU_ELEMENT_THRESHOLD=134217728 TRACE_CHUNK_SLOTS=2`, one worker, `phys_footprint` of the process group at 10 Hz under memguard, killed at 30 GiB. | CPU reference time and peak for `zkop-mix` compressed in `BASELINES-SP1.md` §0; the compress share of `stark_secs`. | — |
+| **P1-PROF** | CPU phase profile (tracing spans) of a 134M-tier core shard and a compress on the Mac. | Per-phase seconds, used to rank W2 risk and W6. | — |
+| **P1-EXEC** | Portable executor plus CPU tracegen throughput on `zkop-mix` with 1–18 threads, including concurrency with a busy GPU stand-in (CPU load). Since every RISC-V chip except Global starts on CPU tracegen, this bounds the c/s ceiling until PAR3. | Cycles/s for executor, tracegen per shard; a verdict on whether CPU tracegen can feed 2.7 M c/s. | — |
+| **P1-BUILD** | Compile spike: `cargo check` of `sp1-gpu-server` and dependencies on aarch64-apple-darwin with a stub `metal_backend` (no kernels; `sys/build.rs` skips nvcc). List every blocker (memfd, host_alloc, x86 checks, `/proc`, Linux allocator). (`stark_secs` is already verified, E9.) | Blocker list mapped to S1–S12 / H items. | — |
+| **P1-ELF** | Guest ELFs **prebuilt or from CI** (owner decision D4): fetch the zk-miner SP1 guests (`zkop-mix` and the benchmark set) as a CI artifact or vendored prebuilt files, usable via `ZKMINER_SP1_GUESTS_DIR`; resolve the SDK 6.8.1 vs CI `sp1up` 6.0.1 mismatch. No Succinct toolchain on the Mac. | ELFs in `~/zkminer/fixtures/sp1/elf` with sha256 and provenance; input to ZS5. | — |
+| **P1-M14** | Owner-run probe pack: `critic/probes/run.sh` (residency set, struct pointers, ticketed look-back, last-threadgroup counter, interpreter shape, ordering) on the owner's M1–M4 machines and on macOS 26. Non-blocking for W1; blocking for ticketed look-back defaults on those chips and for the residency-set default (else heap fallback). | Per-chip ACCEPT/REJECT table in `BASELINES-SP1.md`. | — |
+| **P1-R0MIN** | Side check (X8): verify the shipped RISC Zero metallibs in the zk-miner kit are built for the macOS 26 minimum (`ZKMINER_MACOS_MIN` path), since a default build records macOS 27.2 (AIR v29). Read the AIR/target triple from the kit's metallibs. | Verdict plus, if wrong, a zk-miner issue for the risc0 build. | — |
+
+Gate W0→W1: P1-BUILD's blocker list is filed; ELFs are in fixtures; P1-ZKOP has run within its bound.
+
+### Wave 1: foundation (HAL, residency, policy, sizing, fields, Poseidon2, NTT, Merkle, harnesses, fork CI; 23 items, 3–4 days)
+| ID | Item | Files (owner) | Dep |
+|---|---|---|---|
+| **H0** | Build plumbing: `SP1_GPU_BACKEND=metal` and cfg `metal_backend` in `sys/build.rs`; `find_metal_toolchain()` (env.sh offline toolchain); compile `sys/metal/kernels/*.metal` → `.air` → `sp1_gpu.metallib` with `-std=metal3.2 -mmacosx-version-min=26.0` (rayon, cache keyed by sources plus recursive include hashing plus flags **plus the minimum macOS**), embed via `include_bytes!`; skip nvcc/CMake; `compile_error!` guards; groth16/R1CS hooks return `None`. | `sys/build.rs`, `sys/Cargo.toml`, `sys/src/lib.rs` (cfg lines) | P1-BUILD |
+| **H1a** | Allocator plus address map: caching shared-buffer allocator (no double cache with `sp1-gpu-cudart`'s per-stream block cache), interval map, host map, `host_register`, budget (2.2), drain-and-retry, `cuda_mem_get_info`, release-cached, `maxBufferLength` cap, first-touch-aware pooling; GPU-resident byte counters per phase; audit `slop` for host derefs of device pointers. | `sys/src/metal/{alloc,addr,budget}.rs` | H0 |
+| **H1b** | Streams, events, host callbacks: queues, shared events, listener callbacks, **cross-queue `stream_wait_event` from day one** (main + aux H2D stream per task), query, elapsed time; measure one shared queue vs one per stream and record the choice; `sp1-gpu-cudart` futures pass unchanged. | `sys/src/metal/{stream,event}.rs` | H0 |
+| **H1c** | Launch plus batching: `cuda_launch_kernel`, Params packer (3.3), serial encoder, barrier policy (always, free), flush rules, per-launch checks (32 KB, `maxTotalThreadsPerThreadgroup`, simd-width multiple), fault word, blits for memset/copies, device sync, `SP1_METAL_PROFILE` host-wait/readback/callback counters. | `sys/src/metal/{launch,copy}.rs` | H1a H1b H1e |
+| **H1d** | PSO cache, prewarm thread, binary-archive loader (fail-on-miss, pre-checksum), device info and nvtx shims; the remaining runtime fns (49/49) and the symbols of the 7 non-getter entry points (values from H3, NTT bodies from X3). | `sys/src/metal/{pso,info}.rs` | H0 |
+| **H1e** | Residency layer (E2, X3): hand-written `objc` `msg_send!` bindings for `MTLResidencySet` (create, add/remove allocation, commit, attach to queue); allocator integration (join on allocate, leave on real release, commit at flush only when changed); heap + `useHeap` fallback behind a switch; debug check that every pointer stored in a struct resolves to a resident buffer. Test: the critic's struct-pointer probe passes with no `useResource`, and the debug check catches a deliberately non-resident buffer. | `sys/src/metal/residency.rs` | H1a |
+| **H2** | Getter table generator plus checked-in table plus `--check` test; `Unported` markers; coverage test over **every `extern "C"` in `sys/src/*.rs` referenced by a non-test crate** (272/175 getters plus 49 runtime fns plus 7 entry points). | `tools/metal/gen_kernel_table.py`, `sys/src/metal/kernels.rs` | H0 |
+| **H3** | **Metal policy audit (E15/E6/E7):** every `BACKEND`/cfg comparison (61 sites in 21 files) gets an explicit Metal arm with a comment citing this plan. Includes: a Metal zerocheck policy (uniform kernels off, cooperative off via the 32 KB `zerocheck_coop_smem_cap`, CUDA's thresholds unless measured otherwise; host assert max_reg ≤ 128); `logup_gkr_device_rounds() = 0`; `merkle_tree/src/single_layer.rs:315` and `logup_gkr/src/sumcheck.rs:82` arms; fold-metadata geometry. Each deviation from CUDA gets a PARITY.md row. | backend branches in the 21 files (not `builder.rs`, owned by V1′) | H0 |
+| **V1′** | **Metal sizing and pinned allocator before any E2E (E8, R1):** S12 `local_gpu_opts` sizing from the Metal working set with an explicit Metal tier table that never takes the >30 GB branch; S8 `host_alloc` pinned allocator → shared `MTLBuffer` allocator; the X4 starting defaults (1–2 trace buffers, lazy shrink/wrap provers, `drop_ldes`/`recompute_gkr` on, `groth16_gpu = false`, single stream, `core_setup_checks = 1`); a clean refusal instead of the `builder.rs:115` panic for budgets below the 24 GB tier. Test: Setup on this Mac pre-allocates ≤ 4 GiB of trace buffers (vs 10.3 GiB); a 10.7 GiB simulated budget refuses with a clear error. | `prover_components/src/builder.rs`, `components.rs`, `host_alloc` | H1a |
+| **F1** | MSL KoalaBear plus ext4 headers (always_inline, in-place ctors, address-space ctors and by-value operators, `constant` copy rule); conformance kernels vs `p3-koala-bear` (add/sub/mul/inv/exp, ext mul/inv/frobenius) on 10⁶ random plus edge values. | `sys/metal/include/fields/{kb31,kb31_ext}.h` | H0 |
+| **F2** | Septic extension plus septic-curve point ops (Global chip) and BN254 Fr (8×32 limbs, Montgomery) headers, with conformance vs the Rust references. | `sys/metal/include/fields/{septic,bn254_fr}.h` | H0 |
+| **F3** | `cuda2metal_sp1.h` compat: thread/block index helpers, barrier and simd-reduce wrappers, launch-bounds macro, fault-word assert, `static_assert(warp==32)`, `PtrBox`; translation checklist doc for agents. | `sys/metal/include/compat.h`, `docs/metal-port/TRANSLATION.md` | H0 |
+| **T1** | Tooling port: `metal_audit` (32 KB / shuffle-range checks), `emit_ir.sh`, `ir_scan.py` tiers ASP plus i128 grep (same deployment-target flags as H0), `run_stress.sh` (0-diff plus positive control), `metal_aot` skeleton; `make metal-gates`. | `tools/metal/*` | H0 |
+| **T2′** | **Recording-challenger harness** (replaces the draft's per-stage DualBackend, whose stage-typed inputs differ between slop types and device `JaggedMle`): log every observe/sample of the CPU and Metal provers on the same shard and report the first divergence with stage and round; fixture capture of a 2^20-ish shard (fibonacci) and a `zkop-mix` shard; repeat mode N for determinism; **deterministic-grind mode** (X2) on both provers. | `shard_prover/tests/metal_transcript.rs`, challenger test hooks, `fixtures/` | H1c X5 |
+| **T3** | **Reuse the existing GPU-crate tests** (about 120 across air, basefold, challenger, commit, cuda, jagged_*, logup_gkr, merkle_tree, shard_prover, tracegen, zerocheck; several already compare CPU against GPU, e.g. `test_zerocheck_uniform_kernel_bit_identical`): make them build and run on Metal under `gpu-run --light`, with a per-test status list; each kernel item turns its tests green. This is the primary conformance suite; T2′ covers the gaps. | test cfgs in those crates, `docs/metal-port/T3-status.md` | H1c H2 |
+| **T4** | SP1 tooling for `gpu-run`/memguard: honour `RISC0_METAL_MAX_WORKING_SET_BYTES` as an alias of `SP1_METAL_MAX_WORKING_SET_BYTES` (or extend `gpu-run:100`); define SP1 light/heavy/huge classes and their GPU-resident limits against memguard's 24/28 GiB. | `~/zkminer/bin/gpu-run` (copy-on-change), `sys/src/metal/budget.rs` env alias | H1a |
+| **C1** | Fork build checks for non-Mac targets in zk-miner's existing Docker build (X7): Linux CUDA (`Dockerfile.build:367-456`), HIP (`:596-638`), SYCL (`:728-756`) and Windows (`build-windows.yml:778-909`) build the fork branch; a script runs them at each wave gate. | zk-miner build scripts (item branch), `docs/metal-port/C1.md` | H0 |
+| **K1** | Basic kernels: runtime memset/arg upload (3), add/add-assign (2), transpose (2), dot/reduce/sum (4 live), MLE fold / partial Lagrange (eq) / fix-last-variable (7). Fixed-tree reductions. | `sys/metal/kernels/{basic,reduce,mle}.metal` | F1 F3 H1c |
+| **X1** | Poseidon2 KB16 (width 16, x^3, 8 full + 20 partial): permutation plus merkle leaves/compress/paths/openings (16 live kernels); vs `p3-poseidon2` bit-exact; perms/s recorded. | `sys/metal/kernels/poseidon2_kb.metal` | F1 F3 |
+| **X2** | Poseidon2 BN254-3 merkle (wrap) plus PoW grinding (Duplex KB, MultiField32 BN254; 2 kernels): first-wins grind as on CUDA, plus the deterministic-grind fixed-tree minimum (test builds). | `sys/metal/kernels/{poseidon2_bn254,pow}.metal` | F2 X1 |
+| **X3** | NTT and the DFT entry points: `sppark_init`/`dft_init_twiddles`/`batch_coset_dft` over a Metal NTT ported from **`kb_ntt.cu` (HIP's source; 6 kernels, 16 KB tile)**, with SYCL `ntt.cpp` as the cross-check, matching the CUDA (sppark) output order including `is_bit_rev` bit for bit; twiddles built on the CPU and cross-checked; vs p3 `Radix2DitParallel` and coset LDE bit-exact at log n 8..25 and column counts 1..512; GB/s recorded. | `sys/metal/kernels/ntt.metal`, `sys/src/metal/{ntt_tables,dft}.rs` | F1 F3 H1c |
+| **X4** | Merkle tree host orchestration (`merkle_tree` crate Metal path) plus query openings; commitments equal the CPU `MerkleTreeMmcs` root for the X1/X2 hashers. | `merkle_tree` backend branch | X1 X2 |
+| **X5** | Challenger: GPU-side observe-and-sample for DuplexChallenger KB plus MultiField32 BN254 **as used on the live path**; transcript equality vs the CPU challenger for 10⁴ observe/sample sequences. (Off-path variants: PAR6.) | `challenger` backend branch, `sys/metal/kernels/challenger.metal` | X1 X2 |
+
+Parallelism within the 4-chain cap: H0 → {H1a, H1b, H3, F1} → {H1e, V1′, H1d, H2, F3, F2, T1, T4, C1} → {H1c, K1, X1, X3} → {X2, X4, X5, T3} → {T2′}.
+
+Gate W1→W2:
+- All runtime fns and the 7 entry points implemented; H2 coverage test green.
+- HAL tests green: 50 dispatches then read without explicit flush; pool reuse across streams; two-stream cross-queue event ordering; callback futures; budget override errors early; residency-set struct-pointer test with no `useResource`; debug check catches a non-resident buffer; launch check rejects an oversize block.
+- V1′: Setup on this Mac stays under the trace-buffer cap; 16 GB budget refuses cleanly.
+- H3: no `BACKEND` comparison without an explicit Metal arm (grep test).
+- Every W1 kernel passes the gates in section 7; T3 status list published.
+- T2′ captures fixtures and passes a CPU-vs-CPU self-check in deterministic-grind mode.
+- C1 green.
+
+### Wave 2: IOP stages and tracegen gate (12 items, 5–7 days)
+| ID | Item | Kernels | Dep |
+|---|---|---|---|
+| **G0** | **Tracegen gate (E4):** on Metal, `supports_device_main_tracegen` / `supports_device_preprocessed_tracegen` return `false` for the Global chip and the 8 recursion chips unless `SP1_METAL_GPU_TRACEGEN` lists the chip; verify the host tracegen path for those chips produces CPU-identical traces. Prerequisite of I6 and V4. PARITY.md rows for PAR1/PAR2. | — | H3 |
+| **I1** | Commit stage: jagged trace stacking/counts (5) → coset DFT (X3) → Poseidon2 merkle (X1); trace upload from CPU tracegen through the pinned shared allocator. T2′/T3: commitments bit-exact for both fixtures. | stacking 5 | X3 X4 T2′ |
+| **I2a** | LogUp-GKR circuit generation (first layers, interaction evaluation); 32 KB re-tiling. | ~9 of 18 | K1 X5 T2′ |
+| **I2b** | LogUp-GKR sumcheck rounds on **host rounds** (`logup_gkr_device_rounds() = 0`, the SYCL path, `round.cu:636-642`, `sumcheck.rs:1152`); readback count per round recorded via `SP1_METAL_PROFILE`. T2′: GKR transcript equal. Peak GPU-resident memory recorded (CUDA ~13 GiB). | ~9 of 18 | I2a |
+| **I2c** | LogUp-GKR **device rounds** (parity with CUDA, and the first host-wait reduction, E11): port the `round.cu:357-359` last-block finalize with device-scope fences (no spin); flip `logup_gkr_device_rounds()` for Metal only after G-BX/G-DET pass on both fixtures and P1-M14 shows the fence pattern on M1–M4. Not on I6's critical path. | finalize | I2b |
+| **I3a** | Zerocheck aux: pad/adj, geq corrections, gkr sweep, aggregate, jagged MLE (14 live). | 14 | K1 T2′ |
+| **I3b** | **Zerocheck DAG-bytecode interpreter** (`air/src/ir/bytecode.rs`, `sequential.cu:152,277`): port the **generic sequential and bivariate templates for register tiers 32/64/128 only** (measured max_reg ≤ 94 core, 76 compress, 17 wrap), plus `vec4` only if measured faster; the H3 Metal policy selects among them; host assert max_reg ≤ 128. Register file: private `K regs[MAX_REGS]` (probed correct with lambda in loop) or threadgroup memory if spills dominate. Includes the draft's I3c: `zerocheck_coop_smem_cap` returns 32 KB and the cooperative kernel is auto-disabled (PAR4). **R17 shape: mandatory amplified stress (10³ runs, 0 diff) at -O2/-O0/-Oz plus IR gates.** T2′/T3: zerocheck transcript equal on every chip of both fixtures; stack size per tier recorded (stack size predicts speed). | sequential + bivariate, 3 tiers × kb/ext | I3a T1 |
+| **I3d** | *Experiment (decision by measurement):* AOT-specialise zerocheck per chip. Bytecode is fixed per machine and chip, so emit an MSL function per chip at build time (the risc0 eval_check precedent). With 1.67 M bytecode instructions across 122 core chips, specialise **only the chips `zkop-mix` actually hits** (by measured time share). GO if ≥ 1.5× zerocheck time and PSO cold time ≤ 30 s total with archives. | generator | I3b |
+| **I4a** | Jagged sumcheck / hadamard sumcheck (6). T2′ equal. Peak memory recorded (CUDA ~9 GiB). | 6 | K1 X5 |
+| **I4b** | Jagged eval: branching program plus layout/fold metadata (6) plus assist sumcheck with cached BP (4: `bpCachedPrecompute/Round/Round2/InterpolateAndObserve`); `fold_metadata.cu:104` ticketed look-back with the multi-pass fallback behind `SP1_METAL_LOOKBACK`; `jagged_fold_metadata_*` entry points; GPU challenger observe. | 10 | I4a |
+| **I5** | Basefold/FRI batching and folding (4), per-round merkle, PoW grinding (X2), query openings; T2′ PCS transcript equal up to each grind, byte-equal in deterministic-grind mode. | 4 | X4 X5 I4b |
+| **I6** | Metal shard prover end to end: `CudaShardProver` on Metal for core. Acceptance per E1: transcripts equal to the CPU prover up to and including each grind; the proof verifies; **in deterministic-grind mode the shard proof bytes equal the CPU prover's** for both fixtures and 20 runs are byte-identical; budget runs at the 24 GB-tier budget succeed and at 10.7 GiB refuse cleanly; validation layer run; per-phase timing, GPU-resident peak and host-wait counts in `BASELINES-SP1.md`. | — | G0 I1 I2b I3b I4b I5 |
+
+The draft's I3c is folded into I3b (R4); the draft's I4c (generic scans) moves to PAR2, since `scan.cuh` serves only the Global-chip septic scan (E7).
+
+Critical path: X3/X4 → I1, then I3a → I3b → I6. Zerocheck is still the highest risk, but smaller than drafted (three tiers, lambdas probed): plan 2–4 items' worth including review rounds, and run I3b first in W2.
+
+Gate W2→W3: I6 passes. No open P0 (nondeterminism beyond the grind, gate failures, unresolved R17-shape findings, residency debug failures).
+
+### Wave 3: `sp1-gpu-server-metal` end to end (9 items, 3–4 days)
+| ID | Item | Dep |
+|---|---|---|
+| **V0** | macOS server build and protocol, SP1 side: S1 arm64 `start_server` (no panic; local binary only, never download Linux), S2 version equals `SP1_CRATE_VERSION`, S3 accept or ignore `CUDA_VISIBLE_DEVICES` (Metal ignores it), S5 don't advertise `fd-shared-memory` (no memfd), S6 portable executor on Mac, `--capabilities`, binary name `sp1-gpu-server-metal` (`SP1_GPU_SERVER_NAME`). Socket path and bincode unchanged. Runs with V1′ sizing (no unsized run ever). | I6 V1′ |
+| **V2** | Hybrid components **for bring-up only** (R2): Metal core plus `CpuSP1ProverComponents` compress/shrink/wrap (`crates/prover/src/components.rs:148-212`); S10 gnark-ffi macOS memory calls (`/dev/shm`, `/run/lock`, `/proc/meminfo`, cgroups, `/proc/self/exe` → `sysctl`/`mach`/`proc_pidpath`); S11 CPU gnark; S9 guard. Gate: `zkop-mix` Groth16 proof verifies; on-chain-format seal accepted by the CPU verifier. **The hybrid cannot score:** CPU compress of 14,966 cycles alone is about 12.8 s vs 7.7 s for core, and `stark_secs` includes compress (E9). | V0 |
+| **V3** | **P1-MEM-GPU**: peak GPU-resident bytes and `phys_footprint` of the server group on Metal per tier (core, compress, wrap, Groth16/gnark), plus backpressure defaults (workers/buffers) that keep the peak under budget − 3 GiB; refines V1′'s Metal tier table (input to ZS3/ZS12, Z12/Z13/Z15), including the 24 GB tier. | V2 |
+| **V4** | **Compress on Metal (scoring critical path):** the same shard prover on the recursion machine; recursion tracegen on the host path (G0); compress proof verifies; transcripts equal up to the grind, byte-equal in deterministic-grind mode; determinism; budget run. Gates ZS4's benchmark work and any ship decision (R2). | V2 G0 |
+| **V5** | Shrink plus wrap STARK on Metal (Poseidon2-BN254 merkle X2, MultiField32 challenger X5); wrap seal T2′-equal up to the grind and byte-equal in deterministic-grind mode; replaces the CPU wrap STARK (46.9 s); required for the 24 GB tier (2.2.5). | V4 |
+| **V6** | Warmup and artifacts on Mac: Groth16 circuit 6.2 GB download → 7.8 GB, stripped circuit for the CPU helper (~26 s, ~14 GiB peak); CPU helper vs in-process gnark peak at 24/36 GB; release Metal pools before gnark. | V2 |
+| **V7** | E2E correctness review round: correctness reviewers over the V0–V6 diffs and non-Metal behaviour (Linux/Windows unchanged: every fork change gated to macOS+metal; C1 rerun). | V5 V6 |
+| **SEC1** | Security review with explicit scope: unsafe C ABI with interval-map pointer resolution (out-of-range and stale pointers); GPU out-of-bounds writes landing in shared buffers the host also reads; `/tmp/<name>-<id>.sock` permissions; unsigned binary and quarantine; fault-word handling (no fault silently ignored); residency-set lifetime (use after release). | V5 V6 |
+| **V8** | Bench and baseline: worker-style `zkop-mix` `stark_secs` (median of up to three after the 200-iteration warm-up, per `types.rs`), cold and warm start, per-phase table, GPU-resident peak and `phys_footprint`, host-wait counts, at 36 GB and simulated 24 GB budgets; `BASELINES-SP1.md` "E2E" section. | V5 |
+
+### Wave 4: zk-miner and kit integration (13 items; can start partly during W3 with a stub server)
+| ID | Item (integration-report IDs) | Dep |
+|---|---|---|
+| **ZS1** | Discovery and name: Z9 `sp1_server_name` metal → `sp1-gpu-server-metal` (fix the test at `discovery.rs:2861`); Z12/Z13 discovery metal mapping; Z2 worker Metal device check (`main.rs:1466-1488`). | V0 |
+| **ZS2** | Z5 **macOS orphan-server reaper** (no `/proc`: `proc_listpids`/`proc_pidpath`/process groups); Z8 peak footprint sampling on macOS covering the whole server group (`macos_group_footprint`), self-cap and exit 137 like risc0. Critical. | V0 |
+| **ZS3** | Z10 unified-memory single budget; Z15 Metal-measured SP1 tiers; a SP1 sizing table like `metal_sizing.rs` keyed by GPU working set (from V3); admission footprint plus 3 GiB reserve; minimum 24 GB tier, **clean refusal on 16 GB** (D2). | V3 |
+| **ZS4** | Z14 dispatcher and benchmark Metal paths for SP1 (`dispatcher.rs:642,1265,1732,8152,8527,8860,9625,10079`; `benchmark.rs:1718-1770,2180`); no simulated fallback on failure (the risc0 W10-BENCH lesson); QoS raise, Low Power / thermal logging. Benchmarks only with Metal compress (R2). | ZS1 ZS3 V4 |
+| **ZS5** | Z16 guests from prebuilt files or CI artifacts (D4, P1-ELF) via `ZKMINER_SP1_GUESTS_DIR`, Z18 `Makefile.mac` SP1 targets plus Go (native gnark cgo static lib, CoreFoundation and Security), Z22 second SP1 pin in `zkminer-cli/Cargo.toml:41`. | P1-ELF |
+| **ZS6** | Z17 packaging `packaging/macos/README.md:5` (SP1 not proven on Mac → updated; `check-macos-kit.py`), Z19 `assemble-macos.sh`, `check-macos-*`, `install.sh` (`--with-sp1-groth16`), `macos-smoke.sh`, AOT archive set, BUILDINFO SP1 revision; user/kit docs. | ZS5 O8 (archives optional for the first kit) |
+| **ZS7** | Z20 `build-macos.yml`, Z21 `release.yml` (runner `vars.ZKMINER_MACOS_RUNNER \|\| 'zk-runner-mac-new'`, 14 GB disk: never download circuits in CI; GPU only as a non-blocking probe). | ZS5 ZS6 |
+| **ZS8** | Z4/Z11 documentation: no confinement or sandbox on Mac (parity with risc0); unsigned-beta quarantine notes for the new binary. | — |
+| **ZS9** | Worker lifecycle: start the server per job vs persistent (D12); prewarm in the background at worker start; CudaPk key cache on unified memory; `Destroy` releases pools; vkey == programId check unchanged. | ZS2 |
+| **ZS11** | **Dispatcher coexistence:** extend the existing Metal idle-reclaim / `make_host_room` logic (`dispatcher.rs:494-501,654-682`, "~23 GB of them for an idle SP1 worker") to the SP1 worker plus server group, so RISC Zero and SP1 never both hold unified memory. | ZS2 ZS3 |
+| **ZS12** | **Small-Mac path:** the 24 GB tier end to end and a clean refusal on 16 GB (never the `builder.rs:115` panic), validated on owner hardware (M1/M2 at 16–24 GB, an M4 Pro), with the measured `recommendedMaxWorkingSetSize` per machine fed back into the tier table. | ZS3 V5 |
+| **KS1** | **Product kill switch:** a zk-miner config/env that disables SP1-on-Metal per host; **default off until the owner's ship decision** (D5). The worker already verifies before submitting (`main.rs:3168-3183`), but a bad build would still burn claims. | ZS1 |
+| **ZS10** | RC check: kit build, install on a clean user, `zkminer benchmark` (real), full SP1 claim simulation, macOS 26 check (owner hardware; VM GPU is inconclusive), finals (integration, security, user-facing). | all ZS, KS1, V8 |
+
+### Wave 5: Metal Groth16 (mainline; 7 items, 4–5 days; after the server works end to end)
+**Rationale (owner decision D1, with E16's evidence).** GPU Groth16 gains 25–50% where SP1 already has it: CUDA's separate `groth16_gpu_helper` took 13.8 s vs 18.5 s for CPU gnark on an RTX 5060 Ti (`builder.rs` comment above `:500`); HIP in-process took 19.5 s vs 36.9 s. The draft's "59.7 s vs 53 s on a 4090" is one small-proof data point and does not show GPU Groth16 losing in general. On this Mac CPU gnark costs 22.7 s per proof (pk read 3.2 + R1CS read 9.3 + solve 2.0 + prove 11.3; the reads are cached in a persistent server), against 1.6 s for the risc0 Metal wrap on the same machine. sp1's `groth16.cu` follows the same RISC Zero Intel prover the risc0 Metal Groth16 was ported from, and the BN254 headers use gnark layout, so MSM G1/G2, NTT and computeH port almost directly. **Goal: solve + prove 13.3 s → under 3 s; total Groth16 under 5 s with a warm persistent server.** It does not enter `stark_secs`, but it bounds job latency and holds about 14 GiB on the CPU path.
+
+| ID | Item | Dep |
+|---|---|---|
+| **B0** | BN254 Fq/Fq2 and G1/G2 point headers (gnark layout; copy from risc0 and re-test against the Rust/gnark references); Fr from F2. | F2 V8 |
+| **B1** | R1CS/witness solve on Metal (`r1cs_solver.cu`; the grid sync at `:424` → multi-pass); witness equal to gnark's solve. | B0 |
+| **B2** | MSM G1/G2 (reuse risc0's tuned Metal MSM: G2 −21%, wrap −12% tuning carried over); results equal to the CPU MSM. | B0 |
+| **B3** | computeH: coset NTT/iNTT over Fr (reuse risc0 NTT); equal to gnark's H. | B0 |
+| **B4** | gnark proof assembly and serialisation; with fixed proof randomness (test mode) the proof bytes equal CPU gnark's; with real randomness the proof verifies with gnark and the on-chain-format seal is accepted. | B1 B2 B3 |
+| **B5** | Integration: implement the Groth16 hooks HIP/SYCL implement (`sys/src/lib.rs:34-75`) on Metal; helper process (CUDA's model) vs in-process chosen by measured peak memory; pk (5.86 GB) and R1CS (2.44 GB) residency on unified memory; STARK pools released first; flip the Metal default to `groth16_gpu = true` after acceptance (closes the X4 Groth16 deviation, PAR10). | B4 V6 |
+| **B6** | Bench and memory: Groth16 time cold/warm, peak GPU-resident and `phys_footprint` at 36 GB and the 24 GB budget, 20× determinism in fixed-randomness mode, G-BUD; `BASELINES-SP1.md` "Groth16" section. | B5 |
+
+### Wave 6+: optimisation (13 items; measure first, one family per item; performance is the owner's first priority after correctness)
+| ID | Lead | Gate to proceed |
+|---|---|---|
+| **O1** | Per-kernel Metal profile (`SP1_GPU_KERNEL_PROFILE`), host-wait/readback/callback counts (`SP1_METAL_PROFILE`), CPU/GPU overlap timeline; ranked leads file `~/zkminer/scratch/sp1/leads/LEADS.md`. | — |
+| **O2** | Fewer host waits (early, E11): keep sumcheck challenges on the GPU challenger, batch round readbacks, async observe; builds on I2c. Not a different wait mechanism. | count × ~120 µs ≥ 5% of shard time |
+| **O3** | Zerocheck: I3d specialisation if GO, register-tier retuning, ulong4 32-byte row loads (per kernel; +40% slower in risc0 recursion), fusion with aux. | — |
+| **O4** | Commit: NTT plus Poseidon2 leaf fusion, merkle top-level batching, column batching. | — |
+| **O5** | LogUp-GKR memory and passes: fewer layers in memory (13 GiB peak on CUDA), fused rounds. | — |
+| **O6** | Jagged plus basefold: fused fold plus hash, query parallelism. | — |
+| **O7** | Pipeline overlap: executor/tracegen on CPU concurrent with the GPU IOP of the previous shard; CPU co-processing (the risc0 ruling allowed it; confirm D9). | — |
+| **O8** | Cold start: offline binary archives per GPU family and OS (macOS 26 archives on owner hardware), background prewarm, checksum. | Required for the beta if cold PSO exceeds 30 s |
+| **O9** | Small-Mac budgets: 24 GB tier tuning, pool caps, sequencing. | — |
+| **O10** | Second queue for independent stages; look-back tuning (ticketed vs multi-pass per chip from P1-M14). | — |
+| **O11** | Recursion on Metal beyond V4: fewer shards, recursion tracegen (PAR1) overlap. | — |
+| **O12** | **Sustained/thermal run:** 10 back-to-back `zkop-mix` proofs; `stark_secs` drift, footprint drift, thermal state, idle footprint after `Destroy`. Repeated before RC. | — |
+| **O13** | Zero-copy trace view (Metal only): the device tensor aliases the pinned trace buffer instead of an H2D copy (`jagged_tracegen/src/lib.rs:941,1580`), halving trace memory; tier table updated. | G-BX/G-DET re-pass |
+
+### Wave 7: CUDA parity (11 new items plus ledger rows covered elsewhere; 8–12 days; owner decision X4/goal 5)
+Every CUDA server-path feature initially deferred gets a parity item with an acceptance test (G-PAR, section 7): Metal behaviour matches CUDA's selection logic and outputs, compared against the CPU (bit-exact or transcript-equal up to the grind) and, once the owner lends a CUDA box (D6), against CUDA itself. Items are independent and can interleave with W6 within the chain cap.
+
+| ID | Feature (CUDA reference) | Acceptance | Dep |
+|---|---|---|---|
+| **PAR1** | Recursion chip GPU tracegen, 8 chips main + preprocessed, 15 kernels (`tracegen/src/recursion/*`); removes G0's recursion gate. | Traces bit-exact vs CPU tracegen for every recursion chip on compress/shrink/wrap fixtures; V4/V5 proofs verify; G-DET. | V4 |
+| **PAR2** | Global chip GPU tracegen plus septic-curve prefix scans (3 + 2 + 2) and the generic scans (the draft's I4c: ticketed look-back with multi-pass fallback; property tests vs CPU prefix sums at n = 1, 31, 32, 33, 1023..1025, 2^20+7, 2^26); removes G0's Global gate. | Global traces bit-exact vs CPU; scan property tests both modes; I6 re-passes with the gate off. | I6 F2 |
+| **PAR3** | RISC-V ALU/Mul/ShiftRight/Branch GPU tracegen (5 kernels, `tracegen/src/riscv/mod.rs:31-49`), behind the same `SP1_GPU_TRACEGEN` switch and default as CUDA (off), enabled by default on Metal only if P1-EXEC/O1 show CPU tracegen is the bottleneck. | Traces bit-exact vs CPU with the switch on; switch semantics identical to CUDA. | I6 |
+| **PAR4** | Zerocheck variant parity: the cooperative kernel (CUDA 96 KB shared → ≤ 32 KB re-tiled or multi-pass; real `zerocheck_coop_smem_cap`), remaining sequential tiers 256–1024, wave-uniform (5), bivariate_vec (3), vec4_uniform (3); CUDA's selection policy selectable on Metal. All 37 live entry points ported. | Forced-selection test per variant bit-identical to the CPU (the `test_zerocheck_uniform_kernel_bit_identical` pattern); CUDA policy reproduces CUDA's kernel choice per chip. | I3b |
+| PAR5 | LogUp-GKR device rounds | Covered by **I2c** (W2). | — |
+| **PAR6** | GPU challenger paths beyond the live path: every device observe-and-sample variant and the look-ahead round kernels CUDA has. | Transcript equality vs the CPU challenger for 10⁴ sequences per variant; enabled paths transcript-equal in I6/V4. | X5 |
+| **PAR7** | Separate recursion stream (`builder.rs:49-55`): a second command queue for recursion with cross-queue events. | Proofs transcript-equal with and without; G-DET; no regression in `stark_secs`. | V4 H1b |
+| **PAR8** | CUDA-default memory configuration where the budget allows (64 GB+ Macs or a simulated budget): trace buffers 4, eager shrink/wrap provers, `drop_ldes`/`recompute_gkr` off, CUDA worker/prover concurrency (4/8); the tier table reproduces CUDA's >30 GB branch only when it fits. | Runs to completion at the matching budget; outputs unchanged; tier selection unit-tested against CUDA's table. | V3 |
+| **PAR9** | CUDA-only fast paths: `lde_fused`; the `nvidia-ntt` (cuPQC) option mapped to the Metal NTT; any other off-default CUDA path PAR13 finds. | Bit-exact vs the unfused/default path; option names and defaults as on CUDA. | X3 I1 |
+| PAR10 | GPU Groth16 as the default helper choice | Covered by **W5** (B5 flips `groth16_gpu`). | — |
+| **PAR11** | PLONK wrap on Metal (`plonk` crate, 16.6k lines; BN254 kernels; KZG MSM/NTT reuse B2/B3; gnark PLONK format). | PLONK proof verifies with the CPU gnark verifier; byte-equal to CPU gnark PLONK with fixed randomness. | W5 |
+| **PAR12** | `core_setup_checks = 2` (CUDA's value) selectable on Metal; X5's 1 stays the default unless a reviewer objects. | Both values tested; documented. | V4 |
+| **PAR13** | Parity audit and matrix: enumerate every CUDA server-path option, env var, cfg arm and all 272 getters; every row is ported, a PARITY.md deviation with a closed item, or an owner-approved exception (multi-GPU, JIT executor, HIP/SYCL-only variants); a parity matrix test runs every feature toggle on Metal vs CPU (and vs CUDA once D6 provides a box). | PARITY.md has no open rows; matrix test green. | PAR1–PAR12 |
+
+### Wave 8 (later): shared crate and rebase
+Extract a shared `zkminer-metal-rt` crate with risc0 (D3: copy now, share later); rebase onto a new hemilabs/sp1 pin.
+
+---
+
+## 7. Acceptance gates (per item; "all" means every applicable row)
+
+| Gate | Definition |
+|---|---|
+| **G-BX** (bit-exact) | Kernel outputs equal the CPU/p3/slop reference on random plus edge shapes (n = 1, 31/32/33, powers of two ±1, the largest tier); first-diff reported. IOP stages through T3 and T2′. **Proof-level (I6, V4, V5, B4):** transcripts equal up to and including each grind; the proof verifies; byte equality of the full proof only in deterministic-grind mode (Groth16: fixed-randomness mode). |
+| **G-DET** | 20 repeated runs give identical outputs and transcripts **up to the grinding witness**; in deterministic-grind mode the bytes are identical. Kernels in R17-shaped code (I3b, any lambda-in-loop, large private arrays) also run 1,000× via `run_stress.sh` with 0 diffs and a positive control that must fail. |
+| **G-IR** | `ir_scan.py --fail-tiers ASP` clean at -O2/-O0/-Oz plus compiler-inlining variants, with the build's `-mmacosx-version-min=26.0`; `--scan-loops`, `--scan-metallib`; no `i128`; `metal_audit`: no threadgroup memory over 32 KB, shuffle lanes in range. |
+| **G-VAL** | One run under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1` with no errors, a zero fault word, and no unresolved or non-resident pointer reports. |
+| **G-BUD** | Stage and E2E runs under `SP1_METAL_MAX_WORKING_SET_BYTES` at the 24 GB-tier budget succeed; at the 16 GB budget (about 10.7 GiB) they **refuse cleanly with a budget error, never panic**; kernel suites also at 8 GiB. No swap storms (memguard log clean). |
+| **G-MEM** | Peak **GPU-resident bytes** (binding) and `phys_footprint` per phase recorded in the item note. |
+| **G-PERF** | Timings recorded (not asserted) against the previous baseline. Optimisation items require interleaved A/B with a quiet machine, A-vs-A within ±1%, and must re-pass G-BX and G-DET. |
+| **G-PAR** | Parity items: the feature's CUDA selection logic and defaults are reproduced (unit test on the policy), outputs match the CPU (bit-exact or transcript-equal up to the grind), PARITY.md row closed; re-run against CUDA when a CUDA box is available (D6). |
+| **G-REG** | The pre-existing SP1 test suites for touched crates stay green on the CPU backend. Linux CUDA/HIP/SYCL and Windows builds of the fork compile in zk-miner's Docker build (C1). |
+| **G-REV** | Reviewers (spec+correctness, independent test runner, perf for runtime items) sign off; the note says what was ported from which CUDA/HIP lines, what was verified vs assumed, and which PARITY.md rows changed. |
+
+Kernel items (K, X, I, B, kernel PAR items) need G-BX, G-DET, G-IR, G-VAL, G-MEM, G-REV. E2E items (I6, V*, B5/B6) add G-BUD and G-PERF. PAR items add G-PAR. Every item that touches the fork adds G-REG. ZS items need their crate tests plus the risc0 worker-lifecycle tests extended to SP1.
+
+---
+
+## 8. Performance targets and measurement
+
+| Metric | Value | Source |
+|---|---|---|
+| CPU floor (this Mac) | ~0.21–0.22 M c/s | 31.5M cycles in 148.5 s at the 134M tier; 4.5M at 220K c/s |
+| M-1: correct and deterministic | > CPU floor; any positive speedup | W3 gate (requires V4: the hybrid cannot score) |
+| M-2: intermediate milestone | ≥ 1.0 M c/s on `zkop-mix` (~50 s), ≈ 5× CPU | after W6 round 1; a milestone, not a ship bar |
+| **M-3: risc0-parity target** | **~2.7 M c/s on `zkop-mix` (~18.5 s `stark_secs`)**, ≈ 13× CPU | Matches risc0 Metal's 2.72 M zkOP/s blended on this Mac |
+| Reference: RTX 5090 | 11.5 M zkOP/s (12.94 blended); 4090 fibonacci 15.6 M c/s | `types.rs`, integration report |
+| Reference: implied ratio | Parity implies SP1 Mac ≈ 4.3× slower than the 5090, while risc0 Mac is ≈ 2.5× slower than the 5090. Parity is a moderately soft target **if** the Metal IOP reaches risc0-like efficiency and the CPU executor/tracegen is not the cap. | — |
+
+**No ship gate yet (owner, 2026-11-22).** Performance work comes first; the owner decides later, from V8/W6 measurements, whether SP1 on Metal is fast enough for the beta. KS1 keeps it off by default until then.
+
+**Scoring analysis (information for that decision, E10/X1; not a gate).** `blended_zkops` is the geometric mean of the SP1 figure and 3.71 × the RISC Zero figure (`types.rs:177-195`). The Mac's current 2.72 M zkOP/s is RISC Zero only (0.733 M raw × 3.71). Adding SP1 at 1.0 M gives sqrt(1.0 × 2.72) = 1.65 M zkOP/s, a 39% drop; SP1 stops lowering the Mac's score only at about 2.7 M c/s (M-3). Options for the owner when deciding: ship at M-3, ship earlier behind the kit flag, or change the Metal scoring rule on purpose.
+
+How it is measured:
+- **Primary.** The zk-miner worker benchmark path (**verified**, E9): `stark_secs` times `prove(...).compressed().run()` = execution + core + compress tree, key setup excluded (`zkminer-prove-sp1/src/main.rs:3355-3371`); median of up to 3 `zkop-mix` runs within 60 s after a 200-iteration warm-up (`types.rs:200-226`); `zkops_from_stark_secs` = 50,007,139 / `stark_secs` (`zkminer-prover-protocol/src/types.rs:165-174`). Compress is in the score, so V4 is on the scoring critical path.
+- **Secondary, always reported:** wrap time (timed as Groth16 minus compressed, `:3387-3406`: shrink plus wrap STARK plus Groth16), cold start (PSO), first-proof-in-process, peak GPU-resident bytes and `phys_footprint`, per-phase split, host-wait count.
+- **Fixed per-proof cost.** On CPU about 70 s (wrap STARK 46.9 plus gnark 22.7). After V5 about 23 s of gnark (12.5 s of it pk/R1CS load, cached in a persistent process). After W5 the target is under 5 s. This does not enter `stark_secs` but bounds real job latency.
+- Conditions: quiet machine (load under 1), AC power, no other GPU work, memguard on, results in `sp1-gpu/docs/metal-port/BASELINES-SP1.md` per wave. Also record the core-count dependence (simulate or estimate 10/16/20-core GPUs; note anything tuned for 32 cores).
+
+---
+
+## 9. Effort and calendar estimate
+
+| Wave | Items | Calendar at risc0 pace (≤4 chains, one heavy SP1 process at a time) |
+|---|---|---|
+| W0 measurements | 7 | 0.5 day |
+| W1 foundation | 23 | 3–4 days (`stream.cu` is 1,607 lines, plus residency, policy audit, V1′, T3/T4/C1) |
+| W2 IOP stages + G0 | 12 | 5–7 days (~18k kernel lines hand-ported; zerocheck host policy `prover.rs` is 3,550 lines; every IOP E2E runs serially under the heavy lock) |
+| W3 server E2E | 9 | 3–4 days (V4/V5 on the critical path) |
+| **Subtotal: correct E2E with Metal recursion** | **51** | **12–16 days** |
+| W4 zk-miner/kit | 13 (overlaps W3) | 3–4 days (+1 for RC/finals) |
+| **Beta-ready SP1 on Mac (correct, packaged, kill switch off by default)** | **64** | **16–21 days from W0 start** |
+| W5 Metal Groth16 | 7 | 4–5 days (after V8; overlaps W4/W6) |
+| W6+ optimisation | 13 (more as O1 leads appear) | 1–2 days per round, 1–3 weeks to approach M-3 (not guaranteed) |
+| W7 CUDA parity | 11 (+ PAR5/PAR10 covered elsewhere) | 8–12 days (PLONK 3–4 of them); interleaves with W6 |
+| **Full parity, optimised** | **~95** | **roughly 6–9 weeks from W0 start** |
+
+Critical path to correct E2E: H0 → H1a/H1b → H1e → H1c → K1 → I3a → I3b → I6 → V0 → V2 → V4 → V5 → V8: about 12 serial items with review rounds. Adding chains does not shorten it.
+
+Assumptions:
+1. The risc0 pace: 67 items in waves 0–4 in about 3 calendar days with up to 13 parallel agents; about 9 days from plan to beta RC.
+2. Here the cap is 4 chains and SP1 tests are 2–3× heavier in memory; W1/W2 are larger than drafted (E5, E8, E15, T3/T2′) while zerocheck is smaller (E6).
+3. About 38k lines hand-ported for the STARK path (1.3× risc0's hand-written code), plus the Groth16 port (near-direct reuse) and PLONK; no generated kernels except the table and the optional I3d.
+4. No new Apple compiler defect beyond R17/R18. Each new miscompile class historically cost about 1 day (R17 phases 1–2).
+5. Weekly usage limits mid-wave are absorbed by label-cache resumes. Add 1–2 days of slack per two weeks.
+6. Disk: 213 GB free now; stays above 40 GB by pruning merged worktrees.
+7. No CUDA/HIP box (D6): parity is checked against the CPU and CUDA's code; a lent box later shortens O1 ranking and adds CUDA-vs-Metal checks to PAR13.
+
+---
+
+## 10. Risks (ordered)
+
+| # | Risk | Mitigation |
+|---|---|---|
+| 1 | **Memory on unified memory.** Unchanged CUDA sizing picks the largest tier and pre-allocates ~10.3 GiB GPU-resident at Setup, then ~17.7 GiB per shard, reaching memguard's 28 GiB kill (E8); tracegen output is double-copied; CPU wrap (~25 GiB) does not fit 24 GB. | V1′ in W1 before any E2E; X4 starting defaults; GPU-resident bytes as the binding metric; V3 tier table; sequencing; V5 Metal wrap; O13 zero-copy; worker self-cap; 16 GB refusal. |
+| 2 | **Silent wrong results from missing residency** (status Completed, no error; E2). | Residency set in the allocator (H1e); debug resident-pointer check in G-VAL; heap fallback; P1-M14 on M1–M4/macOS 26. |
+| 3 | **Zerocheck interpreter.** Runtime-indexed private registers, lambda in loop (R17 shape), stack-size sensitive, likely dominant GPU time; AMD-tuned defaults leak in via `!= "cuda"`. | H3 Metal policy; I3b first in W2 with tiers 32/64/128 (max_reg ≤ 94 measured); amplified stress plus IR gates; I3d experiment. |
+| 4 | **Nondeterminism.** The Fiat–Shamir transcript amplifies any difference; the grind is a sanctioned race (E1); risc0 GPU witgen was nondeterministic until R17. | Determinism up to the grind; deterministic-grind mode; G-DET on every item; fixed-tree reductions; no value atomics. |
+| 5 | **Silent policy arms.** `BACKEND="metal"` falls into AMD/Intel branches (E15). | H3 owns all 61 sites; grep test at W1 gate. |
+| 6 | **Forced GPU tracegen** for Global and recursion chips calls missing kernels (E4). | G0 gate before I6/V4; PAR1/PAR2 later. |
+| 7 | **Host waits.** ~106–154 µs per round trip whatever the mechanism vs ~1 µs per dispatch (E11). | `SP1_METAL_PROFILE` counts; I2c device rounds; O2. |
+| 8 | **CPU bottleneck.** Executor plus tracegen plus host orchestration: the 5090 GPU sits 61% idle and the CPU executor takes 38%. | P1-EXEC; PAR3; O7 overlap. |
+| 9 | **Groth16 on unified memory.** pk 5.86 GB + R1CS 2.44 GB plus MSM scratch on top of a released STARK pool; 24 GB tier tight. | Sequencing; B5 measures helper vs in-process; B6 G-BUD at 24 GB. |
+| 10 | **Parity scope** (PLONK, cooperative zerocheck in 32 KB, all tracegen) grows the plan and could stall. | Ledger (PARITY.md) with independent items; W7 after correctness; G-PAR per item. |
+| 11 | **Fork breakage on other vendors.** Every fork change ships to CUDA/HIP/SYCL/Windows users. | Gate to Metal; C1 Docker builds at every wave gate and before pin bumps. |
+| 12 | **Inter-threadgroup waits** on untested chips. | Ticketed look-back only (static spins forbidden); multi-pass fallback and kill switch; P1-M14 on M1–M4. |
+| 13 | **32 KB threadgroup memory and threadgroup size limits.** Oversize silently corrupts; PSO limits can be below the hard-coded block. | Host checks every launch (3.1); `metal_audit`. |
+| 14 | **Cold PSO.** Big kernels took 40–95 s each in risc0. | Prewarm; O8 archives per OS; ZS9. |
+| 15 | **macOS 26 Tahoe support** (beta requirement) cannot be GPU-tested in a VM; default builds target macOS 27.2 (E14). | `-mmacosx-version-min=26.0` in H0/T1; P1-R0MIN for risc0; owner hardware test (P1-M14, ZS10). |
+| 16 | **Upstream drift.** hemilabs/sp1 main moves; the SP1 version must equal `SP1_CRATE_VERSION` (S2). | Rebase every wave gate; pin at RC. |
+| 17 | **Toolchain or macOS updates** change codegen. | Re-check list (§5); archives keyed by OS build. |
+| 18 | **RAM exhaustion by our own process** (two reboots in risc0). Disk is no longer tight (213 GB). | gpu-run classes (T4), memguard, ≤4 chains, one heavy SP1 at a time, persistent scratch, per-worktree targets. |
+
+---
+
+## 11. Unverified claims (must be measured or probed before being relied on)
+- SP1 CPU and CUDA shard proofs are byte-identical for the same shard in deterministic-grind mode (needs a CUDA box, D6; otherwise Metal is compared with the CPU only).
+- The host tracegen path for the Global chip and the 8 recursion chips produces correct traces when `supports_device_*` returns false (G0 verifies).
+- `slop` never dereferences device pointers on the host (H1a audit).
+- One shared queue vs one queue per stream: which is cheaper and whether both are correct with cross-queue events (H1b).
+- Residency sets, struct-of-gpuAddress, ticketed look-back and device-scope fences behave on M1–M4 and macOS 26 as on M5/macOS 27 (P1-M14).
+- `recommendedMaxWorkingSetSize` on 24 GB Macs leaves room for a useful tier (ZS12).
+- The CPU tracegen fallback can feed more than 1 M c/s on 18 cores (P1-EXEC).
+- The Metal per-shard GPU-resident peak is close to the CUDA device peak plus two copies of the trace (V3; one copy after O13).
+- The risc0 Metal MSM/NTT/computeH port to SP1's Groth16 nearly directly (W5).
+
+---
+
+## 12. Decisions
+
+### 12.1 Resolved decisions
+| ID | Decision | Ruling | Date / by |
+|---|---|---|---|
+| **D1** | Groth16 on Metal | **In scope, mainline** (W5), scheduled after the server works end to end; reuse risc0 Metal MSM/NTT/computeH; gnark proof format; R1CS solve. Rationale uses E16's numbers (W5). | 2026-11-22, owner |
+| **D2** | Minimum Mac memory | **Try for a 24 GB minimum.** 16 GB: clean refusal, never a panic. | 2026-11-22, owner |
+| **D3** | Share the Metal HAL with risc0 or copy | **Copy now**; shared crate later (W8). | 2026-11-22, owner |
+| **D4** | Guest ELF source | **Prebuilt or from CI** (P1-ELF, ZS5). | 2026-11-22, owner |
+| **D5** | Ship gate for the beta | **No gate decided yet.** Performance first; decide later whether it is fast enough. KS1 keeps SP1-on-Metal off by default until then. | 2026-11-22, owner (deferred) |
+| **D6** | CUDA/HIP box | **None for now**; the owner may lend one later. CUDA-dependent work (per-kernel CUDA profile, CPU-vs-CUDA proof equality, CUDA side of the G-PAR matrix) stays optional; it becomes valuable at O1 ranking and at PAR13. | 2026-11-22, owner |
+| **D10** | GPU tracegen for RISC-V chips | Resolved by goal 5: ported for parity (PAR3) with CUDA's switch and default; Metal default on only if measured useful. | 2026-11-22, owner (via parity decision) |
+| **X1** | Scoring and the ship bar | The blended-score analysis (section 8) is **information, not a gate**. | 2026-11-22, owner |
+| **X2** | Deterministic-grind test mode in shared challenger code (test builds only) | **Approved.** | 2026-11-22, owner |
+| **X3** | Hand-written `objc` residency-set bindings | **Approved.** | 2026-11-22, owner |
+| **X4** | Metal-only defaults (`groth16_gpu = false`, fewer trace buffers, lazy shrink/wrap provers, single stream, `drop_ldes`/`recompute_gkr` on) | **Approved as starting defaults.** End goal is full parity: every CUDA server-path feature runs on Metal (W7 ledger, W5). | 2026-11-22, owner |
+| **X5** | `core_setup_checks` on Metal | **1**, unless a reviewer objects; documented in PARITY.md; CUDA's 2 selectable via PAR12. | 2026-11-22, owner (default) |
+| **X6** | Disk | Owner cleaned the disk: **~213 GB free.** Per-worktree target discipline stays; the 2-chain cap is lifted. | 2026-11-22, owner |
+| **X7** | Fork CI for Linux/Windows | **Runs in zk-miner's existing Docker build** (C1); a failure blocks the wave gate. | 2026-11-22, owner (blocking rule: this plan) |
+| **X8** | risc0 metallibs and the macOS 26 minimum | **Add a check** (P1-R0MIN). | 2026-11-22, owner |
+
+### 12.2 Still open
+| ID | Decision | Options / recommendation |
+|---|---|---|
+| **D5** (follow-up) | The ship decision itself | Taken by the owner from V8/W6 numbers and the section 8 scoring analysis. |
+| **D7** | Hybrid ordering | Recommended and planned: hybrid (Metal core + CPU recursion) as a bring-up state on the branch only (R2); zk-miner benchmark work waits for V4. |
+| **D8** | Rebase policy | Stay on pin `2026-11-17` until RC, or follow hemilabs/sp1 main each wave (S2 requires an exact version match with the SDK in zk-miner). Recommended: rebase at wave gates onto the zk-miner pin, follow main only when zk-miner bumps. |
+| **D9** | CPU co-processing in SP1 | The risc0 ruling allowed it (NEON slices); confirm for O7. |
+| **D11** | Kit size and Groth16 artifacts | The 7.8 GB circuit stays a warmup download (recommended) vs `install.sh --with-sp1-groth16`. Also: is the CI runner (14 GB disk) acceptable for building the SP1 Metal server, or should SP1 build in a separate job? |
+| **D12** | Persistent server per worker vs per job | Persistent keeps Groth16 keys and PSOs warm but holds memory between jobs. Needs a ruling on idle footprint on owner machines (macOS desktop users); ZS11 limits the damage either way. |
+
+---
+
+## 13. Changes from the draft
+
+| Change | Where | Why |
+|---|---|---|
+| Determinism redefined "up to the grinding witness"; deterministic-grind test mode; proof byte equality only in that mode; "PoW witness" dropped from goal 1 | §1, §3.0, §4.13, §5, §7 G-BX/G-DET, I5/I6/V4/V5, X2, T2′ | E1 (grind is a race on CUDA and CPU); X2 approved |
+| Residency mandatory via a queue-level `MTLResidencySet` in the allocator; explicit-bind fallback deleted; heap fallback kept; debug resident check; new item H1e; `MTLResidencySet` removed from the Metal 4 non-goal | §1, §3.0, §3.1, §3.3, H1e, G-VAL | E2 (1,048,575 wrong with no error); X3 approved |
+| `PtrBox`/u64 address tables; metal4.0 question closed | §1 status, §3.3, §4.1–4.2 | E3 |
+| Tracegen gate G0 in W2; GPU tracegen moved to parity (PAR1–PAR3) | W2, W7, §3.7 | E4, R1 |
+| 7 non-getter entry points; counts 272/175; coverage test over all `extern "C"`; X3 states its source and `is_bit_rev` order | §1, §3.1, §3.2, H1d, H2, X3 | E5 |
+| Zerocheck: 37 entry points; I3b ports tiers 32/64/128; Metal policy; I3c folded into I3b; cooperative to PAR4; I3d limited to chips zkop-mix hits | W2, H3, PAR4 | E6, R4 |
+| Ticketed look-back and last-threadgroup counters allowed with fallback and kill switch; I2b on host rounds, new I2c device rounds; I4c dropped from I4b's deps and moved to PAR2 | §4.9, W2, PAR2 | E7, R4 |
+| Metal sizing (S12/S8) moved from W3 V1 to W1 V1′; X4 starting defaults; "no double copies" withdrawn (new O13); GPU-resident bytes binding metric; 16 GB refusal | §2, V1′, O13, G-MEM, G-BUD | E8, R1; owner D2 |
+| `stark_secs` recorded as verified; hybrid V2 cannot score; V4 on the scoring path and gating ZS4 | §1 status, §8, V2, V4, ZS4 | E9, R2 |
+| M-2 is a milestone, not a ship bar; scoring analysis kept as information; KS1 default off | §1 goal 3, §8, KS1, §12 | E10/X1; owner D5 |
+| P1-RB count moved to H1c's `SP1_METAL_PROFILE`; host waits, not wait mechanisms, are the lever | §3.1, §3.5, H1c, O2 | E11, R3 |
+| Barriers kept as free insurance; no concurrent encoder without barriers; P1-ORD dropped | §3.5, W0 | E12, R3 |
+| Per-launch threads-per-threadgroup and simd-width checks | §3.1, §4.10, H1c | E13 |
+| `-mmacosx-version-min=26.0` in build, cache key and IR gates; archives per OS; P1-R0MIN | §3.0, §3.6, §4.1, H0, T1, G-IR, W0 | E14; owner X8 |
+| H3 policy audit of all 61 `BACKEND`/cfg sites | §1, §3.0, H3, W1 gate | E15, R5 |
+| Groth16 rationale restated (25–50% gains elsewhere); Groth16 moved from non-goal/optional W8 to mainline W5 with B0–B6 | §1, §3.0, W5, §8, §12 | E16; owner D1 |
+| Lambda probe merged into conventions; first-touch cost makes pooling a performance requirement; no double cache with cudart; cross-queue events from day one; `core_setup_checks = 1` | §1 status, §2.2.6, §3.1, §4.7, H1a, H1b, §3.0 | E17; owner X5 |
+| New items: H1e, H3, G0, V1′, T2′ (replaces T2), T3, T4, C1, SEC1, KS1, ZS11, ZS12, O12, O13, P1-M14, P1-R0MIN, I2c, B0, B6, PAR1–PAR13 | §6 | CRITIQUE §3; owner decisions 1, 6, 10, X8 |
+| W0 shrunk from 9 to 7 items: P1-PTR/ORD/LB answered by the critic's probes (M1–M4 rerun as P1-M14); P1-MEM-CPU demoted to one bounded run (P1-ZKOP); P1-ELF no longer installs a toolchain | W0 | R3; owner D4 |
+| Full CUDA parity as an end goal: W7 parity wave and PARITY.md ledger; non-goals reduced to HIP/SYCL-only variants, multi-GPU, JIT executor, Metal tensors, grid sync, signing | §1, §3.0, §5, W7, G-PAR | Owner decision 6 (X4) |
+| Hardware matrix: 24 GB minimum target, 16 GB clean refusal | §2.1, ZS3, ZS12, G-BUD | Owner D2 |
+| Disk rules updated to 213 GB free; 2-chain cap lifted; per-worktree targets kept | §1 status, §5, §9 | Owner X6 |
+| Fork Linux/Windows builds in zk-miner's Docker build, blocking wave gates; G-REG uses it | §5, C1, G-REG | C1; owner X7 |
+| CUDA-dependent work optional until a box is lent; noted where it becomes valuable | §9, §11, §12 D6, G-PAR | Owner D6 |
+| Wave renumbering: W5 Groth16 (was optional W8), W6 optimisation, W7 parity (absorbs old W5 tracegen), W8 shared crate (was W7) | §6 | Owner D1/D3/X4 |
+| Estimates: W0 0.5 day; W1 3–4 days (23 items); W2 5–7 days (12); W3 3–4 days (9); correct E2E 12–16 days (51 items, was 8–12/47); beta-ready 16–21 days (64, was 12–16/~60); W5 4–5 days; W7 8–12 days; full parity optimised ~6–9 weeks (~95 items) | §9 | CRITIQUE §4 plus the new mainline scope |
+| Section 12 split into resolved (dated) and open decisions | §12 | Owner decisions 2026-11-22 |
