@@ -29,8 +29,9 @@
 //   non-zero bins to `dst` with one `atomicAdd` each from thread 0. The Rust caller also passes
 //   16,384 bytes of dynamic shared memory that CUDA never reads, so CUDA's layout would need 36,864
 //   bytes, over Metal's 32 KiB (the launch check refuses it). Here the threadgroup keeps one
-//   320-bin histogram of `atomic_uint` (1,280 bytes) that its threads increment, then adds the
-//   non-zero bins to `dst` with one device atomic each, spread over the threads. The counts are
+//   320-bin u32 histogram (1,280 bytes) that its threads increment with threadgroup atomics
+//   (compat.h `atomicAdd`, relaxed), then adds the non-zero bins to `dst` with one device
+//   `atomicAdd` each, spread over the threads. The counts are
 //   integer sums, so the result does not depend on the order of the atomics (PLAN 4.13: atomics
 //   with order-independent results), and it equals CUDA's.
 #include <metal_stdlib>
@@ -140,7 +141,7 @@ constant constexpr uint COUNT_NUM_BINS = 320;
 constant constexpr uint COUNT_BYTE_BINS = 256;
 
 struct CountAndAddParams {
-    device atomic_uint* dst;
+    device uint* dst;
     const device kb31_t* src;
     ulong len;
 };
@@ -152,23 +153,23 @@ SP1_FN uint canonical_at(const device kb31_t* src, ulong i) {
     return v.as_canonical_u32();
 }
 
-SP1_FN void count_bin(threadgroup atomic_uint* hist, thread const sp1::fault& f, uint bin,
+SP1_FN void count_bin(threadgroup uint* hist, thread const sp1::fault& f, uint bin,
                       uint bound) {
     if (f.check(bin < bound, sp1::FAULT_INDEX)) {
-        atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+        atomicAdd(&hist[bin], 1u);
     }
 }
 
 // @sp1-kernel count_and_add_kernel args=ptr,ptr,u64 tg=1280
 kernel void count_and_add_kernel(constant CountAndAddParams& p [[buffer(0)]], SP1_GRID_INDEX_ARGS,
                                  SP1_FAULT_ARG) {
-    SP1_SHARED_ARRAY(atomic_uint, s_hist, [COUNT_NUM_BINS]);
+    SP1_SHARED_ARRAY(uint, s_hist, [COUNT_NUM_BINS]);
     const sp1::fault f = SP1_FAULT;
     const uint nthreads = blockDim.x;
 
-    // @sp1-loop: threadgroup histogram clear, one atomic store per bin, no private array
+    // @sp1-loop: threadgroup histogram clear, one store per bin, no private array
     for (uint bin = sp1_thread_rank; bin < COUNT_NUM_BINS; bin += nthreads) {
-        atomic_store_explicit(&s_hist[bin], 0u, memory_order_relaxed);
+        s_hist[bin] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -184,7 +185,7 @@ kernel void count_and_add_kernel(constant CountAndAddParams& p [[buffer(0)]], SP
             count_bin(s_hist, f, canonical_at(p.src, 3 * len + idx), COUNT_BYTE_BINS);
             const uint v = canonical_at(p.src, 4 * len + idx);
             if (f.check(v < COUNT_NUM_BINS - COUNT_BYTE_BINS, sp1::FAULT_INDEX)) {
-                atomic_fetch_add_explicit(&s_hist[v + COUNT_BYTE_BINS], 1u, memory_order_relaxed);
+                atomicAdd(&s_hist[v + COUNT_BYTE_BINS], 1u);
             }
         }
     }
@@ -192,9 +193,9 @@ kernel void count_and_add_kernel(constant CountAndAddParams& p [[buffer(0)]], SP
 
     // @sp1-loop: one device atomic per non-zero bin, bins spread over the threads, no private array
     for (uint bin = sp1_thread_rank; bin < COUNT_NUM_BINS; bin += nthreads) {
-        const uint c = atomic_load_explicit(&s_hist[bin], memory_order_relaxed);
+        const uint c = s_hist[bin];
         if (c != 0) {
-            atomic_fetch_add_explicit(&p.dst[bin], c, memory_order_relaxed);
+            atomicAdd(&p.dst[bin], c);
         }
     }
 }
