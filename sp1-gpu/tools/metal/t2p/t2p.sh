@@ -2,21 +2,23 @@
 # T2′ (docs/metal-port/PLAN.md section 6): the recording-challenger transcript harness,
 # sp1-gpu/crates/shard_prover/tests/metal_transcript.rs, run under gpu-run.
 #
-# usage: t2p.sh <capture|cpu|metal|compare|unit> [fixture]      fixture: fib (default) or zkop
+# usage: t2p.sh <capture|cpu|metal|commit|compare|unit> [fixture]   fixture: fib (default) or zkop
 #
 #   capture  execute the fixture guest, pick the shard, write $T2P_FIXTURE_ROOT/<fixture>/manifest.json
 #   cpu      CPU prover, T2P_REPEAT runs (default 2), replay guards, positive controls, golden
 #   metal    Metal prover, T2P_REPEAT runs (default 1), compared with the CPU golden
+#   commit   Metal setup and main commitment only (I1), T2P_REPEAT runs, against the CPU golden's
+#            vk, main commitment and vk/header transcript stages
 #   compare  T2P_A vs T2P_B (two transcript.txt files)
 #   unit     the harness's own unit tests
 #
 # Env: T2P_DET=1 runs in the deterministic-grind mode (SP1_METAL_DETERMINISTIC_GRIND=1, both
 # provers); T2P_FIXTURE_ROOT (default ~/zkminer/fixtures/sp1/t2p); T2P_LOG_DIR (default
 # ~/zkminer/scratch/sp1/W1/T2p/logs); CARGO_TARGET_DIR (default <repo>/target). Every heavy run goes
-# through gpu-run: capture and metal as heavy (exclusive), cpu as --huge (CPU-path proving needs
+# through gpu-run: capture, metal and commit as heavy (exclusive), cpu as --huge (CPU-path proving needs
 # host memory), unit and compare as --light. Never run two of these at once.
 set -euo pipefail
-cmd="${1:?usage: t2p.sh <capture|cpu|metal|compare|unit> [fixture]}"
+cmd="${1:?usage: t2p.sh <capture|cpu|metal|commit|compare|unit> [fixture]}"
 fixture="${2:-fib}"
 repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 # shellcheck disable=SC1091
@@ -51,6 +53,7 @@ case "$cmd" in
   capture) class=(); test=t2p_capture ;;
   cpu)     class=(--huge); test=t2p_cpu ;;
   metal)   class=(); test=t2p_metal ;;
+  commit)  class=(); test=t2p_metal_commit ;;
   compare) class=(--light); test=t2p_compare ;;
   unit)    class=(--light); test="" ;;
   *) echo "unknown command $cmd" >&2; exit 2 ;;

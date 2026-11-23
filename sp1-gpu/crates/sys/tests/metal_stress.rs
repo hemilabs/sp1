@@ -8,7 +8,11 @@
 //! ```
 //!
 //! `k` or `m` above 0 is a P0 (a nondeterministic or wrong kernel); the test then fails. The
-//! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels) and `control`:
+//! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels), `zerocheck`
+//! (I3a's `pad_adj` interpreters, a private register file in a loop), `zerocheck_seq` (I3b's
+//! zerocheck interpreter kernels, the same shape inside row and node loops), `x1` (X1's Poseidon2
+//! KoalaBear-16 permutation and Merkle leaf/compress kernels, added by I1 for E-W1b-8: a 16-word
+//! private state in non-unrolled loops) and `control`:
 //! - `control race`: a kernel whose output depends on GPU scheduling (an atomic ticket per thread).
 //!   The driver must see k > 0 for it, or it could not see a nondeterministic kernel either; the
 //!   test fails if k = 0.
@@ -32,10 +36,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use build_metal::{MacosMin, MetalBuild, MetalToolchain};
-use metal::{Buffer, CommandQueue, Device, Library, MTLResourceOptions, MTLSize};
+use metal::{Buffer, CommandQueue, Device, Library, MTLResourceOptions, MTLResourceUsage, MTLSize};
 use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
+use slop_symmetric::{
+    CryptographicHasher, PaddingFreeSponge, Permutation, PseudoCompressionFunction,
+    TruncatedPermutation,
+};
 use sp1_gpu_sys::metal::{METALLIB, METAL_MACOS_MIN};
-use sp1_primitives::{SP1ExtensionField, SP1Field};
+use sp1_primitives::{poseidon2_init, SP1ExtensionField, SP1Field, SP1Perm};
 
 type F = SP1Field;
 type EF = SP1ExtensionField;
@@ -422,6 +430,205 @@ fn stress_fields() {
     report_memory("fields");
 }
 
+/// Dispatches `name` from `lib` with `params` as `constant P& p [[buffer(0)]]` (PLAN 3.3: device
+/// pointers inside are `gpuAddress`es, so every buffer they reach is made resident with
+/// `use_resource`) and a fault word at buffer 30, over `threads` threads in groups of `group`.
+/// The caller prepares (and poisons) the buffers; returns nothing.
+fn dispatch_params(
+    lib: &Library,
+    name: &str,
+    params: &[u8],
+    resident: &[&Buffer],
+    threads: usize,
+    group: usize,
+) {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    let fault = buffer(&[0u32]);
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, params.len() as u64, params.as_ptr().cast());
+    enc.set_buffer(30, Some(&fault), 0);
+    for b in resident {
+        enc.use_resource(b, MTLResourceUsage::Read | MTLResourceUsage::Write);
+    }
+    let groups = (threads as u64).div_ceil(group as u64).max(1);
+    enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(group as u64, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed.
+    let fw = unsafe { *(fault.contents() as *const u32) };
+    assert_eq!(fw, 0, "{name}: fault word {fw:#x}");
+}
+
+/// A buffer's words (shared storage; no command buffer in flight).
+fn words(b: &Buffer, n: usize) -> Vec<u32> {
+    // SAFETY: shared storage holding at least `n` words; the last command buffer completed.
+    unsafe { std::slice::from_raw_parts(b.contents() as *const u32, n) }.to_vec()
+}
+
+/// Overwrites the first `data.len()` words of `b` (shared storage, nothing in flight).
+fn write_words(b: &Buffer, data: &[u32]) {
+    // SAFETY: shared storage holding at least data.len() words; no command buffer uses it.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.contents() as *mut u32, data.len()) };
+}
+
+/// `MerkleTreeHasherRaw<SP1Field>` (merkle_tree/src/hasher.rs, 32 bytes): the KoalaBear kernels
+/// read none of it (X1 note); dangling pointers and the Montgomery one, as the Rust caller.
+fn kb_hasher_bytes() -> Vec<u8> {
+    let mut v = Vec::with_capacity(32);
+    for _ in 0..3 {
+        v.extend_from_slice(&8u64.to_le_bytes());
+    }
+    v.extend_from_slice(&word(F::one()).to_le_bytes());
+    v.extend_from_slice(&[0u8; 4]);
+    v
+}
+
+fn x1_perm() -> &'static SP1Perm {
+    static PERM: OnceLock<SP1Perm> = OnceLock::new();
+    PERM.get_or_init(poseidon2_init)
+}
+
+/// `x1`: X1's Poseidon2 KoalaBear-16 kernels (E-W1b-8: X1 ran 20x20 commits but no stress
+/// family, although its kernels keep a 16-word private state in non-unrolled loops, the R17
+/// shape). Cases: the test library's one-thread and quad permutations (`x1_permute`,
+/// `x1_permute_quad`, X1's conformance kernels) and the production library's leaf hash and
+/// one-thread-per-node layer compression (`leaf_hash_merkle_tree_koala_bear_16_kernel`,
+/// `compress_merkle_tree_koala_bear_16_kernel`, packed parameters as the runtime binds them).
+/// Every rep is compared with rep 0 and with Plonky3 (permutation, `PaddingFreeSponge`,
+/// `TruncatedPermutation`). Sizes follow `SP1_STRESS_N` (default 2^20 words: 2^16 states, a
+/// 33-column leaf matrix of 2^14 rows, a compression layer of 2^14 nodes).
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_x1() {
+    const WIDTH: usize = 16;
+    let g = gpu();
+    let n = elements();
+    let rinv = r_inv();
+    let mut rng = Rng(0x5831_5354);
+    let states = (n / WIDTH).max(1);
+    let input: Vec<u32> = (0..states * WIDTH).map(|_| rng.felt_word()).collect();
+    let cpu_perm: Vec<u32> = input
+        .chunks(WIDTH)
+        .flat_map(|st| {
+            let mut s: [F; WIDTH] = std::array::from_fn(|i| felt(st[i], rinv));
+            x1_perm().permute_mut(&mut s);
+            s.map(word)
+        })
+        .collect();
+    let bin = buffer(&input);
+    let out = buffer(&vec![0u32; states * WIDTH]);
+    let cnt = [states as u32];
+    let o = compare(
+        reps(),
+        || {
+            dispatch(
+                &g.tests,
+                "x1_permute",
+                &[&bin, &out],
+                Some(&cnt),
+                states,
+                &out,
+                states * WIDTH,
+            )
+        },
+        Some(&cpu_perm),
+    );
+    must_be_exact("x1", "x1_permute", &o);
+    let o = compare(
+        reps(),
+        || {
+            dispatch(
+                &g.tests,
+                "x1_permute_quad",
+                &[&bin, &out],
+                Some(&cnt),
+                4 * states,
+                &out,
+                states * WIDTH,
+            )
+        },
+        Some(&cpu_perm),
+    );
+    must_be_exact("x1", "x1_permute_quad", &o);
+
+    // Leaf hash: a column-major 33 x 2^h matrix (33 crosses the sponge rate of 8 four times).
+    let cols = 33usize;
+    let h = ((n / cols).max(2).ilog2() as usize).max(1);
+    let rows = 1usize << h;
+    let matrix: Vec<u32> = (0..cols * rows).map(|_| rng.felt_word()).collect();
+    let sponge = PaddingFreeSponge::<SP1Perm, WIDTH, 8, 8>::new(x1_perm().clone());
+    let leaves: Vec<u32> = (0..rows)
+        .flat_map(|r| {
+            sponge.hash_iter((0..cols).map(|c| felt(matrix[c * rows + r], rinv))).map(word)
+        })
+        .collect();
+    let nodes = 2 * rows - 1;
+    let bm = buffer(&matrix);
+    let digests = buffer(&vec![0u32; nodes * 8]);
+    let mut prm = kb_hasher_bytes();
+    for v in [bm.gpu_address(), digests.gpu_address(), cols as u64, h as u64] {
+        prm.extend_from_slice(&v.to_le_bytes());
+    }
+    let poison = vec![0xa5a5_a5a5u32; nodes * 8];
+    let o = compare(
+        reps(),
+        || {
+            write_words(&digests, &poison);
+            dispatch_params(
+                &g.kernels,
+                "leaf_hash_merkle_tree_koala_bear_16_kernel",
+                &prm,
+                &[&bm, &digests],
+                rows,
+                256,
+            );
+            words(&digests, nodes * 8)[(rows - 1) * 8..].to_vec()
+        },
+        Some(&leaves),
+    );
+    must_be_exact("x1", "leaf_hash_merkle_tree_koala_bear_16_kernel", &o);
+
+    // One layer of compression: the parents (layer h - 1) of the leaves above, one thread per
+    // node in blocks of 128 (FAST_COMPRESS_BLOCK), the children rewritten before every rep.
+    let compressor = TruncatedPermutation::<SP1Perm, 2, 8, WIDTH>::new(x1_perm().clone());
+    let digest = |i: usize| -> [F; 8] { std::array::from_fn(|k| felt(leaves[8 * i + k], rinv)) };
+    let parents = rows / 2;
+    let cpu_parents: Vec<u32> = (0..parents)
+        .flat_map(|j| compressor.compress([digest(2 * j), digest(2 * j + 1)]).map(word))
+        .collect();
+    let mut tree = vec![0xa5a5_a5a5u32; nodes * 8];
+    tree[(rows - 1) * 8..].copy_from_slice(&leaves);
+    let mut prm = kb_hasher_bytes();
+    for v in [digests.gpu_address(), (h - 1) as u64] {
+        prm.extend_from_slice(&v.to_le_bytes());
+    }
+    let o = compare(
+        reps(),
+        || {
+            write_words(&digests, &tree);
+            dispatch_params(
+                &g.kernels,
+                "compress_merkle_tree_koala_bear_16_kernel",
+                &prm,
+                &[&digests],
+                parents,
+                128,
+            );
+            words(&digests, nodes * 8)[(parents - 1) * 8..(2 * parents - 1) * 8].to_vec()
+        },
+        Some(&cpu_parents),
+    );
+    must_be_exact("x1", "compress_merkle_tree_koala_bear_16_kernel", &o);
+    report_memory("x1");
+}
+
 /// A short run of every family (3 reps, 2^16 elements) in the normal test suite, so the driver and
 /// the libraries keep working between stress runs; the positive control must still be seen.
 #[test]
@@ -464,4 +671,345 @@ fn stress_quick() {
         Some(&cpu),
     );
     must_be_exact("quick", "sp1_h0_smoke", &o);
+}
+
+// ---- zerocheck (I3a): the pad_adj bytecode interpreters ----
+
+/// The `pad_adj` tiers of `zerocheck_aux.metal`: a runtime-indexed private register file
+/// (`felt_t regs[MAX_REGS]`) in the interpreter loop, the R17 shape.
+const PAD_ADJ_TIERS: [(u32, &str); 6] = [
+    (32, "zerocheck_pad_adj_32_kernel"),
+    (64, "zerocheck_pad_adj_64_kernel"),
+    (128, "zerocheck_pad_adj_128_kernel"),
+    (256, "zerocheck_pad_adj_256_kernel"),
+    (512, "zerocheck_pad_adj_512_kernel"),
+    (1024, "zerocheck_pad_adj_1024_kernel"),
+];
+
+/// Random chunks for one tier: the device `ChunkStatic` table (13 words each, `ChunkStaticC`), the
+/// buffers it points into, and the CPU result words (4 per chunk).
+struct PadAdjInputs {
+    statics: Buffer,
+    buffers: Vec<Buffer>,
+    public_values: Buffer,
+    alphas: Buffer,
+    cpu: Vec<u32>,
+}
+
+fn pad_adj_inputs(n_chunks: usize, n_instrs: usize, max_reg: u32, seed: u64) -> PadAdjInputs {
+    let rinv = r_inv();
+    let mut rng = Rng(seed);
+    let consts: Vec<u32> = (0..64).map(|_| rng.felt_word()).collect();
+    let pv: Vec<u32> = (0..16).map(|_| rng.felt_word()).collect();
+    let publics: Vec<u32> = (0..16).map(|_| (rng.next() % 16) as u32).collect();
+    let alphas: Vec<u32> = (0..4 * 128).map(|_| rng.felt_word()).collect();
+    let (mut instrs, mut pos, mut alpha_idx) = (Vec::new(), Vec::new(), Vec::new());
+    let mut chunks = Vec::new();
+    let mut cpu = Vec::with_capacity(4 * n_chunks);
+    for _ in 0..n_chunks {
+        let (i0, a0) = (instrs.len(), pos.len());
+        let offset = (rng.next() % 64) as u32;
+        let mut regs = vec![F::zero(); max_reg as usize];
+        let mut written: Vec<u32> = Vec::new();
+        let mut acc = EF::zero();
+        for i in 0..n_instrs {
+            let op = if written.len() < 2 { rng.next() % 3 } else { rng.next() % 8 } as u32;
+            let reg = |rng: &mut Rng| written[(rng.next() % written.len() as u64) as usize];
+            let (a, b) = match op {
+                0 => (0, 0),
+                1 => ((rng.next() % 64) as u32, 0),
+                2 => ((rng.next() % 16) as u32, 0),
+                6 => (reg(&mut rng), 0),
+                7 => (reg(&mut rng), (rng.next() % 64) as u32),
+                _ => (reg(&mut rng), reg(&mut rng)),
+            };
+            let out = (rng.next() % u64::from(max_reg)) as u32;
+            let (ra, rb) = (regs[(a % max_reg) as usize], regs[(b % max_reg) as usize]);
+            let x = match op {
+                0 => F::zero(),
+                1 => felt(consts[a as usize], rinv),
+                2 => felt(pv[publics[a as usize] as usize], rinv),
+                3 => ra + rb,
+                4 => ra - rb,
+                5 => ra * rb,
+                6 => F::zero() - ra,
+                _ => ra * felt(consts[b as usize], rinv),
+            };
+            regs[out as usize] = x;
+            if !written.contains(&out) {
+                written.push(out);
+            }
+            instrs.push(
+                u64::from(op)
+                    | (rng.next() % 8) << 8
+                    | u64::from(out) << 16
+                    | u64::from(a) << 32
+                    | u64::from(b) << 48,
+            );
+            for _ in 0..[0, 0, 1, 2][(rng.next() % 4) as usize] {
+                let k = (rng.next() % 64) as u32;
+                pos.push(i as u16);
+                alpha_idx.push(k);
+                let o = 4 * (offset + k) as usize;
+                acc += ext(&alphas[o..o + 4], rinv) * x;
+            }
+        }
+        cpu.extend(ext_words(acc));
+        chunks.push((i0, a0, instrs.len() - i0, pos.len() - a0, offset));
+    }
+    let (bi, bc, bp) = (buffer(&instrs), buffer(&consts), buffer(&publics));
+    let (bpos, bal) = (buffer(&pos), buffer(&alpha_idx));
+    let mut statics = Vec::with_capacity(13 * n_chunks);
+    for (c, &(i0, a0, ni, na, offset)) in chunks.iter().enumerate() {
+        statics.extend([
+            bi.gpu_address() + 8 * i0 as u64,
+            0,
+            bc.gpu_address(),
+            bp.gpu_address(),
+            bpos.gpu_address() + 2 * a0 as u64,
+            bal.gpu_address() + 4 * a0 as u64,
+            ni as u64 | (na as u64) << 32,
+            c as u64,
+            u64::from(offset) << 32,
+            0,
+            0,
+            0,
+            0,
+        ]);
+    }
+    PadAdjInputs {
+        statics: buffer(&statics),
+        buffers: vec![bi, bc, bp, bpos, bal],
+        public_values: buffer(&pv),
+        alphas: buffer(&alphas),
+        cpu,
+    }
+}
+
+/// Dispatches a `pad_adj` tier the way the runtime does: the parameters (`PadAdjParams`, device
+/// pointers as gpuAddress) by `set_bytes` at buffer 0, the fault word at buffer 30, and every
+/// buffer reached through a pointer made resident with `use_resource`. Returns the output words;
+/// asserts the fault word is 0.
+fn dispatch_pad_adj(
+    lib: &Library,
+    name: &str,
+    inp: &PadAdjInputs,
+    n: usize,
+    out: &Buffer,
+) -> Vec<u32> {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    // SAFETY: shared storage, no command buffer uses `out` at this point.
+    unsafe { std::ptr::write_bytes(out.contents() as *mut u32, 0xa5, 4 * n) };
+    let fault = buffer(&[0u32; 4]);
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let params: [u64; 5] = [
+        inp.statics.gpu_address(),
+        n as u64,
+        inp.public_values.gpu_address(),
+        inp.alphas.gpu_address(),
+        out.gpu_address(),
+    ];
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, std::mem::size_of_val(&params) as u64, params.as_ptr().cast());
+    enc.set_buffer(30, Some(&fault), 0);
+    let read = metal::MTLResourceUsage::Read;
+    for b in inp.buffers.iter().chain([&inp.statics, &inp.public_values, &inp.alphas]) {
+        enc.use_resource(b, read);
+    }
+    enc.use_resource(out, metal::MTLResourceUsage::Write);
+    enc.dispatch_thread_groups(MTLSize::new(n.div_ceil(64) as u64, 1, 1), MTLSize::new(64, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed.
+    let word = unsafe { *(fault.contents() as *const u32) };
+    assert_eq!(word, 0, "{name}: fault word {word:#x}");
+    // SAFETY: `out` holds 4 n words.
+    unsafe { std::slice::from_raw_parts(out.contents() as *const u32, 4 * n) }.to_vec()
+}
+
+fn zerocheck_family(n_chunks: usize, n_instrs: usize, reps: usize, family: &str) {
+    let g = gpu();
+    let out = buffer(&vec![0u32; 4 * n_chunks]);
+    for (i, (max_reg, kernel)) in PAD_ADJ_TIERS.into_iter().enumerate() {
+        let inp = pad_adj_inputs(n_chunks, n_instrs, max_reg, 0x13a0 + i as u64);
+        let o = compare(
+            reps,
+            || dispatch_pad_adj(&g.kernels, kernel, &inp, n_chunks, &out),
+            Some(&inp.cpu),
+        );
+        must_be_exact(family, kernel, &o);
+    }
+}
+
+/// `zerocheck`: every `pad_adj` tier on `SP1_STRESS_N / 256` chunks of 256 instructions with
+/// registers across the whole tier, against the CPU.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_zerocheck() {
+    zerocheck_family((elements() / 256).max(1), 256, reps(), "zerocheck");
+    report_memory("zerocheck");
+}
+
+/// A short run of the `zerocheck` family (3 reps, 256 chunks) in the normal test suite.
+#[test]
+fn stress_zerocheck_quick() {
+    zerocheck_family(256, 256, 3, "quick-zerocheck");
+}
+
+// ---- zerocheck_seq (I3b): the zerocheck DAG-bytecode interpreters ----
+
+#[path = "support/zc_seq.rs"]
+mod zc_seq;
+
+/// The interpreter kernels of `zerocheck_seq.metal`: (name, max_reg, ext trace, bivariate). A
+/// runtime-indexed private register file (`K regs[MAX_REGS]`) in the interpreter loop, inside the
+/// row loop (and the node loop of the bivariate kernel): the R17 shape.
+const ZC_SEQ_KERNELS: [(&str, u16, bool, bool); 9] = [
+    ("zerocheck_fused_sequential_kb_32_kernel", 32, false, false),
+    ("zerocheck_fused_sequential_kb_64_kernel", 64, false, false),
+    ("zerocheck_fused_sequential_kb_128_kernel", 128, false, false),
+    ("zerocheck_fused_sequential_ext_32_kernel", 32, true, false),
+    ("zerocheck_fused_sequential_ext_64_kernel", 64, true, false),
+    ("zerocheck_fused_sequential_ext_128_kernel", 128, true, false),
+    ("zerocheck_fused_sequential_bivariate_kb_32_kernel", 32, false, true),
+    ("zerocheck_fused_sequential_bivariate_kb_64_kernel", 64, false, true),
+    ("zerocheck_fused_sequential_bivariate_kb_128_kernel", 128, false, true),
+];
+
+/// One case on the device: every buffer, the parameter words and the CPU result words.
+struct ZcSeqInputs {
+    buffers: Vec<Buffer>,
+    params: Vec<u64>,
+    n_out: usize,
+    grid: usize,
+    cpu: Vec<u32>,
+}
+
+/// The raw words of field values (the device representation is the Plonky3 one: Montgomery).
+fn raw_words<T: Copy>(v: &[T]) -> Vec<u32> {
+    let n = std::mem::size_of_val(v) / 4;
+    // SAFETY: field elements are plain u32 words.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u32>(), n) }.to_vec()
+}
+
+fn zc_seq_inputs(scale: usize, max_reg: u16, ext: bool, bivariate: bool, seed: u64) -> ZcSeqInputs {
+    let mut rng = zc_seq::Rng(seed);
+    let s = scale as u32;
+    let chips: Vec<zc_seq::ChipShape> =
+        vec![(16, 4, 1024 * s), (40, 0, 256 * s), (3, 2, 66), (1, 0, 2), (0, 6, 30)];
+    let shape = zc_seq::CaseShape {
+        ext,
+        bivariate,
+        chips: &chips,
+        chunks_per_chip: 2,
+        n_instrs: 256,
+        max_reg,
+        // The Rust launcher's tiles: 256 threads x 4 rows (univariate) or x 1 quadruple.
+        tile: if bivariate { 256 } else { 1024 },
+        rest_point_dim: if bivariate { 8 + scale.ilog2() } else { 9 + scale.ilog2() },
+    };
+    let c = zc_seq::Case::random(&mut rng, &shape);
+    let cpu = if bivariate { c.bivariate_model() } else { c.univariate_model() };
+    let flat = zc_seq::Flat::new(&c.chunks);
+    let tables = [
+        buffer(&flat.instrs),
+        buffer(&flat.leaves),
+        buffer(&flat.consts),
+        buffer(&flat.publics),
+        buffer(&flat.assert_pos),
+        buffer(&flat.assert_alphas),
+    ];
+    let statics =
+        buffer(&flat.statics(&c.chunks, [0, 1, 2, 3, 4, 5].map(|i| tables[i].gpu_address())));
+    let trace = if ext { buffer(&c.trace_ext) } else { buffer(&c.trace_felt) };
+    let rest = [
+        buffer(&c.dispatch),
+        statics,
+        buffer(&c.layouts),
+        trace,
+        buffer(&c.public_values),
+        buffer(&c.alphas),
+        buffer(&c.lagrange),
+        buffer(&c.lambda),
+        buffer(&c.gkr_powers),
+    ];
+    // FusedSeqParams / FusedBivParams: the pointers in order, then rest_point_dim (a u32 in an
+    // 8-byte slot), then the output (appended by the dispatcher).
+    let n_ptrs = if bivariate { 8 } else { 9 };
+    let mut params: Vec<u64> = rest[..n_ptrs].iter().map(|b| b.gpu_address()).collect();
+    params.push(u64::from(c.rest_point_dim));
+    let grid = if bivariate { c.dispatch.len() } else { 3 * c.dispatch.len() };
+    let mut buffers: Vec<Buffer> = tables.into_iter().collect();
+    buffers.extend(rest);
+    ZcSeqInputs { buffers, params, n_out: cpu.len(), grid, cpu: raw_words(&cpu) }
+}
+
+/// Dispatches an interpreter kernel the way the runtime does: parameters by `set_bytes` at buffer
+/// 0, the fault word at buffer 30, one extension element of dynamic threadgroup memory per
+/// SIMD-group, `use_resource` for every buffer reached through a pointer, block 256. Returns the
+/// output words; asserts the fault word is 0.
+fn dispatch_zc_seq(lib: &Library, name: &str, inp: &ZcSeqInputs, out: &Buffer) -> Vec<u32> {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    assert!(pso.max_total_threads_per_threadgroup() >= 256, "{name}: max threads below 256");
+    let words = 4 * inp.n_out;
+    // SAFETY: shared storage, no command buffer uses `out` at this point.
+    unsafe { std::ptr::write_bytes(out.contents() as *mut u32, 0xa5, words) };
+    let fault = buffer(&[0u32; 4]);
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let mut params = inp.params.clone();
+    params.push(out.gpu_address());
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, std::mem::size_of_val(params.as_slice()) as u64, params.as_ptr().cast());
+    enc.set_buffer(30, Some(&fault), 0);
+    enc.set_threadgroup_memory_length(0, 8 * 16);
+    for b in &inp.buffers {
+        enc.use_resource(b, metal::MTLResourceUsage::Read);
+    }
+    enc.use_resource(out, metal::MTLResourceUsage::Write);
+    enc.dispatch_thread_groups(MTLSize::new(inp.grid as u64, 1, 1), MTLSize::new(256, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed.
+    let word = unsafe { *(fault.contents() as *const u32) };
+    assert_eq!(word, 0, "{name}: fault word {word:#x}");
+    // SAFETY: `out` holds `words` words.
+    unsafe { std::slice::from_raw_parts(out.contents() as *const u32, words) }.to_vec()
+}
+
+fn zc_seq_family(scale: usize, reps: usize, family: &str) {
+    let g = gpu();
+    for (i, (kernel, max_reg, ext, bivariate)) in ZC_SEQ_KERNELS.into_iter().enumerate() {
+        let inp = zc_seq_inputs(scale, max_reg, ext, bivariate, 0x13b0_5000 + i as u64);
+        let out = buffer(&vec![0u32; 4 * inp.n_out]);
+        let o = compare(reps, || dispatch_zc_seq(&g.kernels, kernel, &inp, &out), Some(&inp.cpu));
+        must_be_exact(family, kernel, &o);
+    }
+}
+
+/// `zerocheck_seq`: every interpreter kernel (3 tiers x kb/ext univariate, 3 tiers bivariate) on
+/// five chips (the tallest `SP1_STRESS_N / 1024` rows, at least 1,024) with 256-instruction
+/// chunks whose registers span the tier, forwarding flags and skipped stores, against the CPU.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_zerocheck_seq() {
+    zc_seq_family((elements() / (1 << 20)).max(1).next_power_of_two(), reps(), "zerocheck_seq");
+    report_memory("zerocheck_seq");
+}
+
+/// A short run of the `zerocheck_seq` family (3 reps) in the normal test suite.
+#[test]
+fn stress_zerocheck_seq_quick() {
+    zc_seq_family(1, 3, "quick-zerocheck_seq");
 }
