@@ -7928,6 +7928,7 @@ dependencies = [
  "cmake",
  "metal",
  "pathdiff",
+ "slop-algebra 6.8.1",
  "slop-koala-bear 6.8.1",
  "sp1-core-executor",
  "sp1-core-machine",
