@@ -23,3 +23,10 @@ pub const METAL_MACOS_MIN: &str = env!("SP1_METAL_MACOS_MIN");
 pub fn buildinfo_value(key: &str) -> Option<&'static str> {
     METALLIB_BUILDINFO.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
 }
+
+// H1d: status values and the default stream, device info and the remaining runtime functions, the
+// PSO cache with its prewarm and offline archive loader, and the 7 non-getter entry points.
+pub mod entry;
+pub mod info;
+pub mod pso;
+pub mod status;
