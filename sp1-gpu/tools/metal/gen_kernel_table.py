@@ -428,7 +428,10 @@ def parse_extern_items(path: Path, module: str, module_enabled: bool,
 
 
 def test_cut(text: str) -> str:
-    m = re.search(r"#\[cfg\(test\)\]\s*\n\s*(pub\s+)?mod\s", text)
+    # Only an inline test module (`mod name {`) ends the production part of a file. A
+    # `#[cfg(test)] mod name;` declaration (tracegen/src/lib.rs since G0) points at a file of its
+    # own and must not hide the rest of this one (T3: it hid a live getter's only caller).
+    m = re.search(r"#\[cfg\(test\)\]\s*\n\s*(pub\s+)?mod\s+\w+\s*\{", text)
     return text[:m.start()] if m else text
 
 

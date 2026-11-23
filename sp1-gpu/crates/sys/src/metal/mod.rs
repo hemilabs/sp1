@@ -55,3 +55,7 @@ pub mod launch;
 // `batch_coset_dft`).
 pub mod dft;
 pub mod ntt_tables;
+
+// T3: the zerocheck struct-layout probes of `layout_check.cu` (only the `ffi_layout` test calls
+// them); they panic as not ported until the MSL zerocheck structs exist (I3a/I3b).
+pub mod layout_probes;
