@@ -21,17 +21,22 @@
 // - the CIOS top word is carried instead of assumed zero (the CUDA "NO_CARRY" shortcut);
 // - shfl_bfly() is not ported (no server-path user; sppark's NTT is CUDA-only).
 //
-// Translation rules (PLAN section 4): always_inline everywhere; no 64-bit integer arithmetic;
-// no __int128; constants are program-scope `constant` (internal linkage); values are `thread`
+// - DIFFERENCE FROM CUDA: `bn254_t x;` leaves x UNINITIALISED (CUDA's `bn254_t() : data{0}`
+//   zeroes it); write `bn254_t::zero()` where a port relies on the zero.
+// - operator[] returns a limb by value on a const value and a `thread uint&` on a mutable one
+//   (CUDA returns a reference in both cases).
+//
+// Translation rules (PLAN section 4): always_inline with internal linkage everywhere
+// (SP1_FIELD_INLINE, field_common.h); no 64-bit integer arithmetic; no __int128; constants are
+// program-scope `constant` (internal linkage); fixed-count limb loops are written out
+// (SP1_UNROLL*), so no limb array stays a private-memory alloca in the AIR; values are `thread`
 // (load() from device/constant/threadgroup memory, operate, store()). Plain aggregate, no
 // constructors, so it may live in threadgroup memory.
 #pragma once
 
 #include <metal_stdlib>
 
-#ifndef SP1_FIELD_INLINE
-#define SP1_FIELD_INLINE inline __attribute__((always_inline))
-#endif
+#include "field_common.h"
 
 namespace sp1_bn254_fr_detail {
 
@@ -90,9 +95,9 @@ struct bn254_t {
 
     static SP1_FIELD_INLINE bn254_t zero() {
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = 0u;
-        }
+        });
         return r;
     }
     // R mod r, the Montgomery form of 1.
@@ -113,46 +118,46 @@ struct bn254_t {
     }
     static SP1_FIELD_INLINE bn254_t load(const device uint* p) {
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = p[i];
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE bn254_t load(const constant uint* p) {
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = p[i];
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE bn254_t load(const threadgroup uint* p) {
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = p[i];
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE bn254_t load(const thread uint* p) {
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = p[i];
-        }
+        });
         return r;
     }
     SP1_FIELD_INLINE void store(device uint* p) const {
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             p[i] = data[i];
-        }
+        });
     }
     SP1_FIELD_INLINE void store(threadgroup uint* p) const {
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             p[i] = data[i];
-        }
+        });
     }
     SP1_FIELD_INLINE void store(thread uint* p) const {
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             p[i] = data[i];
-        }
+        });
     }
 
     // A canonical integer x (< 2^256, reduced mod r) to Montgomery form.
@@ -171,23 +176,24 @@ struct bn254_t {
     }
 
     SP1_FIELD_INLINE void set_to_zero() {
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             data[i] = 0u;
-        }
+        });
     }
     SP1_FIELD_INLINE bool is_zero() const {
         uint acc = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             acc |= data[i];
-        }
+        });
         return acc == 0u;
     }
     SP1_FIELD_INLINE uint operator[](int i) const { return data[i]; }
+    SP1_FIELD_INLINE thread uint& operator[](int i) { return data[i]; }
     SP1_FIELD_INLINE bool operator==(bn254_t b) const {
         uint acc = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             acc |= data[i] ^ b.data[i];
-        }
+        });
         return acc == 0u;
     }
     SP1_FIELD_INLINE bool operator!=(bn254_t b) const { return !(*this == b); }
@@ -195,9 +201,9 @@ struct bn254_t {
     // value >= r.
     SP1_FIELD_INLINE bool gte_p() const {
         uint borrow = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             (void)sp1_bn254_fr_detail::subb(data[i], sp1_bn254_fr_detail::R_MOD[i], borrow);
-        }
+        });
         return borrow == 0u;
     }
 
@@ -205,13 +211,13 @@ struct bn254_t {
     static SP1_FIELD_INLINE bn254_t reduce_once(bn254_t t, uint hi) {
         bn254_t s;
         uint borrow = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             s.data[i] = sp1_bn254_fr_detail::subb(t.data[i], sp1_bn254_fr_detail::R_MOD[i], borrow);
-        }
+        });
         bool do_sub = (hi != 0u) || (borrow == 0u);
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             t.data[i] = do_sub ? s.data[i] : t.data[i];
-        }
+        });
         return t;
     }
 
@@ -220,24 +226,24 @@ struct bn254_t {
     friend SP1_FIELD_INLINE bn254_t operator+(bn254_t a, bn254_t b) {
         bn254_t t;
         uint carry = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             t.data[i] = sp1_bn254_fr_detail::addc(a.data[i], b.data[i], carry);
-        }
+        });
         return reduce_once(t, carry);
     }
     friend SP1_FIELD_INLINE bn254_t operator-(bn254_t a, bn254_t b) {
         bn254_t t;
         uint borrow = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             t.data[i] = sp1_bn254_fr_detail::subb(a.data[i], b.data[i], borrow);
-        }
+        });
         // Add r back if it went negative (masked, no branch).
         uint mask = borrow != 0u ? 0xffffffffu : 0u;
         uint carry = 0u;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             t.data[i] =
                 sp1_bn254_fr_detail::addc(t.data[i], sp1_bn254_fr_detail::R_MOD[i] & mask, carry);
-        }
+        });
         return t;
     }
     SP1_FIELD_INLINE bn254_t operator-() const { return zero() - *this; }
@@ -247,15 +253,15 @@ struct bn254_t {
     // shift fused into the reduction (as in bn254_t.cuh).
     friend SP1_FIELD_INLINE bn254_t operator*(bn254_t a, bn254_t b) {
         uint t[N + 1];
-        for (int i = 0; i < N + 1; i++) {
+        SP1_UNROLL9(i, {
             t[i] = 0u;
-        }
+        });
         uint t_top = 0u; // the bit above t[N]
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             uint c = 0u;
-            for (int j = 0; j < N; j++) {
+            SP1_UNROLL8(j, {
                 t[j] = sp1_bn254_fr_detail::mac(a.data[i], b.data[j], t[j], c);
-            }
+            });
             uint s = t[N] + c;
             t_top += s < c;
             t[N] = s;
@@ -263,18 +269,19 @@ struct bn254_t {
             uint m = t[0] * sp1_bn254_fr_detail::M0;
             c = 0u;
             (void)sp1_bn254_fr_detail::mac(m, sp1_bn254_fr_detail::R_MOD[0], t[0], c);
-            for (int j = 1; j < N; j++) {
+            SP1_UNROLL7(k, {
+                constexpr int j = k + 1; // 1 to N - 1
                 t[j - 1] = sp1_bn254_fr_detail::mac(m, sp1_bn254_fr_detail::R_MOD[j], t[j], c);
-            }
+            });
             s = t[N] + c;
             t[N - 1] = s;
             t[N] = t_top + (s < c);
             t_top = 0u;
-        }
+        });
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = t[i];
-        }
+        });
         return reduce_once(r, t[N]);
     }
     SP1_FIELD_INLINE thread bn254_t& operator+=(bn254_t b) {
@@ -331,9 +338,9 @@ struct bn254_t {
     // a if sel_a != 0, else b.
     static SP1_FIELD_INLINE bn254_t csel(bn254_t a, bn254_t b, int sel_a) {
         bn254_t r;
-        for (int i = 0; i < N; i++) {
+        SP1_UNROLL8(i, {
             r.data[i] = sel_a ? a.data[i] : b.data[i];
-        }
+        });
         return r;
     }
 };

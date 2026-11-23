@@ -284,6 +284,41 @@ fn check_words(
 // KoalaBear base field (septic.h's private septic_kb31_t)
 // ---------------------------------------------------------------------------------------------
 
+/// The conformance TUs, compiled to AIR with the production flags, keep no private-memory
+/// (stack) alloca. Loop-indexed coefficient and limb arrays left as allocas gave nondeterministic
+/// wrong results under MTL_SHADER_VALIDATION (notes/F2.md, "Shader validation finding"); the
+/// headers write those loops out (fields/field_common.h), and this keeps it that way.
+#[test]
+fn headers_leave_no_private_arrays_in_the_air() {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("metal_fields_f2_ir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let metal = match std::env::var_os("METAL_TC").filter(|v| !v.is_empty()) {
+        Some(tc) => PathBuf::from(tc).join("usr/bin/metal"),
+        None => PathBuf::from("metal"),
+    };
+    for tu in ["septic_conformance", "bn254_fr_conformance"] {
+        let ll = out_dir.join(format!("{tu}.ll"));
+        let status = std::process::Command::new(&metal)
+            .arg("-std=metal3.2")
+            .arg("-O2")
+            .arg(format!("-mmacosx-version-min={METAL_MACOS_MIN}"))
+            .arg("-I")
+            .arg(crate_dir.join("metal/include"))
+            .args(["-S", "-emit-llvm"])
+            .arg(crate_dir.join(format!("tests/metal_f2/{tu}.metal")))
+            .arg("-o")
+            .arg(&ll)
+            .status()
+            .expect("run metal (source ~/zkminer/env.sh or set METAL_TC)");
+        assert!(status.success(), "{tu}: metal -S -emit-llvm failed");
+        let ir = std::fs::read_to_string(&ll).unwrap();
+        let allocas: Vec<&str> = ir.lines().filter(|l| l.contains(" = alloca ")).collect();
+        assert!(ir.contains("define "), "{tu}: no kernel in the IR");
+        assert!(allocas.is_empty(), "{tu}: {} allocas, first {:?}", allocas.len(), allocas[0]);
+    }
+}
+
 #[test]
 fn koala_bear_representation_matches() {
     for x in [0, 1, 2, P - 1, P - 2, 1 << 24, 12345] {

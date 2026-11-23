@@ -21,22 +21,26 @@
 //   infinity of the complete addition, as in the CUDA header.
 // All types are plain aggregates (no constructors), so they may live in threadgroup memory.
 // Values are `thread`: kernels load() from device/constant memory, operate, and store().
+// DIFFERENCE FROM CUDA: a declaration `T x;` leaves x UNINITIALISED. CUDA's default
+// constructors zero it (kb31_septic_extension_t() is 0; bb31_septic_curve_t() and
+// bb31_septic_digest_t() are the point (0, 0), i.e. infinity). A kernel port that relies on that
+// must write `T::zero()` / `bb31_septic_curve_t::infinity()` explicitly.
 //
 // The base field. F1 owns fields/kb31.h (KoalaBear), which did not exist when this header was
 // written (F1 and F2 are parallel wave-1 items). septic_kb31_t below is a minimal, private
 // KoalaBear with the same representation and the CUDA kb31_t method names, so the merge can make
 // it an alias of F1's kb31_t once both conformance suites agree (notes/F2.md, "Merge").
 //
-// Translation rules (PLAN section 4): every function is always_inline; no 64-bit integer
-// arithmetic (32-bit mul/mulhi only); no __int128; no recursion; no out-of-line by-value
-// aggregate ops; constant tables are program-scope `constant` (internal linkage).
+// Translation rules (PLAN section 4): every function is always_inline with internal linkage
+// (SP1_FIELD_INLINE, field_common.h); no 64-bit integer arithmetic (32-bit mul/mulhi only); no
+// __int128; no recursion; no out-of-line by-value aggregate ops; constant tables are
+// program-scope `constant` (internal linkage); fixed-count loops are written out (SP1_UNROLL*),
+// so no coefficient array stays a private-memory alloca in the AIR (field_common.h).
 #pragma once
 
 #include <metal_stdlib>
 
-#ifndef SP1_FIELD_INLINE
-#define SP1_FIELD_INLINE inline __attribute__((always_inline))
-#endif
+#include "field_common.h"
 
 // ---------------------------------------------------------------------------------------------
 // KoalaBear base field (private to this header; see above)
@@ -132,10 +136,11 @@ struct septic_kb31_t {
 
     SP1_FIELD_INLINE septic_kb31_t square() const { return *this * *this; }
 
-    // this^e by square-and-multiply (CUDA kb31_t operator^).
-    SP1_FIELD_INLINE septic_kb31_t exp(uint e) const {
+    // a^e by square-and-multiply (CUDA kb31_t operator^; F1's kb31_t has the same operator).
+    // Mind the precedence: `(a ^ e) == b`.
+    friend SP1_FIELD_INLINE septic_kb31_t operator^(septic_kb31_t a, uint e) {
         septic_kb31_t result = one();
-        septic_kb31_t base = *this;
+        septic_kb31_t base = a;
         while (e != 0u) {
             if (e & 1u) {
                 result *= base;
@@ -147,7 +152,7 @@ struct septic_kb31_t {
     }
 
     // 1 / this (Fermat: this^(p-2)); 0 maps to 0.
-    SP1_FIELD_INLINE septic_kb31_t reciprocal() const { return exp(MOD - 2u); }
+    SP1_FIELD_INLINE septic_kb31_t reciprocal() const { return *this ^ (MOD - 2u); }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -290,9 +295,9 @@ struct kb31_septic_extension_t {
 
     static SP1_FIELD_INLINE kb31_septic_extension_t zero() {
         kb31_septic_extension_t r;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             r.value[i] = septic_kb31_t::zero();
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE kb31_septic_extension_t from_base(septic_kb31_t b) {
@@ -312,46 +317,46 @@ struct kb31_septic_extension_t {
     // 7 Montgomery words.
     static SP1_FIELD_INLINE kb31_septic_extension_t load(const device uint* p) {
         kb31_septic_extension_t r;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             r.value[i] = septic_kb31_t::from_raw(p[i]);
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE kb31_septic_extension_t load(const constant uint* p) {
         kb31_septic_extension_t r;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             r.value[i] = septic_kb31_t::from_raw(p[i]);
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE kb31_septic_extension_t load(const threadgroup uint* p) {
         kb31_septic_extension_t r;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             r.value[i] = septic_kb31_t::from_raw(p[i]);
-        }
+        });
         return r;
     }
     static SP1_FIELD_INLINE kb31_septic_extension_t load(const thread uint* p) {
         kb31_septic_extension_t r;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             r.value[i] = septic_kb31_t::from_raw(p[i]);
-        }
+        });
         return r;
     }
     SP1_FIELD_INLINE void store(device uint* p) const {
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             p[i] = value[i].val;
-        }
+        });
     }
     SP1_FIELD_INLINE void store(threadgroup uint* p) const {
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             p[i] = value[i].val;
-        }
+        });
     }
     SP1_FIELD_INLINE void store(thread uint* p) const {
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             p[i] = value[i].val;
-        }
+        });
     }
 
     // --- arithmetic with a base element ---
@@ -365,9 +370,9 @@ struct kb31_septic_extension_t {
         return *this;
     }
     SP1_FIELD_INLINE thread kb31_septic_extension_t& operator*=(septic_kb31_t b) {
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             value[i] *= b;
-        }
+        });
         return *this;
     }
     friend SP1_FIELD_INLINE kb31_septic_extension_t operator+(kb31_septic_extension_t a,
@@ -389,37 +394,38 @@ struct kb31_septic_extension_t {
     // --- arithmetic in the extension ---
 
     SP1_FIELD_INLINE thread kb31_septic_extension_t& operator+=(kb31_septic_extension_t b) {
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             value[i] += b.value[i];
-        }
+        });
         return *this;
     }
     SP1_FIELD_INLINE thread kb31_septic_extension_t& operator-=(kb31_septic_extension_t b) {
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             value[i] -= b.value[i];
-        }
+        });
         return *this;
     }
     // Schoolbook product, then z^7 = 3z + 5 folds the degrees 12..7 down (as in CUDA).
     SP1_FIELD_INLINE thread kb31_septic_extension_t& operator*=(kb31_septic_extension_t b) {
         septic_kb31_t res[13];
-        for (int i = 0; i < 13; i++) {
+        SP1_UNROLL13(i, {
             res[i] = septic_kb31_t::zero();
-        }
-        for (int i = 0; i < 7; i++) {
-            for (int j = 0; j < 7; j++) {
+        });
+        SP1_UNROLL7(i, {
+            SP1_UNROLL7(j, {
                 res[i + j] += value[i] * b.value[j];
-            }
-        }
+            });
+        });
         const septic_kb31_t five = septic_kb31_t::from_raw(SP1_KB_MONT(5u));
         const septic_kb31_t three = septic_kb31_t::from_raw(SP1_KB_MONT(3u));
-        for (int i = 12; i >= 7; i--) {
+        SP1_UNROLL6(k, {
+            constexpr int i = 12 - k; // 12 down to 7
             res[i - 7] += res[i] * five;
             res[i - 6] += res[i] * three;
-        }
-        for (int i = 0; i < 7; i++) {
+        });
+        SP1_UNROLL7(i, {
             value[i] = res[i];
-        }
+        });
         return *this;
     }
     friend SP1_FIELD_INLINE kb31_septic_extension_t operator+(kb31_septic_extension_t a,
@@ -439,18 +445,18 @@ struct kb31_septic_extension_t {
     }
     SP1_FIELD_INLINE kb31_septic_extension_t operator-() const {
         kb31_septic_extension_t r;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             r.value[i] = -value[i];
-        }
+        });
         return r;
     }
     SP1_FIELD_INLINE kb31_septic_extension_t square() const { return *this * *this; }
 
     SP1_FIELD_INLINE bool operator==(kb31_septic_extension_t rhs) const {
         bool eq = true;
-        for (int i = 0; i < 7; i++) {
+        SP1_UNROLL7(i, {
             eq = eq && (value[i] == rhs.value[i]);
-        }
+        });
         return eq;
     }
     SP1_FIELD_INLINE bool operator!=(kb31_septic_extension_t rhs) const { return !(*this == rhs); }
@@ -461,11 +467,12 @@ struct kb31_septic_extension_t {
     // sum_i value[i] * table[i] with table row 0 = 1 (z^0).
     SP1_FIELD_INLINE kb31_septic_extension_t apply_table(const constant uint* table) const {
         kb31_septic_extension_t res = from_base(value[0]);
-        for (int i = 1; i < 7; i++) {
-            for (int j = 0; j < 7; j++) {
+        SP1_UNROLL6(k, {
+            constexpr int i = k + 1; // 1 to 6
+            SP1_UNROLL7(j, {
                 res.value[j] += value[i] * septic_kb31_t::from_raw(table[7 * i + j]);
-            }
-        }
+            });
+        });
         return res;
     }
     // this^p.
@@ -506,7 +513,7 @@ struct kb31_septic_extension_t {
     // is written to pow_r for sqrt().
     SP1_FIELD_INLINE bool is_square(thread septic_kb31_t& norm) const {
         norm = pow_r();
-        return norm.exp((septic_kb31_t::MOD - 1u) >> 1) == septic_kb31_t::one();
+        return (norm ^ ((septic_kb31_t::MOD - 1u) >> 1)) == septic_kb31_t::one();
     }
 
     // A square root of this, given its norm pow_r = this.pow_r(). Precondition: this is a square
@@ -538,7 +545,7 @@ struct kb31_septic_extension_t {
         septic_kb31_t g = septic_kb31_t::from_canonical_u32(3u); // KoalaBear::generator()
         septic_kb31_t a = septic_kb31_t::one();
         septic_kb31_t nonresidue = septic_kb31_t::one() - base;
-        while (nonresidue.exp((septic_kb31_t::MOD - 1u) >> 1) == septic_kb31_t::one()) {
+        while ((nonresidue ^ ((septic_kb31_t::MOD - 1u) >> 1)) == septic_kb31_t::one()) {
             a *= g;
             nonresidue = a.square() - base;
         }

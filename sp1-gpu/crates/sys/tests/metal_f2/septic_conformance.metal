@@ -9,8 +9,9 @@
 using namespace metal;
 
 // The operation, fixed per pipeline (a function constant), so each pipeline holds only that op's
-// code, as a real kernel would. One kernel with a runtime switch over every op gave wrong results
-// for some ops under MTL_SHADER_VALIDATION only (notes/F2.md, "Shader validation finding").
+// code, as a real kernel would. (The wrong results under MTL_SHADER_VALIDATION seen in round 0
+// came from loop-indexed private arrays in the headers, not from the switch: notes/F2.md,
+// "Shader validation finding".)
 constant uint F2_OP [[function_constant(0)]];
 
 // Base field: a, b, out are n words.
@@ -31,7 +32,7 @@ kernel void f2_kb_op(device const uint* a [[buffer(0)]],
     case 2: r = (x * y).val; break;
     case 3: r = (-x).val; break;
     case 4: r = x.reciprocal().val; break;
-    case 5: r = x.exp(b[i]).val; break;                                // b[i] is a raw exponent
+    case 5: r = (x ^ b[i]).val; break;                                 // b[i] is a raw exponent
     case 6: r = septic_kb31_t::from_canonical_u32(a[i]).val; break;    // a[i] is canonical
     case 7: r = x.as_canonical_u32(); break;
     case 8: r = x.square().val; break;
@@ -74,7 +75,7 @@ kernel void f2_septic_op(device const uint* a [[buffer(0)]],
     case 13: {
         // global.cu's shape: the caller checks the norm, then sqrt(pow_r).
         septic_kb31_t norm = x.pow_r();
-        if (norm.exp((septic_kb31_t::MOD - 1u) >> 1) == septic_kb31_t::one()) {
+        if ((norm ^ ((septic_kb31_t::MOD - 1u) >> 1)) == septic_kb31_t::one()) {
             r = x.sqrt(norm);
             flag = 1u;
         }
