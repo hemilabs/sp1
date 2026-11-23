@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# T2′ (docs/metal-port/PLAN.md section 6): the recording-challenger transcript harness,
+# sp1-gpu/crates/shard_prover/tests/metal_transcript.rs, run under gpu-run.
+#
+# usage: t2p.sh <capture|cpu|metal|compare|unit> [fixture]      fixture: fib (default) or zkop
+#
+#   capture  execute the fixture guest, pick the shard, write $T2P_FIXTURE_ROOT/<fixture>/manifest.json
+#   cpu      CPU prover, T2P_REPEAT runs (default 2), replay guards, positive controls, golden
+#   metal    Metal prover, T2P_REPEAT runs (default 1), compared with the CPU golden
+#   compare  T2P_A vs T2P_B (two transcript.txt files)
+#   unit     the harness's own unit tests
+#
+# Env: T2P_DET=1 runs in the deterministic-grind mode (SP1_METAL_DETERMINISTIC_GRIND=1, both
+# provers); T2P_FIXTURE_ROOT (default ~/zkminer/fixtures/sp1/t2p); T2P_LOG_DIR (default
+# ~/zkminer/scratch/sp1/W1/T2p/logs); CARGO_TARGET_DIR (default <repo>/target). Every heavy run goes
+# through gpu-run: capture and metal as heavy (exclusive), cpu as --huge (CPU-path proving needs
+# host memory), unit and compare as --light. Never run two of these at once.
+set -euo pipefail
+cmd="${1:?usage: t2p.sh <capture|cpu|metal|compare|unit> [fixture]}"
+fixture="${2:-fib}"
+repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
+# shellcheck disable=SC1091
+source "$HOME/zkminer/env.sh"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
+export SP1_SKIP_PROGRAM_BUILD=true
+export T2P_FIXTURE="$fixture"
+logdir="${T2P_LOG_DIR:-$HOME/zkminer/scratch/sp1/W1/T2p/logs}"
+mkdir -p "$logdir"
+if [ "${T2P_DET:-0}" = 1 ]; then export SP1_METAL_DETERMINISTIC_GRIND=1; mode=det; else unset SP1_METAL_DETERMINISTIC_GRIND; mode=race; fi
+
+"$repo/sp1-gpu/tools/metal/t3/prepare_elfs.sh" "$CARGO_TARGET_DIR" >/dev/null
+exe="$(cd "$repo" && cargo test --release -p sp1-gpu-shard-prover --test metal_transcript --no-run \
+  --message-format json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "metal_transcript":
+        print(m["executable"])')"
+[ -x "$exe" ] || { echo "t2p: build failed (cargo test -p sp1-gpu-shard-prover --test metal_transcript --no-run)" >&2; exit 1; }
+
+case "$cmd" in
+  capture) class=(); test=t2p_capture ;;
+  cpu)     class=(--huge); test=t2p_cpu ;;
+  metal)   class=(); test=t2p_metal ;;
+  compare) class=(--light); test=t2p_compare ;;
+  unit)    class=(--light); test="" ;;
+  *) echo "unknown command $cmd" >&2; exit 2 ;;
+esac
+log="$logdir/$cmd-$fixture-$mode-$(date +%Y%m%dT%H%M%S).log"
+{
+  echo "# t2p.sh $cmd $fixture mode=$mode $(date -u +%FT%TZ) commit $(git -C "$repo" rev-parse --short HEAD)"
+  env | grep -E 'THRESHOLD|SLOTS|WORKER|SP1_|T2P_|RISC0_METAL' | sort || true
+} >"$log"
+cd "$repo/sp1-gpu/crates/shard_prover"
+if [ -n "$test" ]; then
+  args=(--exact "$test" --ignored --nocapture --test-threads=1)
+else
+  args=(--skip t2p_ --test-threads=1)
+fi
+set +e
+/usr/bin/time -l "$HOME/zkminer/bin/gpu-run" ${class[@]+"${class[@]}"} --wait 1800 --tag "T2p-$cmd-$fixture" -- \
+  "$exe" "${args[@]}" </dev/null >>"$log" 2>&1
+status=$?
+set -e
+tail -n 60 "$log"
+echo "t2p: $cmd $fixture ($mode) exit $status, log $log"
+exit $status

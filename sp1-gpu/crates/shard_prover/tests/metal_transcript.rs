@@ -1,0 +1,1466 @@
+//! T2′ (docs/metal-port/PLAN.md section 6, Wave 1): the recording-challenger transcript harness.
+//!
+//! The CPU prover (`sp1-hypercube`'s `CpuShardProver`) and the Metal prover (`CudaShardProver`
+//! on the Metal backend) prove the **same** core shard, taken from a fixture on disk. For each
+//! proof the harness records every observe and sample of its Fiat-Shamir transcript and reports
+//! the first divergence between two transcripts with its stage and round.
+//!
+//! How a transcript is recorded. The CPU prover is built for `SP1GlobalContext` only, and the
+//! Metal prover runs parts of the transcript on the device (LogUp-GKR rounds, the jagged-assist
+//! branching program), so neither prover's own challenger can be wrapped. A Fiat-Shamir transcript
+//! is a function of the proof, though: the verifier observes exactly the prover's messages, in
+//! the prover's order, and samples the same challenges. So the harness replays each proof through
+//! the unchanged CPU verifier, generic over a test `IopCtx` ([`RecordingGC`]) whose challenger
+//! ([`RecordingChallenger`]) wraps the prover's `DuplexChallenger` and logs every base-field
+//! observe, every sampled base-field element, every `sample_bits` and every grind check. Stages
+//! come from driving the verifier's public steps one at a time (`vk`, `header`, `logup_gkr`,
+//! `zerocheck`, `pcs`); each replay is checked against one call of the full `verify_shard` (same
+//! operations, same verdict), and the recording challenger against the plain one (same final
+//! state).
+//!
+//! A round is a run of observes followed by a run of samples inside a stage (one sumcheck round,
+//! one FRI round, ...). Grinding witnesses are marked, so a comparison outside the
+//! deterministic-grind mode can tell "equal up to the grind" from a real divergence.
+//!
+//! Tests:
+//! - `recording_*` and `divergence_*`: unit tests, no GPU, no fixture.
+//! - `t2p_capture` (ignored): executes a fixture guest (`T2P_FIXTURE`, `fib` or `zkop`), picks
+//!   one shard and writes its manifest to `$T2P_FIXTURE_ROOT/<name>` (default
+//!   `~/zkminer/fixtures/sp1/t2p`): ELF hash, input, options, shard index, chip heights and a
+//!   summary of the record. Every later run re-executes the guest (seconds) and checks the
+//!   summary, instead of storing the record (its byte-lookup maps have struct keys, which JSON
+//!   cannot hold). Each prover gets its own record of the same shard: `global_dependencies_opt`
+//!   off for the CPU prover, on for the GPU prover (its tracegen counts the Global chip's byte
+//!   lookups, `jagged_tracegen::update_global_dependencies`); capture checks that they agree.
+//! - `t2p_cpu` (ignored): proves the fixture with the CPU prover `T2P_REPEAT` times (default 2),
+//!   checks the replay guards and the positive controls, compares the runs with each other and
+//!   with the stored CPU golden (written if absent or with `T2P_UPDATE=1`). With
+//!   `SP1_METAL_DETERMINISTIC_GRIND=1` (the feature is on in this test build on macOS) every run's
+//!   proof bytes must be equal; without it the transcripts must be equal up to the first grind.
+//! - `t2p_metal` (ignored): proves the fixture with the Metal prover `T2P_REPEAT` times (one by
+//!   default) and compares each transcript with the CPU golden. Until the W2 IOP kernels are ported the
+//!   process stops at the first unported kernel (an abort that names it).
+//! - `t2p_compare` (ignored): compares two stored transcripts (`T2P_A`, `T2P_B`).
+//!
+//! `sp1-gpu/tools/metal/t2p/t2p.sh` runs them under `gpu-run` with the env this harness needs.
+#![cfg(target_os = "macos")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use slop_air::BaseAir;
+use slop_algebra::{AbstractField, ExtensionField, PrimeField32, PrimeField64};
+use slop_challenger::{
+    CanObserve, CanSample, CanSampleBits, FieldChallenger, GrindingChallenger, IopCtx,
+    VariableLengthChallenger,
+};
+use slop_commit::Rounds;
+use slop_multilinear::{Evaluations, MleEval};
+use sp1_core_executor::{ExecutionRecord, Program, SP1CoreOpts, ShardingThreshold};
+use sp1_core_machine::{io::SP1Stdin, riscv::RiscvAir, utils::generate_records};
+use sp1_gpu_utils::{Ext, Felt};
+use sp1_hypercube::{
+    air::{MachineAir, PROOF_NONCE_NUM_WORDS},
+    prover::{CpuShardProver, PcsProof, SP1InnerPcsProver, SimpleProver},
+    LogUpGkrVerifier, MachineVerifyingKey, SP1InnerPcs, ShardProof, ShardVerifier, SP1SC,
+};
+use sp1_primitives::{fri_params::core_fri_config, SP1GlobalContext};
+
+type PlainGC = SP1GlobalContext;
+type PlainChallenger = <PlainGC as IopCtx>::Challenger;
+type CoreSC<GC> = SP1SC<GC, RiscvAir<Felt>>;
+type CoreProof<GC> = ShardProof<GC, PcsProof<GC, CoreSC<GC>>>;
+
+/// The core shard verifier's parameters (`sp1-prover` `CoreProver::verifier`, the same values as
+/// `jagged_tracegen::test_utils::tracegen_setup`).
+const CORE_LOG_STACKING_HEIGHT: u32 = 21;
+const CORE_MAX_LOG_ROW_COUNT: usize = 22;
+
+fn core_shard_verifier<GC>() -> ShardVerifier<GC, CoreSC<GC>>
+where
+    GC: IopCtx<F = Felt, EF = Ext>,
+{
+    ShardVerifier::from_basefold_parameters(
+        core_fri_config(),
+        CORE_LOG_STACKING_HEIGHT,
+        CORE_MAX_LOG_ROW_COUNT,
+        RiscvAir::machine(),
+    )
+}
+
+// ------------------------------------------------------------------------------------------------
+// The recording challenger.
+// ------------------------------------------------------------------------------------------------
+
+/// One recorded transcript operation, in base-field elements (canonical values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// One base-field element observed.
+    Observe(u32),
+    /// One base-field element sampled (an extension sample is `D` of these).
+    Sample(u32),
+    /// `sample_bits(bits)`: the sampled element and the low `bits` bits returned.
+    SampleBits { bits: u32, element: u32, value: u32 },
+    /// A grind check of `bits` bits starts: the next operation observes the witness.
+    Grind { bits: u32 },
+    /// This challenger was cloned; the clone records as `child`.
+    Fork { child: u32 },
+}
+
+impl Op {
+    fn is_sample(&self) -> bool {
+        matches!(self, Op::Sample(_) | Op::SampleBits { .. })
+    }
+
+    fn text(&self) -> String {
+        match *self {
+            Op::Observe(v) => format!("observe {v}"),
+            Op::Sample(v) => format!("sample {v}"),
+            Op::SampleBits { bits, element, value } => {
+                format!("sample_bits {bits} {element} {value}")
+            }
+            Op::Grind { bits } => format!("grind {bits}"),
+            Op::Fork { child } => format!("fork {child}"),
+        }
+    }
+
+    fn parse(s: &str) -> Option<Op> {
+        let mut it = s.split(' ');
+        let kind = it.next()?;
+        let mut num = || it.next().and_then(|x| x.parse::<u32>().ok());
+        let op = match kind {
+            "observe" => Op::Observe(num()?),
+            "sample" => Op::Sample(num()?),
+            "sample_bits" => Op::SampleBits { bits: num()?, element: num()?, value: num()? },
+            "grind" => Op::Grind { bits: num()? },
+            "fork" => Op::Fork { child: num()? },
+            _ => return None,
+        };
+        Some(op)
+    }
+}
+
+/// A recorded operation with the stage it was recorded in and the challenger that did it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub stage: String,
+    pub chal: u32,
+    pub op: Op,
+}
+
+#[derive(Default)]
+struct LogState {
+    stage: String,
+    events: Vec<Event>,
+    next_id: u32,
+}
+
+/// The shared log of a recording challenger and all its clones.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<LogState>>);
+
+impl Log {
+    pub fn set_stage(&self, stage: &str) {
+        self.0.lock().unwrap().stage = stage.to_string();
+    }
+
+    pub fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap().events.clone()
+    }
+
+    fn push(&self, chal: u32, op: Op) {
+        let mut state = self.0.lock().unwrap();
+        let stage = state.stage.clone();
+        state.events.push(Event { stage, chal, op });
+    }
+
+    fn new_id(&self) -> u32 {
+        let mut state = self.0.lock().unwrap();
+        let id = state.next_id;
+        state.next_id += 1;
+        id
+    }
+}
+
+/// The prover's `DuplexChallenger`, with every operation logged. Every trait method is built
+/// from the inner challenger's base-field `observe` and `sample`, exactly as Plonky3's
+/// `DuplexChallenger` composes them, so the inner challenger goes through the same states as a
+/// plain one (`recording_challenger_is_transparent`).
+pub struct RecordingChallenger {
+    inner: PlainChallenger,
+    log: Option<Log>,
+    id: u32,
+}
+
+impl RecordingChallenger {
+    /// A challenger that records into `log`.
+    pub fn recording(log: &Log) -> Self {
+        let id = log.new_id();
+        Self { inner: PlainGC::default_challenger(), log: Some(log.clone()), id }
+    }
+
+    /// A challenger that records nothing (`RecordingGC::default_challenger`).
+    pub fn unrecorded(inner: PlainChallenger) -> Self {
+        Self { inner, log: None, id: 0 }
+    }
+
+    pub fn inner(&self) -> &PlainChallenger {
+        &self.inner
+    }
+
+    fn record(&self, op: Op) {
+        if let Some(log) = &self.log {
+            log.push(self.id, op);
+        }
+    }
+
+    fn sample_base(&mut self) -> Felt {
+        let f: Felt = self.inner.sample();
+        self.record(Op::Sample(f.as_canonical_u32()));
+        f
+    }
+}
+
+impl Clone for RecordingChallenger {
+    fn clone(&self) -> Self {
+        let id = match &self.log {
+            Some(log) => {
+                let child = log.new_id();
+                log.push(self.id, Op::Fork { child });
+                child
+            }
+            None => 0,
+        };
+        Self { inner: self.inner.clone(), log: self.log.clone(), id }
+    }
+}
+
+/// Serialized as the inner challenger; deserialized unrecorded. (`IopCtx` types are serializable;
+/// the verifier never serializes a challenger.)
+impl Serialize for RecordingChallenger {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordingChallenger {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        PlainChallenger::deserialize(deserializer).map(Self::unrecorded)
+    }
+}
+
+impl CanObserve<Felt> for RecordingChallenger {
+    fn observe(&mut self, value: Felt) {
+        self.record(Op::Observe(value.as_canonical_u32()));
+        self.inner.observe(value);
+    }
+}
+
+impl<const N: usize> CanObserve<[Felt; N]> for RecordingChallenger {
+    fn observe(&mut self, values: [Felt; N]) {
+        for value in values {
+            self.observe(value);
+        }
+    }
+}
+
+impl<EF: ExtensionField<Felt>> CanSample<EF> for RecordingChallenger {
+    fn sample(&mut self) -> EF {
+        EF::from_base_fn(|_| self.sample_base())
+    }
+}
+
+impl CanSampleBits<usize> for RecordingChallenger {
+    fn sample_bits(&mut self, bits: usize) -> usize {
+        // As `DuplexChallenger::sample_bits`: one base-field sample, masked.
+        let f: Felt = self.inner.sample();
+        let value = (f.as_canonical_u64() as usize) & ((1 << bits) - 1);
+        self.record(Op::SampleBits {
+            bits: bits as u32,
+            element: f.as_canonical_u32(),
+            value: value as u32,
+        });
+        value
+    }
+}
+
+impl FieldChallenger<Felt> for RecordingChallenger {}
+
+impl GrindingChallenger for RecordingChallenger {
+    type Witness = Felt;
+
+    fn grind(&mut self, bits: usize) -> Felt {
+        let witness = slop_challenger::grind_pow(&mut self.inner.clone(), bits);
+        assert!(self.check_witness(bits, witness));
+        witness
+    }
+
+    fn check_witness(&mut self, bits: usize, witness: Felt) -> bool {
+        self.record(Op::Grind { bits: bits as u32 });
+        self.observe(witness);
+        self.sample_bits(bits) == 0
+    }
+}
+
+/// `SP1GlobalContext` with the recording challenger.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct RecordingGC;
+
+impl IopCtx for RecordingGC {
+    type F = <PlainGC as IopCtx>::F;
+    type EF = <PlainGC as IopCtx>::EF;
+    type Digest = <PlainGC as IopCtx>::Digest;
+    type Challenger = RecordingChallenger;
+    type Hasher = <PlainGC as IopCtx>::Hasher;
+    type Compressor = <PlainGC as IopCtx>::Compressor;
+
+    fn default_hasher_and_compressor() -> (Self::Hasher, Self::Compressor) {
+        PlainGC::default_hasher_and_compressor()
+    }
+
+    fn default_challenger() -> Self::Challenger {
+        RecordingChallenger::unrecorded(PlainGC::default_challenger())
+    }
+}
+
+/// Re-types a value between `IopCtx`s through its serialized form (the context types are unit
+/// structs, so the bytes are the same).
+fn retype<T: Serialize, U: DeserializeOwned>(value: &T) -> U {
+    serde_json::from_slice(&serde_json::to_vec(value).unwrap()).unwrap()
+}
+
+// ------------------------------------------------------------------------------------------------
+// Transcripts.
+// ------------------------------------------------------------------------------------------------
+
+/// A recorded transcript and the verifier's verdict on the proof it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transcript {
+    pub events: Vec<Event>,
+    /// `None` if the proof verified, else the verifier's error.
+    pub error: Option<String>,
+}
+
+impl Transcript {
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        writeln!(s, "# T2' transcript v1: seq stage challenger op").unwrap();
+        writeln!(s, "# verdict: {}", self.error.as_deref().unwrap_or("ok")).unwrap();
+        for (i, e) in self.events.iter().enumerate() {
+            writeln!(s, "{i}\t{}\t{}\t{}", e.stage, e.chal, e.op.text()).unwrap();
+        }
+        s
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut events = Vec::new();
+        let mut error = None;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("# verdict: ") {
+                error = (v != "ok").then(|| v.to_string());
+                continue;
+            }
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 4, "bad transcript line: {line}");
+            events.push(Event {
+                stage: cols[1].to_string(),
+                chal: cols[2].parse().unwrap(),
+                op: Op::parse(cols[3]).unwrap_or_else(|| panic!("bad op: {line}")),
+            });
+        }
+        Self { events, error }
+    }
+
+    /// Number of events per stage, in stage order.
+    pub fn stage_counts(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for e in &self.events {
+            match out.last_mut() {
+                Some((s, n)) if *s == e.stage => *n += 1,
+                _ => out.push((e.stage.clone(), 1)),
+            }
+        }
+        out
+    }
+
+    pub fn grind_count(&self) -> usize {
+        self.events.iter().filter(|e| matches!(e.op, Op::Grind { .. })).count()
+    }
+}
+
+/// The round of every event: inside a stage, round r is the r-th run of observes (and other
+/// non-sample operations) followed by its run of samples.
+pub fn rounds(events: &[Event]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut round = 0u32;
+    let mut prev: Option<&Event> = None;
+    for e in events {
+        match prev {
+            Some(p) if p.stage != e.stage => round = 0,
+            Some(p) if p.op.is_sample() && !e.op.is_sample() => round += 1,
+            _ => {}
+        }
+        out.push(round);
+        prev = Some(e);
+    }
+    out
+}
+
+/// What kind of difference the first divergence is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DivergenceKind {
+    /// The observed grinding witness differs (both grinds check the same number of bits). Allowed
+    /// outside the deterministic-grind mode: everything after it differs too.
+    GrindWitness,
+    /// Any other difference of operation, value, stage or challenger.
+    Mismatch,
+    /// One transcript ends here (its verifier stopped, or the proofs have different shapes).
+    Length,
+}
+
+#[derive(Clone, Debug)]
+pub struct Divergence {
+    pub index: usize,
+    pub kind: DivergenceKind,
+    pub stage: String,
+    pub round: u32,
+    /// Grind checks before this event.
+    pub grinds_before: usize,
+    pub a: Option<Event>,
+    pub b: Option<Event>,
+}
+
+/// The first event at which `a` and `b` differ, or `None` if they are equal.
+pub fn first_divergence(a: &Transcript, b: &Transcript) -> Option<Divergence> {
+    let n = a.events.len().min(b.events.len());
+    let index = (0..n)
+        .find(|&i| a.events[i] != b.events[i])
+        .or_else(|| (a.events.len() != b.events.len()).then_some(n))?;
+    let ea = a.events.get(index).cloned();
+    let eb = b.events.get(index).cloned();
+    let longer = if a.events.len() > index { &a.events } else { &b.events };
+    let round = rounds(longer)[index];
+    let stage = longer[index].stage.clone();
+    let grinds_before = longer[..index].iter().filter(|e| matches!(e.op, Op::Grind { .. })).count();
+    let kind = match (&ea, &eb) {
+        (Some(x), Some(y)) => {
+            let after_grind = index > 0
+                && a.events[index - 1] == b.events[index - 1]
+                && matches!(a.events[index - 1].op, Op::Grind { .. });
+            let both_observe = matches!((x.op, y.op), (Op::Observe(_), Op::Observe(_)));
+            if after_grind && both_observe && x.stage == y.stage && x.chal == y.chal {
+                DivergenceKind::GrindWitness
+            } else {
+                DivergenceKind::Mismatch
+            }
+        }
+        _ => DivergenceKind::Length,
+    };
+    Some(Divergence { index, kind, stage, round, grinds_before, a: ea, b: eb })
+}
+
+/// A human-readable report of the first divergence, with a few events of context.
+pub fn divergence_report(a_name: &str, a: &Transcript, b_name: &str, b: &Transcript) -> String {
+    let mut s = String::new();
+    writeln!(
+        s,
+        "{a_name}: {} events, verdict {}; {b_name}: {} events, verdict {}",
+        a.events.len(),
+        a.error.as_deref().unwrap_or("ok"),
+        b.events.len(),
+        b.error.as_deref().unwrap_or("ok"),
+    )
+    .unwrap();
+    writeln!(s, "{a_name} stages: {:?}", a.stage_counts()).unwrap();
+    writeln!(s, "{b_name} stages: {:?}", b.stage_counts()).unwrap();
+    let Some(d) = first_divergence(a, b) else {
+        writeln!(s, "transcripts are equal").unwrap();
+        return s;
+    };
+    writeln!(
+        s,
+        "FIRST DIVERGENCE at event {} ({:?}): stage {}, round {}, after {} grind check(s)",
+        d.index, d.kind, d.stage, d.round, d.grinds_before
+    )
+    .unwrap();
+    let show = |e: &Option<Event>| match e {
+        Some(e) => format!("[{} chal {}] {}", e.stage, e.chal, e.op.text()),
+        None => "(end of transcript)".to_string(),
+    };
+    writeln!(s, "  {a_name}: {}", show(&d.a)).unwrap();
+    writeln!(s, "  {b_name}: {}", show(&d.b)).unwrap();
+    let start = d.index.saturating_sub(4);
+    writeln!(s, "  context (equal in both):").unwrap();
+    let ra = rounds(&a.events);
+    for i in start..d.index {
+        let e = &a.events[i];
+        writeln!(s, "    {i}\t{}\tround {}\t{}", e.stage, ra[i], e.op.text()).unwrap();
+    }
+    s
+}
+
+// ------------------------------------------------------------------------------------------------
+// Replaying a proof through the verifier.
+// ------------------------------------------------------------------------------------------------
+
+/// Records the transcript of `proof` stage by stage and checks it against one full
+/// `verify_shard` call and against the plain challenger.
+pub fn record_transcript(
+    vk: &MachineVerifyingKey<PlainGC>,
+    proof: &CoreProof<PlainGC>,
+) -> Transcript {
+    let verifier = core_shard_verifier::<RecordingGC>();
+    let rvk: MachineVerifyingKey<RecordingGC> = retype(vk);
+    let rproof: CoreProof<RecordingGC> = retype(proof);
+
+    // The staged replay.
+    let log = Log::default();
+    let mut challenger = RecordingChallenger::recording(&log);
+    let staged = staged_verify(&verifier, &rvk, &rproof, &mut challenger, &log);
+
+    // Guard 1: one full `verify_shard` call records the same operations with the same verdict.
+    let full_log = Log::default();
+    let mut full_challenger = RecordingChallenger::recording(&full_log);
+    full_log.set_stage("vk");
+    rvk.observe_into(&mut full_challenger);
+    full_log.set_stage("shard");
+    let full =
+        verifier.verify_shard(&rvk, &rproof, &mut full_challenger).map_err(|e| e.to_string());
+    let ops = |events: &[Event]| events.iter().map(|e| (e.chal, e.op)).collect::<Vec<_>>();
+    let staged_events = log.events();
+    let full_events = full_log.events();
+    assert_eq!(
+        ops(&staged_events),
+        ops(&full_events),
+        "the staged replay drifted from verify_shard"
+    );
+    assert_eq!(staged.is_ok(), full.is_ok(), "staged {staged:?} vs full {full:?}");
+
+    // Guard 2: the recording challenger is transparent. The plain verifier ends in the same
+    // challenger state and gives the same verdict.
+    let plain_verifier = core_shard_verifier::<PlainGC>();
+    let mut plain = PlainGC::default_challenger();
+    vk.observe_into(&mut plain);
+    let plain_result = plain_verifier.verify_shard(vk, proof, &mut plain);
+    assert_eq!(plain_result.is_ok(), full.is_ok());
+    if full.is_ok() {
+        assert_eq!(plain.sponge_state, full_challenger.inner().sponge_state);
+        assert_eq!(plain.input_buffer, full_challenger.inner().input_buffer);
+        assert_eq!(plain.output_buffer, full_challenger.inner().output_buffer);
+    }
+
+    Transcript { events: staged_events, error: staged.err() }
+}
+
+/// `ShardVerifier::verify_shard`, one public step at a time so that every recorded operation
+/// carries its stage. The shape checks are left to the full call in `record_transcript`.
+fn staged_verify(
+    verifier: &ShardVerifier<RecordingGC, CoreSC<RecordingGC>>,
+    vk: &MachineVerifyingKey<RecordingGC>,
+    proof: &CoreProof<RecordingGC>,
+    challenger: &mut RecordingChallenger,
+    log: &Log,
+) -> Result<(), String> {
+    type GC = RecordingGC;
+    let max_log_row_count = verifier.jagged_pcs_verifier.max_log_row_count;
+
+    log.set_stage("vk");
+    vk.observe_into(challenger);
+
+    // As `verify_shard`: public values, main commitment, chip count, then per chip its height
+    // and name.
+    log.set_stage("header");
+    VariableLengthChallenger::<Felt, [Felt; 8]>::observe_constant_length_extension_slice::<Felt>(
+        challenger,
+        &proof.public_values,
+    );
+    challenger.observe(proof.main_commitment);
+    let names = proof.opened_values.chips.keys().cloned().collect::<BTreeSet<_>>();
+    challenger.observe(Felt::from_canonical_usize(names.len()));
+    for (name, chip_values) in proof.opened_values.chips.iter() {
+        let acc = chip_values.degree.iter().fold(Felt::zero(), |acc, &x| x + Felt::two() * acc);
+        challenger.observe(acc);
+        challenger.observe(Felt::from_canonical_usize(name.len()));
+        for byte in name.as_bytes() {
+            challenger.observe(Felt::from_canonical_u8(*byte));
+        }
+    }
+    let shard_chips = verifier
+        .machine
+        .chips()
+        .iter()
+        .filter(|chip| names.contains(chip.name()))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let degrees = proof
+        .opened_values
+        .chips
+        .iter()
+        .map(|(name, values)| (name.clone(), values.degree.clone()))
+        .collect::<BTreeMap<_, _>>();
+
+    log.set_stage("logup_gkr");
+    LogUpGkrVerifier::<GC, CoreSC<GC>>::verify_logup_gkr(
+        &shard_chips,
+        &degrees,
+        max_log_row_count,
+        &proof.logup_gkr_proof,
+        &proof.public_values,
+        challenger,
+    )
+    .map_err(|e| format!("logup_gkr: {e}"))?;
+
+    log.set_stage("zerocheck");
+    verifier
+        .verify_zerocheck(
+            &shard_chips,
+            &proof.opened_values,
+            &proof.logup_gkr_proof.logup_evaluations,
+            proof,
+            &proof.public_values,
+            challenger,
+        )
+        .map_err(|e| format!("zerocheck: {e}"))?;
+
+    // As `verify_shard`: the preprocessed and main openings, flattened per round.
+    log.set_stage("pcs");
+    let preprocessed = proof
+        .opened_values
+        .chips
+        .values()
+        .map(|o| o.preprocessed.local.clone())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.into_iter().collect::<MleEval<_>>())
+        .collect::<Evaluations<_>>();
+    let main = proof
+        .opened_values
+        .chips
+        .values()
+        .map(|o| o.main.local.iter().copied().collect::<MleEval<_>>())
+        .collect::<Evaluations<_>>();
+    let openings = Rounds { rounds: vec![preprocessed, main] };
+    let flattened = openings
+        .into_iter()
+        .map(|round| round.into_iter().flat_map(IntoIterator::into_iter).collect::<MleEval<_>>())
+        .collect::<Vec<_>>();
+    verifier
+        .jagged_pcs_verifier
+        .verify_trusted_evaluations(
+            &[vk.preprocessed_commit, proof.main_commitment],
+            proof.zerocheck_proof.point_and_eval.0.clone(),
+            flattened.as_slice(),
+            &proof.evaluation_proof,
+            challenger,
+        )
+        .map_err(|e| format!("pcs: {e}"))?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fixtures.
+// ------------------------------------------------------------------------------------------------
+
+/// A fixture: one shard of a guest run.
+struct Spec {
+    name: &'static str,
+    /// The guest ELF in `~/zkminer/fixtures/sp1/elf`.
+    elf: &'static str,
+    /// The guest's input (`u32` LE via `write_slice`, as the zk-miner worker writes it).
+    input: u32,
+    /// `sharding_threshold.element_threshold` (`ELEMENT_THRESHOLD` on the CPU path,
+    /// `SP1_GPU_ELEMENT_THRESHOLD` on the GPU path; one record is executed with it for both).
+    element_threshold: u64,
+    /// Which record of the run.
+    shard: usize,
+}
+
+fn spec(name: &str) -> Spec {
+    let env_u64 = |k: &str| std::env::var(k).ok().map(|v| v.parse::<u64>().expect(k));
+    let mut s = match name {
+        // About 2^20 cycles in one shard (input 100,000 ran 504,966 cycles).
+        "fib" => Spec {
+            name: "fib",
+            elf: "fibonacci-sp1-guest",
+            input: 208_000,
+            element_threshold: 1 << 27,
+            shard: 0,
+        },
+        // The worker's zkop-mix warm-up input (3,289,451 instructions), first shard.
+        "zkop" => Spec {
+            name: "zkop",
+            elf: "zkop-mix-sp1-guest",
+            input: 200,
+            element_threshold: 1 << 27,
+            shard: 0,
+        },
+        other => panic!("unknown T2P_FIXTURE {other} (fib or zkop)"),
+    };
+    if let Some(v) = env_u64("T2P_INPUT") {
+        s.input = v as u32;
+    }
+    if let Some(v) = env_u64("T2P_ELEMENT_THRESHOLD") {
+        s.element_threshold = v;
+    }
+    if let Some(v) = env_u64("T2P_SHARD") {
+        s.shard = v as usize;
+    }
+    s
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").expect("HOME"))
+}
+
+fn fixture_root() -> PathBuf {
+    std::env::var("T2P_FIXTURE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join("zkminer/fixtures/sp1/t2p"))
+}
+
+fn fixture_name() -> String {
+    std::env::var("T2P_FIXTURE").unwrap_or_else(|_| "fib".to_string())
+}
+
+fn fixture_dir() -> PathBuf {
+    fixture_root().join(fixture_name())
+}
+
+fn elf_dir() -> PathBuf {
+    std::env::var("T2P_ELF_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join("zkminer/fixtures/sp1/elf"))
+}
+
+/// The core options of the fixture's execution (the GPU worker's, `try_local_gpu_opts`, with
+/// the fixture's threshold).
+fn fixture_opts(spec: &Spec, global_dependencies_opt: bool) -> SP1CoreOpts {
+    let defaults = SP1CoreOpts::default();
+    SP1CoreOpts {
+        shard_size: 1 << 24,
+        sharding_threshold: ShardingThreshold {
+            element_threshold: spec.element_threshold,
+            ..defaults.sharding_threshold
+        },
+        global_dependencies_opt,
+        ..defaults
+    }
+}
+
+/// What must be equal between the CPU and the GPU record of a fixture: everything the execution
+/// produced, except the Global-chip byte lookups the GPU tracegen counts itself.
+fn record_summary(r: &ExecutionRecord) -> serde_json::Value {
+    let h = |bytes: Vec<u8>| {
+        // FNV-1a, enough to tell two event lists apart.
+        let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            x = (x ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{x:016x}")
+    };
+    serde_json::json!({
+        "cpu_event_count": r.cpu_event_count,
+        "public_values": h(serde_json::to_vec(&r.public_values).unwrap()),
+        "global_interaction_events": h(serde_json::to_vec(&r.global_interaction_events).unwrap()),
+        "add_events": h(serde_json::to_vec(&r.add_events).unwrap()),
+        "memory_init": h(serde_json::to_vec(&r.global_memory_initialize_events).unwrap()),
+        "memory_finalize": h(serde_json::to_vec(&r.global_memory_finalize_events).unwrap()),
+        "local_memory": h(serde_json::to_vec(&r.cpu_local_memory_access).unwrap()),
+        "instruction_fetch": h(serde_json::to_vec(&r.instruction_fetch_events).unwrap()),
+        "precompile_events": h(serde_json::to_vec(&r.precompile_events).unwrap()),
+        "global_interaction_event_count": r.global_interaction_event_count,
+    })
+}
+
+fn sha256_hex(path: &Path) -> String {
+    let out = std::process::Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()
+        .expect("shasum");
+    String::from_utf8(out.stdout).unwrap().split(' ').next().unwrap().to_string()
+}
+
+fn peak_rss_bytes() -> u64 {
+    // SAFETY: getrusage fills the struct; ru_maxrss is in bytes on macOS.
+    unsafe {
+        let mut usage: libc_rusage::rusage = std::mem::zeroed();
+        libc_rusage::getrusage(0, &mut usage);
+        usage.ru_maxrss as u64
+    }
+}
+
+/// `getrusage` without a libc dependency (macOS layout).
+#[allow(non_camel_case_types)]
+mod libc_rusage {
+    #[repr(C)]
+    pub struct timeval {
+        pub tv_sec: i64,
+        pub tv_usec: i32,
+    }
+    #[repr(C)]
+    pub struct rusage {
+        pub ru_utime: timeval,
+        pub ru_stime: timeval,
+        pub ru_maxrss: i64,
+        pub ru_ixrss: i64,
+        pub ru_idrss: i64,
+        pub ru_isrss: i64,
+        pub ru_minflt: i64,
+        pub ru_majflt: i64,
+        pub ru_nswap: i64,
+        pub ru_inblock: i64,
+        pub ru_oublock: i64,
+        pub ru_msgsnd: i64,
+        pub ru_msgrcv: i64,
+        pub ru_nsignals: i64,
+        pub ru_nvcsw: i64,
+        pub ru_nivcsw: i64,
+    }
+    extern "C" {
+        pub fn getrusage(who: i32, usage: *mut rusage) -> i32;
+    }
+}
+
+fn env_echo() -> String {
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            k.contains("THRESHOLD")
+                || k.contains("SLOTS")
+                || k.contains("WORKER")
+                || k.starts_with("SP1_")
+                || k.starts_with("T2P_")
+                || k.starts_with("RISC0_METAL")
+                || k.starts_with("GPU_RUN")
+        })
+        .collect();
+    vars.sort();
+    vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
+fn deterministic_grind() -> bool {
+    slop_challenger::deterministic_grind_enabled()
+}
+
+fn repeat_count(default: usize) -> usize {
+    std::env::var("T2P_REPEAT").map(|v| v.parse().expect("T2P_REPEAT")).unwrap_or(default)
+}
+
+// ------------------------------------------------------------------------------------------------
+// The provers.
+// ------------------------------------------------------------------------------------------------
+
+struct ProofRun {
+    vk: MachineVerifyingKey<PlainGC>,
+    proof: CoreProof<PlainGC>,
+    setup_secs: f64,
+    prove_secs: f64,
+}
+
+async fn prove_cpu(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
+    let verifier = core_shard_verifier::<PlainGC>();
+    let shard_prover =
+        CpuShardProver::<PlainGC, SP1InnerPcs, SP1InnerPcsProver, RiscvAir<Felt>>::new(
+            verifier.clone(),
+        );
+    let prover = SimpleProver::new(verifier, shard_prover);
+    let program = record.program.clone();
+    let mut out = Vec::new();
+    for i in 0..runs {
+        let t = Instant::now();
+        let (pk, vk) = prover.setup(program.clone()).await;
+        // SAFETY: as `sp1_core_machine::utils::run_test_core`: the proving key is used only here.
+        let pk = unsafe { pk.into_inner() };
+        let setup_secs = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let proof = prover.prove_shard(pk, record.clone()).await;
+        let prove_secs = t.elapsed().as_secs_f64();
+        eprintln!("t2p: cpu run {i}: setup {setup_secs:.2} s, prove {prove_secs:.2} s");
+        out.push(ProofRun { vk, proof, setup_secs, prove_secs });
+    }
+    out
+}
+
+async fn prove_metal(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
+    sp1_gpu_cudart::run_in_place(move |scope| async move {
+        let (cuda_prover, verifier) =
+            sp1_gpu_prover::core_prover_and_verifier(scope, RiscvAir::machine()).await;
+        assert_eq!(verifier.log_stacking_height(), CORE_LOG_STACKING_HEIGHT);
+        assert_eq!(verifier.max_log_row_count(), CORE_MAX_LOG_ROW_COUNT);
+        assert_eq!(*verifier.fri_config(), core_fri_config());
+        let prover = SimpleProver::new(verifier.shard_verifier().clone(), cuda_prover);
+        let program = record.program.clone();
+        let mut out = Vec::new();
+        for i in 0..runs {
+            let t = Instant::now();
+            eprintln!(
+                "t2p: metal run {i}: setup (an unported kernel aborts the process here or below)"
+            );
+            let (pk, vk) = prover.setup(program.clone()).await;
+            // SAFETY: the proving key is used only here.
+            let pk = unsafe { pk.into_inner() };
+            let setup_secs = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            eprintln!("t2p: metal run {i}: prove shard");
+            let proof = prover.prove_shard(pk, record.clone()).await;
+            let prove_secs = t.elapsed().as_secs_f64();
+            eprintln!("t2p: metal run {i}: setup {setup_secs:.2} s, prove {prove_secs:.2} s");
+            out.push(ProofRun { vk, proof, setup_secs, prove_secs });
+        }
+        out
+    })
+    .await
+    .await
+    .unwrap()
+}
+
+// ------------------------------------------------------------------------------------------------
+// Positive controls.
+// ------------------------------------------------------------------------------------------------
+
+/// Proofs with one value changed in a known stage. The harness must report the first
+/// divergence in that stage.
+fn mutated_proofs(
+    proof: &CoreProof<PlainGC>,
+) -> Vec<(&'static str, &'static str, CoreProof<PlainGC>)> {
+    let bump = |x: &mut Ext| *x += Ext::one();
+    let mut out = Vec::new();
+
+    let mut p = proof.clone();
+    p.main_commitment[3] += Felt::one();
+    out.push(("main_commitment[3]", "header", p));
+
+    let rounds = proof.logup_gkr_proof.round_proofs.len();
+    for k in [0, rounds / 2] {
+        let mut p = proof.clone();
+        bump(&mut p.logup_gkr_proof.round_proofs[k].numerator_1);
+        out.push((
+            if k == 0 {
+                "logup round_proofs[0].numerator_1"
+            } else {
+                "logup round_proofs[mid].numerator_1"
+            },
+            "logup_gkr",
+            p,
+        ));
+    }
+
+    for r in [0, 3] {
+        let mut p = proof.clone();
+        bump(&mut p.zerocheck_proof.univariate_polys[r].coefficients[1]);
+        out.push((
+            if r == 0 { "zerocheck univariate_polys[0]" } else { "zerocheck univariate_polys[3]" },
+            "zerocheck",
+            p,
+        ));
+    }
+
+    let mut p = proof.clone();
+    bump(&mut p.evaluation_proof.sumcheck_proof.univariate_polys[2].coefficients[1]);
+    out.push(("jagged sumcheck univariate_polys[2]", "pcs", p));
+
+    let mut p = proof.clone();
+    p.evaluation_proof.merkle_tree_commitments.rounds[1][0] += Felt::one();
+    out.push(("jagged merkle_tree_commitments[1]", "pcs", p));
+    out
+}
+
+/// Runs the positive controls against the unmutated transcript `base`. Returns a report.
+fn positive_controls(
+    vk: &MachineVerifyingKey<PlainGC>,
+    proof: &CoreProof<PlainGC>,
+    base: &Transcript,
+) -> String {
+    let mut report = String::new();
+    let mut zerocheck_rounds = Vec::new();
+    for (what, stage, p) in mutated_proofs(proof) {
+        let t = record_transcript(vk, &p);
+        let d = first_divergence(base, &t)
+            .unwrap_or_else(|| panic!("positive control {what}: no divergence reported"));
+        writeln!(
+            report,
+            "control {what}: first divergence at event {} ({:?}), stage {}, round {}; verdict {}",
+            d.index,
+            d.kind,
+            d.stage,
+            d.round,
+            t.error.as_deref().unwrap_or("ok")
+        )
+        .unwrap();
+        assert_eq!(d.stage, stage, "positive control {what}: wrong stage\n{report}");
+        assert_ne!(d.kind, DivergenceKind::GrindWitness, "{what}");
+        assert!(t.error.is_some(), "positive control {what}: the mutated proof verified");
+        if stage == "zerocheck" {
+            zerocheck_rounds.push((d.index, d.round));
+        }
+    }
+    // The later sumcheck round diverges later.
+    assert!(zerocheck_rounds[0] < zerocheck_rounds[1], "{zerocheck_rounds:?}\n{report}");
+    report
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unit tests (no GPU, no fixture).
+// ------------------------------------------------------------------------------------------------
+
+#[test]
+fn recording_challenger_is_transparent() {
+    // Random programs over the whole API: every output equal to the plain challenger's, and the
+    // same final state.
+    let mut seed: u64 = 0x5eed_1234;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let log = Log::default();
+    for case in 0..200 {
+        let mut plain = PlainGC::default_challenger();
+        let mut rec = RecordingChallenger::recording(&log);
+        for _ in 0..(next() % 60) {
+            match next() % 8 {
+                0 => {
+                    let v = Felt::from_canonical_u32((next() % 0x7f00_0001) as u32);
+                    plain.observe(v);
+                    rec.observe(v);
+                }
+                1 => {
+                    let d: [Felt; 8] = std::array::from_fn(|i| Felt::from_canonical_usize(i * 7));
+                    plain.observe(d);
+                    rec.observe(d);
+                }
+                2 => {
+                    let e = Ext::from_canonical_u32((next() % 1000) as u32);
+                    plain.observe_ext_element(e);
+                    rec.observe_ext_element(e);
+                }
+                3 => {
+                    let a: Felt = plain.sample();
+                    let b: Felt = rec.sample();
+                    assert_eq!(a, b, "case {case}");
+                }
+                4 => {
+                    let a: Ext = plain.sample_ext_element();
+                    let b: Ext = rec.sample_ext_element();
+                    assert_eq!(a, b, "case {case}");
+                }
+                5 => {
+                    let bits = (next() % 31) as usize;
+                    assert_eq!(plain.sample_bits(bits), rec.sample_bits(bits), "case {case}");
+                }
+                6 => {
+                    let bits = (next() % 4) as usize;
+                    let w = Felt::from_canonical_u32((next() % 64) as u32);
+                    assert_eq!(plain.check_witness(bits, w), rec.check_witness(bits, w));
+                }
+                _ => {
+                    let data: Vec<Felt> =
+                        (0..(next() % 20)).map(Felt::from_canonical_u64).collect();
+                    VariableLengthChallenger::<Felt, [Felt; 8]>::observe_variable_length_slice(
+                        &mut plain, &data,
+                    );
+                    VariableLengthChallenger::<Felt, [Felt; 8]>::observe_variable_length_slice(
+                        &mut rec, &data,
+                    );
+                }
+            }
+        }
+        assert_eq!(plain.sponge_state, rec.inner().sponge_state, "case {case}");
+        assert_eq!(plain.input_buffer, rec.inner().input_buffer, "case {case}");
+        assert_eq!(plain.output_buffer, rec.inner().output_buffer, "case {case}");
+    }
+    assert!(!log.events().is_empty());
+}
+
+#[test]
+fn recording_grind_matches_plain_grind_check() {
+    // `grind` on the recording challenger returns a witness the plain challenger accepts, and
+    // records the grind marker, the witness observe and the bits sample.
+    let log = Log::default();
+    let mut rec = RecordingChallenger::recording(&log);
+    let mut plain = PlainGC::default_challenger();
+    for i in 0..5u32 {
+        rec.observe(Felt::from_canonical_u32(i));
+        plain.observe(Felt::from_canonical_u32(i));
+    }
+    let w = rec.grind(8);
+    assert!(plain.check_witness(8, w));
+    assert_eq!(plain.sponge_state, rec.inner().sponge_state);
+    let events = log.events();
+    let n = events.len();
+    assert_eq!(events[n - 3].op, Op::Grind { bits: 8 });
+    assert_eq!(events[n - 2].op, Op::Observe(w.as_canonical_u32()));
+    assert!(matches!(events[n - 1].op, Op::SampleBits { bits: 8, value: 0, .. }));
+}
+
+#[test]
+fn recording_clones_are_forks() {
+    let log = Log::default();
+    let mut a = RecordingChallenger::recording(&log);
+    a.observe(Felt::one());
+    let mut b = a.clone();
+    b.observe(Felt::two());
+    let events = log.events();
+    assert_eq!(events[1].op, Op::Fork { child: 1 });
+    assert_eq!(events[2].chal, 1);
+    // A context challenger records nothing.
+    let mut c = RecordingGC::default_challenger();
+    c.observe(Felt::one());
+    assert_eq!(log.events().len(), 3);
+}
+
+fn ev(stage: &str, op: Op) -> Event {
+    Event { stage: stage.to_string(), chal: 0, op }
+}
+
+#[test]
+fn divergence_reports_stage_round_and_kind() {
+    let base = Transcript {
+        events: vec![
+            ev("header", Op::Observe(1)),
+            ev("header", Op::Observe(2)),
+            ev("zerocheck", Op::Sample(5)),
+            ev("zerocheck", Op::Observe(3)), // round 1
+            ev("zerocheck", Op::Sample(6)),
+            ev("zerocheck", Op::Observe(4)), // round 2
+            ev("zerocheck", Op::Sample(7)),
+            ev("pcs", Op::Grind { bits: 4 }),
+            ev("pcs", Op::Observe(9)),
+            ev("pcs", Op::SampleBits { bits: 4, element: 16, value: 0 }),
+        ],
+        error: None,
+    };
+    assert!(first_divergence(&base, &base).is_none());
+    assert_eq!(rounds(&base.events), vec![0, 0, 0, 1, 1, 2, 2, 0, 0, 0]);
+
+    let mut b = base.clone();
+    b.events[5].op = Op::Observe(40);
+    let d = first_divergence(&base, &b).unwrap();
+    assert_eq!(
+        (d.index, d.kind, d.stage.as_str(), d.round),
+        (5, DivergenceKind::Mismatch, "zerocheck", 2)
+    );
+
+    let mut b = base.clone();
+    b.events[8].op = Op::Observe(10);
+    let d = first_divergence(&base, &b).unwrap();
+    assert_eq!((d.index, d.kind, d.stage.as_str()), (8, DivergenceKind::GrindWitness, "pcs"));
+    assert_eq!(d.grinds_before, 1);
+
+    let mut b = base.clone();
+    b.events.truncate(4);
+    b.error = Some("zerocheck: bad".into());
+    let d = first_divergence(&base, &b).unwrap();
+    assert_eq!(
+        (d.index, d.kind, d.stage.as_str(), d.round),
+        (4, DivergenceKind::Length, "zerocheck", 1)
+    );
+    assert!(divergence_report("a", &base, "b", &b).contains("FIRST DIVERGENCE at event 4"));
+
+    let text = base.to_text();
+    assert_eq!(Transcript::from_text(&text), base);
+    assert_eq!(Transcript::from_text(&b.to_text()), b);
+}
+
+// ------------------------------------------------------------------------------------------------
+// The harness (ignored; `sp1-gpu/tools/metal/t2p/t2p.sh`).
+// ------------------------------------------------------------------------------------------------
+
+fn write_text(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// The proof and its verifying key, serialized (JSON: field order fixed, maps are `BTreeMap`s).
+fn proof_bytes(run: &ProofRun) -> Vec<u8> {
+    serde_json::to_vec(&(&run.vk, &run.proof)).unwrap()
+}
+
+/// Compares the runs with run 0: transcripts (and proof bytes in the deterministic-grind mode)
+/// equal, or, outside it, equal up to the first grinding witness.
+fn compare_repeats(
+    label: &str,
+    transcripts: &[Transcript],
+    bytes: &[Vec<u8>],
+    report: &mut String,
+) {
+    let det = deterministic_grind();
+    for i in 1..transcripts.len() {
+        let d = first_divergence(&transcripts[0], &transcripts[i]);
+        writeln!(
+            report,
+            "{label} repeat {i} vs 0: {}; proof bytes {}",
+            match &d {
+                None => "transcripts equal".to_string(),
+                Some(d) =>
+                    format!("first divergence at {} ({:?}, stage {})", d.index, d.kind, d.stage),
+            },
+            if bytes[i] == bytes[0] { "equal" } else { "differ" }
+        )
+        .unwrap();
+        if det {
+            assert!(
+                d.is_none(),
+                "{label}: repeat {i} differs in deterministic-grind mode\n{report}{}",
+                divergence_report("run0", &transcripts[0], &format!("run{i}"), &transcripts[i])
+            );
+            assert!(bytes[i] == bytes[0], "{label}: repeat {i} proof bytes differ\n{report}");
+        } else if let Some(d) = d {
+            assert_eq!(
+                d.kind,
+                DivergenceKind::GrindWitness,
+                "{label}: repeat {i} differs before a grind\n{report}{}",
+                divergence_report("run0", &transcripts[0], &format!("run{i}"), &transcripts[i])
+            );
+        }
+    }
+}
+
+/// Executes the fixture's guest and returns its shard, with `global_dependencies_opt` as given
+/// (off for the CPU prover, on for the GPU prover), its summary and the whole run's cycles.
+fn execute_fixture(
+    spec: &Spec,
+    global_dependencies_opt: bool,
+) -> (ExecutionRecord, serde_json::Value, u64) {
+    let elf_path = elf_dir().join(spec.elf);
+    let elf = fs::read(&elf_path).unwrap_or_else(|e| panic!("{}: {e}", elf_path.display()));
+    let program = Arc::new(Program::from(&elf).expect("ELF"));
+    let mut stdin = SP1Stdin::new();
+    stdin.write_slice(&spec.input.to_le_bytes());
+    let t = Instant::now();
+    let (records, cycles) = generate_records::<Felt>(
+        program,
+        stdin,
+        fixture_opts(spec, global_dependencies_opt),
+        [0; PROOF_NONCE_NUM_WORDS],
+    )
+    .expect("execution");
+    eprintln!(
+        "t2p: {} global_dependencies_opt={global_dependencies_opt}: {} records, {cycles} cycles, {:.1} s",
+        spec.name,
+        records.len(),
+        t.elapsed().as_secs_f64()
+    );
+    let record = records.into_iter().nth(spec.shard).expect("no such shard");
+    let summary = record_summary(&record);
+    (record, summary, cycles)
+}
+
+/// The fixture's shard for one prover, re-executed and checked against the captured manifest:
+/// the same ELF bytes, options and shard.
+fn fixture_record(global_dependencies_opt: bool) -> ExecutionRecord {
+    let dir = fixture_dir();
+    let manifest_path = dir.join("manifest.json");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("{}: {e} (run t2p_capture)", manifest_path.display())),
+    )
+    .unwrap();
+    let spec = spec(&fixture_name());
+    assert_eq!(manifest["input_u32_le"], spec.input, "T2P_INPUT differs from the fixture");
+    assert_eq!(manifest["element_threshold"], spec.element_threshold);
+    assert_eq!(manifest["shard"], spec.shard);
+    assert_eq!(
+        manifest["elf_sha256"].as_str().unwrap(),
+        sha256_hex(&elf_dir().join(spec.elf)),
+        "the fixture ELF changed"
+    );
+    let (record, summary, _) = execute_fixture(&spec, global_dependencies_opt);
+    assert_eq!(summary, manifest["record_summary"], "the shard differs from the captured one");
+    record
+}
+
+#[tokio::test]
+#[ignore = "T2′ fixture capture; run via sp1-gpu/tools/metal/t2p/t2p.sh"]
+async fn t2p_capture() {
+    let spec = spec(&fixture_name());
+    let dir = fixture_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let elf_path = elf_dir().join(spec.elf);
+
+    // The CPU record and the GPU record must be the same shard of the same run.
+    let (cpu_record, cpu_summary, cycles) = execute_fixture(&spec, false);
+    let (gpu_record, gpu_summary, _) = execute_fixture(&spec, true);
+    assert_eq!(cpu_summary, gpu_summary, "the CPU and the GPU record are not the same shard");
+    assert!(!cpu_record.global_dependencies_opt && gpu_record.global_dependencies_opt);
+    // Executing again gives the same shard (the fixture is re-executed at every run).
+    let (_, again, _) = execute_fixture(&spec, false);
+    assert_eq!(cpu_summary, again, "execution is not deterministic");
+
+    let machine = RiscvAir::<Felt>::machine();
+    let heights = machine
+        .chips()
+        .iter()
+        .filter_map(|c| {
+            c.num_rows(&cpu_record).filter(|&n| n > 0).map(|n| (c.name().to_string(), n))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let area: usize = machine
+        .chips()
+        .iter()
+        .filter_map(|c| heights.get(c.name()).map(|&h| h * (c.width() + c.preprocessed_width())))
+        .sum();
+    let manifest = serde_json::json!({
+        "item": "T2' (sp1-gpu/docs/metal-port/PLAN.md section 6)",
+        "fixture": spec.name,
+        "elf": spec.elf,
+        "elf_dir": elf_dir(),
+        "elf_sha256": sha256_hex(&elf_path),
+        "input_u32_le": spec.input,
+        "element_threshold": spec.element_threshold,
+        "shard_size": fixture_opts(&spec, false).shard_size,
+        "shard": spec.shard,
+        "cycles_whole_run": cycles,
+        "chip_heights": heights,
+        "trace_area_main_plus_preprocessed": area,
+        "record_summary": cpu_summary,
+        "records": "re-executed at every run: global_dependencies_opt off for the CPU prover, on for the GPU prover",
+        "proof_nonce": vec![0u32; PROOF_NONCE_NUM_WORDS],
+        "env": env_echo(),
+    });
+    write_text(&dir.join("manifest.json"), &serde_json::to_string_pretty(&manifest).unwrap());
+    eprintln!("t2p: fixture {} written to {}", spec.name, dir.display());
+    eprintln!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+}
+
+#[tokio::test]
+#[ignore = "T2′ CPU prover runs; run via sp1-gpu/tools/metal/t2p/t2p.sh"]
+async fn t2p_cpu() {
+    let dir = fixture_dir();
+    let record = fixture_record(false);
+    let runs = repeat_count(2);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = dir.join(format!("cpu-{mode}"));
+    let mut report = format!(
+        "# T2' CPU run, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+
+    let proofs = prove_cpu(record, runs).await;
+    let mut transcripts = Vec::new();
+    let mut bytes = Vec::new();
+    for (i, run) in proofs.iter().enumerate() {
+        let t = Instant::now();
+        let transcript = record_transcript(&run.vk, &run.proof);
+        writeln!(
+            report,
+            "run {i}: setup {:.2} s, prove {:.2} s, replay {:.2} s, {} events, {} grind checks, stages {:?}, verdict {}",
+            run.setup_secs,
+            run.prove_secs,
+            t.elapsed().as_secs_f64(),
+            transcript.events.len(),
+            transcript.grind_count(),
+            transcript.stage_counts(),
+            transcript.error.as_deref().unwrap_or("ok"),
+        )
+        .unwrap();
+        assert!(transcript.error.is_none(), "the CPU proof does not verify: {report}");
+        bytes.push(proof_bytes(run));
+        transcripts.push(transcript);
+    }
+    compare_repeats("cpu", &transcripts, &bytes, &mut report);
+
+    // Positive controls on run 0.
+    report += &positive_controls(&proofs[0].vk, &proofs[0].proof, &transcripts[0]);
+
+    // The golden: written once, then compared.
+    let golden = out_dir.join("transcript.txt");
+    if !golden.exists() || std::env::var("T2P_UPDATE").is_ok_and(|v| v == "1") {
+        write_text(&golden, &transcripts[0].to_text());
+        fs::write(out_dir.join("proof.bin"), &bytes[0]).unwrap();
+        writeln!(report, "golden written: {}", golden.display()).unwrap();
+    } else {
+        let stored = Transcript::from_text(&fs::read_to_string(&golden).unwrap());
+        let d = first_divergence(&stored, &transcripts[0]);
+        let stored_bytes = fs::read(out_dir.join("proof.bin")).unwrap();
+        writeln!(
+            report,
+            "vs stored golden: {}; proof bytes {}",
+            d.as_ref().map_or("transcripts equal".to_string(), |d| format!(
+                "divergence at {} ({:?}, stage {})",
+                d.index, d.kind, d.stage
+            )),
+            if stored_bytes == bytes[0] { "equal" } else { "differ" }
+        )
+        .unwrap();
+        if det {
+            assert!(
+                d.is_none() && stored_bytes == bytes[0],
+                "differs from the stored golden\n{report}{}",
+                divergence_report("golden", &stored, "run0", &transcripts[0])
+            );
+        } else if let Some(d) = d {
+            assert_eq!(d.kind, DivergenceKind::GrindWitness, "{report}");
+        }
+    }
+    writeln!(report, "peak RSS {:.2} GiB", peak_rss_bytes() as f64 / (1u64 << 30) as f64).unwrap();
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+}
+
+#[tokio::test]
+#[ignore = "T2′ Metal prover runs; run via sp1-gpu/tools/metal/t2p/t2p.sh"]
+async fn t2p_metal() {
+    let dir = fixture_dir();
+    let record = fixture_record(true);
+    let runs = repeat_count(1);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let golden_path = dir.join(format!("cpu-{mode}/transcript.txt"));
+    let golden = Transcript::from_text(
+        &fs::read_to_string(&golden_path)
+            .unwrap_or_else(|e| panic!("{}: {e} (run t2p_cpu first)", golden_path.display())),
+    );
+    let out_dir = dir.join(format!("metal-{mode}"));
+    let mut report = format!(
+        "# T2' Metal run, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+
+    let proofs = prove_metal(record, runs).await;
+    let mut transcripts = Vec::new();
+    let mut bytes = Vec::new();
+    for (i, run) in proofs.iter().enumerate() {
+        let transcript = record_transcript(&run.vk, &run.proof);
+        write_text(&out_dir.join(format!("transcript-{i}.txt")), &transcript.to_text());
+        writeln!(report, "run {i}: setup {:.2} s, prove {:.2} s", run.setup_secs, run.prove_secs)
+            .unwrap();
+        report += &divergence_report("cpu", &golden, "metal", &transcript);
+        bytes.push(proof_bytes(run));
+        transcripts.push(transcript);
+    }
+    compare_repeats("metal", &transcripts, &bytes, &mut report);
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+    for t in &transcripts {
+        let d = first_divergence(&golden, t);
+        if det {
+            assert!(d.is_none(), "Metal differs from the CPU golden\n{report}");
+            let cpu_bytes = fs::read(dir.join("cpu-det/proof.bin")).unwrap();
+            assert!(bytes[0] == cpu_bytes, "proof bytes differ from the CPU golden\n{report}");
+        } else if let Some(d) = d {
+            assert_eq!(d.kind, DivergenceKind::GrindWitness, "{report}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "T2′ compare two stored transcripts: T2P_A, T2P_B"]
+fn t2p_compare() {
+    let a = std::env::var("T2P_A").expect("T2P_A");
+    let b = std::env::var("T2P_B").expect("T2P_B");
+    let ta = Transcript::from_text(&fs::read_to_string(&a).unwrap());
+    let tb = Transcript::from_text(&fs::read_to_string(&b).unwrap());
+    eprintln!("{}", divergence_report(&a, &ta, &b, &tb));
+}
