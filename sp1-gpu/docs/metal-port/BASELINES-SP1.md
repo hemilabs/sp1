@@ -193,3 +193,127 @@ M5 Max reference (run3.log): 17 of 17 required checks ACCEPT, with OVERALL ACCEP
 
 PASS. The kit's `zkminer-prove-risc0-metal` embeds 531 AIR triples, all `air64_v28-apple-macosx26.0.0`. Its
 `LC_BUILD_VERSION` is minos 26.0 / sdk 27.2 (`notes/P1-R0MIN.md`).
+
+---
+
+## Wave 1 (2026-11-22 to 2026-11-23)
+
+These figures were assembled at the Wave 1 gate on 2026-11-23. Each comes from a merged W1 item note, from
+a W1 reviewer log (the path is given), or from a run at this gate (`scratch/sp1/W1/GATE/`).
+
+Setup:
+- Machine: the M5 Max listed in §0.
+- Tree: `zkminer/metal` at `a38e4d295`, built in release unless a row says otherwise.
+- Process rules: every run was under `gpu-run` with memguard running.
+- Load: the machine was **not quiet**. Other agents' light GPU jobs ran alongside most item and review runs.
+  None of these numbers is A/B-grade (PLAN §7 G-PERF). Each is a range over the runs given, not a median of
+  a controlled set.
+
+**What is not measured yet.** H1c (the launch path) did not merge, so no SP1 kernel runs through the
+production launcher. The kernel items K1 and X1–X5 also did not merge. There are therefore **no** figures
+yet for:
+- Poseidon2 KB16 perms/s (X1);
+- Poseidon2 BN254 or PoW (X2);
+- NTT GB/s (X3);
+- Merkle commit (X4);
+- challenger throughput (X5);
+- dispatch cost through `cuda_launch_kernel` (H1c).
+
+The dispatch figures in W1.1 come from harnesses that drive metal-rs directly.
+
+### W1.1 Dispatch and command-buffer cost (raw metal-rs harnesses)
+
+| Quantity | Measured | Source, date |
+|---|---|---|
+| Encode one dispatch (set PSO + 1 buffer + 2 `setBytes` + dispatch), 10,000 in one encoder | 213 ns each | H1d review, `scratch/sp1/W1/H1d/review-perf-r1/run1.log`, 2026-11-22 |
+| 1 dispatch per command buffer, commit + `waitUntilCompleted`, 200 times | 165.8 µs each | same log |
+| Encode one tiny dispatch (`setBytes` + 1×256 dispatch), 2,000 per encoder, residency set or heap mode, `use_resident` none or once per encoder | 0.106–0.138 µs | H1e review, `scratch/sp1/W1/H1e/review-perf-r2/run-r1harness.log`, 2026-11-23 |
+| Same, with `use_resident` before every dispatch (heap mode) | 0.296–0.306 µs | same log |
+| Encode + GPU run per tiny dispatch, 2,000 in one command buffer, once per encoder (steady runs) | 1.01–1.09 µs | same log |
+| `PsoCache::get` cache hit / `cached()` (1 thread) | 18 ns / 12 ns | H1d review, `review-perf-r1/run1.log` |
+| `PsoCache::get` with 8 threads contending | 96 ns of wall time per call overall (about 0.77 µs per call per thread) | same log |
+
+Derived: one sync round trip (about 166 µs) costs as much as encoding about 780 dispatches. This is the
+case for H1c's batching. Do not use flush-per-launch.
+
+### W1.2 PSO creation and archives
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Smoke PSO (`sp1_h0_smoke`), first run / warm OS shader cache | 1.42 ms / 0.56 ms | `notes/H1d.md` G-PERF, 2026-11-22 |
+| Pipeline create, median of 15: no archive / archive hit / archive miss (fail-on-miss try, then compile) | 16.3 / 16.6 / 34.1 µs | H1d review, `review-perf-r1/run1.log` |
+| `PsoCache::new` with / without an archive | 170 µs / 2 µs | same |
+| Prewarm, 1 kernel | 49 µs | same |
+| Archive build (`metal_aot/build_archive.py`, 1 kernel, 7,536 B) / PSO from the archive | 1.4 s / 225 µs | `notes/T1.md`, 2026-11-22 |
+| Static threadgroup memory of 33,792 B | Metal refuses the pipeline at creation | `notes/T1.md` (the dynamic + static case stays H1c's launch check) |
+
+The archive's benefit cannot be seen with one 3.8 KB kernel and a warm OS cache. O8 and ZS9 must measure it
+again with the real kernel count.
+
+### W1.3 Allocator and pool (H1a, release)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Cached 64 KiB alloc + free cycle, 1 thread (mean of 10,000) | 90–152 ns | `notes/H1a.md`, 2026-11-22 |
+| Same, 8 threads on the global mutex | 2.08–3.70 µs per cycle per thread. Overall throughput was 2.16–3.84 M cycles/s, against 6.7–7.6 M with 1 thread | H1a review r2, `scratch/sp1/W1/H1a/review-perf-r2/run.log`, `run2.log` |
+| Fresh 4 KiB / 1 MiB / 8 MiB buffer, steady state (median) | 1.4–3.0 / 3.5–8.2 / 2.5–4.3 µs | `notes/H1a.md` |
+| First fresh 4 KiB buffer of a process | 27–206 µs (runs 2–5: 27–44 µs) | same |
+| Fresh 256 MiB: allocation call, first of the process (includes device creation and the budget query) | 8.3–23.1 ms | same |
+| Fresh 256 MiB: first CPU touch | 10.4–26.2 ms, about 42–50 ms/GiB in runs 2–5 | same |
+| Reused 256 MiB block: allocation call / same touch | 1.4–6.2 µs / 112–304 µs | same |
+| `currentAllocatedSize` query | about 2 ns | H1a review |
+| Default budget with no environment variable | `recommendedMaxWorkingSetSize` = 30,150,672,384 B (28.08 GiB) | V1′ gate run (`scratch/sp1/W1/GATE/v1p-metal_sizing-*.log`) |
+
+Pool behaviour, from the tests that passed at this gate (`sys-tests.log`):
+- freed blocks are reused in stream order;
+- a new block reuses a larger cached block before anything is evicted;
+- pressure reuse is bounded to 4× the request, for requests of 16 MiB or more;
+- Metal refusals drain the cache and retry once;
+- the budget refuses early without allocating.
+
+There is no cross-stream pool-reuse test yet, because it needs H1b.
+
+### W1.4 Residency (H1e, release)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Set commit of 2,000 adds, live attached queue (the production case) | 3,488–4,651 µs (item, 15 commits); 4,411–6,229 µs (reviewer, 5 processes, 15 commits) | `notes/H1e.md`; `scratch/sp1/W1/H1e/review-tests-r2/det-metal_residency-*.log`, 2026-11-23 |
+| Set commit of 2,000 adds, no queue has run work | 66–106 µs (item); 72–128 µs (reviewer) | same |
+| Set commit of 1 add, live queue | 20–53 µs (item and reviewer together) | same |
+| Fresh 64 KiB block including `addAllocation:` | 2.33–4.63 µs, of which 0.06–0.11 µs is the add | `notes/H1e.md` |
+| `release_cached` of 2,000 blocks | 2.4–4.3 ms | same |
+| `commit_if_changed` with nothing changed | 32 ns mean idle; 45–46 ns mean contended (worst outliers up to 70 µs, probably preemption) | same; review r2 |
+| `use_resident` with 100 heaps | 0.40–0.46 µs per call | same |
+| Heap mode, device scope: refused allocation with 6,000 cached blocks | median 148.6 µs, against 23.2 µs in set mode | H1e review r2, R7 |
+
+### W1.5 Field arithmetic (F1, F2)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| KoalaBear multiply, 32-bit Montgomery (the shipped form), 2^20 threads with chained multiplies, best of 5 | 581.8 G mul/s (run 2); 511.2 (run 1) | `notes/F1.md` G-PERF, 2026-11-22 |
+| KoalaBear multiply, 64-bit Montgomery (the p3/CUDA-portable form) | 428.5 G mul/s (run 2); 431.6 (run 1) | same |
+| Ext4 multiply | 49.7 G mul/s (run 2); 42.3 (run 1) | same |
+| Conformance suite `metal_fields`, at this gate (about 10^6 elements per op, includes the throughput test) | 22/22 passed in 4.77 s | `scratch/sp1/W1/GATE/sys-tests.log` |
+| Septic / BN254 stress kernels, n = 2^20 | GPU time is indicative only (not G-PERF), see `notes/F2.md`; X2 and PAR2 measure the real kernels | `notes/F2.md` |
+
+The F1 merge run reported 601.3 G mul/s while another GPU job was running. Do not use that figure.
+
+### W1.6 Sizing (V1′), measured at this gate
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Tier chosen for the default budget (28.08 GiB) | "32-48 GB": core threshold 268,435,456, 2 trace buffers, 3 record turns (18 cores, tier cap 3) | `scratch/sp1/W1/GATE/v1p-metal_sizing-*.log` (`gpu-run --light`) |
+| Start-up trace buffers, 32-48 GB tier | **3,238,002,688 B (3.02 GiB)** measured, equal to the prediction; 3,372,220,416 B (3.14 GiB) including the shrink setup's buffer | `scratch/sp1/W1/GATE/v1p-startup.log` (exclusive `gpu-run`) |
+| Start-up trace buffers, 24 GB tier | 1,082,130,432 B (1.01 GiB); 1,216,348,160 B (1.13 GiB) including the shrink buffer | same |
+| CUDA sizing on this Mac | 10,526,381,376 B (9.80 GiB). This was computed by the test from CUDA's rule, not allocated | same |
+| 16 GB simulated budget (11,489,037,516 B = 10.69 GiB) | clean refusal: "below the SP1 Metal prover's minimum of 14.00 GiB" | `v1p-metal_sizing-*.log` |
+| `host_memory::available()` at the default budget | 28,003,123,200 B (26.08 GiB) | same |
+
+### W1.7 Determinism and IR gates (T1)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| `run_stress.sh` 1,000 reps at O2: smoke plus 4 F1 field kernels | 0/1000 diffs; positive control 999/1000 differ | `notes/T1.md`, 2026-11-22 |
+| 100 reps at all six settings | 0 diffs; wall time 3 min 37 s | same |
+| R17 defect (`control r17-repro`) | present at O2 and auto-O2 (1000/1000 wrong), not seen at O0, Oz, auto-O0 or auto-Oz | same |
+| `make metal-gates` (static) at this gate | 23/23 PASS, 18 TUs, 14 loop sites (all reviewed) | `scratch/sp1/W1/GATE/metal-gates.log` |
