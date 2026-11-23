@@ -96,6 +96,10 @@ No GPU-resident numbers: no Metal run gets past setup yet (G-MEM for the Metal p
 | G-MEM | CPU peaks recorded; Metal path not reachable yet |
 | G-REG | `cargo +1.97.1 fmt -p sp1-gpu-shard-prover`; `cargo clippy --release -p sp1-gpu-shard-prover --no-deps --all-targets -- -D warnings -A incomplete-features` clean (without `--no-deps` the run stops on the pre-existing `slop-whir` lint, as in X2/X5); no allow attribute added. The test file is macOS-only, the new dev-dependencies are in a macOS target table and no manifest enables a feature; `sp1-gpu/scripts/c1-preflight.sh` on the committed tree: see "C1 preflight" below. Docker CUDA/HIP/SYCL/Windows: C1 at the gate |
 
+### C1 preflight
+
+`sp1-gpu/scripts/c1-preflight.sh` (`scratch/sp1/W1/T2p/c1-preflight2/`): lockfile pass, audit pass (205 files), `cargo check` cuda/hip/sycl pass. The first run (`c1-preflight/`, manifest-enabled feature) failed the audit as described under "Shared files"; the check stage passed there too (64/62/63 s). Docker Linux and Windows builds: not run (C1's open item).
+
 ## Shared files touched (for the merge)
 
 - `crates/shard_prover/Cargo.toml` (no owner in the PLAN table; T2′'s row names `shard_prover/tests/metal_transcript.rs`): one new `[target.'cfg(target_os = "macos")'.dev-dependencies]` table with `sp1-core-executor` (workspace crate) and **`serde`, a crates.io crate that was already in the graph** (the lockfile only gains the two edges, no new package). A first version also enabled `sp1-gpu-challenger/deterministic-grind` there; C1's audit failed it (the Linux/Windows feature graph of `slop-challenger` and `sp1-gpu-challenger` changed, even from a macOS-only table), so the feature moved to the command line. It is needed because `IopCtx` requires `Serialize + Deserialize` and no dependency re-exports serde. Owner please confirm this is acceptable under the "no new crate" rule; the alternative is a re-export from a workspace crate.
