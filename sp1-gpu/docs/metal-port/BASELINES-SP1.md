@@ -454,3 +454,15 @@ round with one call site 2.89–2.94 s, against 34.0–34.3 s for CUDA's four-ca
 | zkop-mix shard 0 | 0.41–0.42 s | 13.50 s | 0.25 s | 42,791 | 16.53 GiB |
 
 These are the CPU numbers the first Metal proof (I6) compares with.
+
+### W2 I4b: jagged evaluation and fold metadata (item measurements, not a gate run)
+
+M5 Max, `gpu-run --light` unless stated; other W2 agents were running, so these are recorded figures, not
+benchmarks (`notes/I4b.md`, logs `scratch/sp1/W2/I4b/r1/`).
+
+| Quantity | Measured |
+|---|---|
+| Jagged eval stage, 1160 columns, 185,889,952 rows, 58 rounds, duplex, default cached path, warm (plain `gpu-run`, 3 runs) | 7.61–7.87 ms wall; allocator peak GPU-resident 4,210,688 B; per run 120 launches, 1 host wait, 2 small readbacks (3,712 B) |
+| Same, round-by-round path (`SP1_GPU_JAGGED_ASSIST_CACHED=0`, `SP1_METAL_PROFILE=1`) | 34.1 ms wall (profiling on); 292 launches, 1 host wait per run |
+| Fold metadata per launch, ticketed / multi-pass (`SP1_METAL_LOOKBACK`), 200 back-to-back launches, best of 5 | 3 tiles 7.58 / 13.41 µs; 6 tiles 5.71 / 11.95; 16 tiles 9.52 / 9.84; 40 tiles 19.60 / 10.86; 82 tiles 38.63 / 11.13; 2048 tiles 945.61 / 53.72 µs |
+| Ticketed look-back chain | about 0.46 µs per tile (serial); crossover with multi-pass about 16 tiles (~8,000 columns). Default stays ticketed on M5 (PLAN/errata); threshold or default is an owner decision |

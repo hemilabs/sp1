@@ -130,6 +130,31 @@ pub fn metal_profile_stage(name: &str) {
     let _ = name;
 }
 
+/// Begins a Metal allocator phase named `name` (`metal::alloc::begin_phase`), whose peak
+/// GPU-resident bytes [`metal_alloc_phase_peak_resident_bytes`] reads: the binding G-MEM figure
+/// of docs/metal-port/PLAN.md section 7 (E-W1b-8), for stage tests in the crates above `sys`. A
+/// no-op on macOS builds of the other backends (added by I4b).
+#[cfg(target_os = "macos")]
+pub fn metal_alloc_begin_phase(name: &str) {
+    #[cfg(metal_backend)]
+    metal::alloc::begin_phase(name);
+    #[cfg(not(metal_backend))]
+    let _ = name;
+}
+
+/// The current Metal allocator phase's peak GPU-resident bytes (live, cached, pinned and
+/// registered), or `None` on macOS builds of the other backends (added by I4b).
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_alloc_phase_peak_resident_bytes() -> Option<u64> {
+    metal::alloc::phase_report().last().map(|p| p.peak_resident_bytes)
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_alloc_phase_peak_resident_bytes() -> Option<u64> {
+    None
+}
+
 pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;

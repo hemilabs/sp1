@@ -8,4 +8,5 @@ Owners (`docs/metal-port/PLAN.md` section 6, wave 1):
 - `fields/{septic,bn254_fr}.h`: F2.
 - `compat.h`: F3.
 - `logup_gkr/gkr.h`: I2a (LogUp-GKR layer types, circuit helpers, block reduction; I2b includes it).
+- `jagged_assist/jagged_assist.h`: I4b (branching-program layer matrices, block reduction, round polynomial, round-finalize parameter structs of the jagged evaluation kernels).
 - `zerocheck/zerocheck.h`: I3a (wave 2); I3b adds the interpreter kernels' helpers.
