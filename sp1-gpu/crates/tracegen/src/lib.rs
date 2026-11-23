@@ -1,10 +1,14 @@
 mod recursion;
 mod riscv;
+mod tracegen_gate;
 
+#[cfg(test)]
+mod host_path_tests;
 pub use riscv::{
     device_main_tracegen_enabled, AluEventPacked, BranchColOffsets, MulColOffsets, MulEventPacked,
     ShiftRightColOffsets, SimpleAlu, SimpleAluColOffsets, DEVICE_MAIN_TRACEGEN_CHIPS,
 };
+pub use tracegen_gate::{metal_gpu_tracegen_allowed, METAL_GATED_CHIPS, METAL_GPU_TRACEGEN_VAR};
 
 use core::future::{ready, Future};
 use core::pin::pin;

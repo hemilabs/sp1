@@ -16,7 +16,7 @@ use crate::{
 
 impl CudaTracegenAir<F> for Poseidon2SBoxChip {
     fn supports_device_preprocessed_tracegen(&self) -> bool {
-        true
+        crate::tracegen_gate::device_tracegen_allowed(self)
     }
 
     fn prepare_preprocessed_device(&self, program: &Self::Program) -> Option<PreprocessedPrep> {
@@ -99,7 +99,7 @@ impl CudaTracegenAir<F> for Poseidon2SBoxChip {
     }
 
     fn supports_device_main_tracegen(&self) -> bool {
-        true
+        crate::tracegen_gate::device_tracegen_allowed(self)
     }
 
     fn main_device_input<'a>(&self, record: &'a Self::Record) -> Option<&'a [MaybeUninit<u8>]> {

@@ -163,6 +163,14 @@ items (H1b, H1c, K1, X1–X5, T2′, T3) have no rows here yet. C1 adds none (`n
 | `cg::reduce` lane order | CUDA's internal tree | xor butterfly; every lane gets the total | none: identical for the exact operations used (field and integer); a floating-point reduction would need a review |
 | Sub-warp shuffles via the free `__shfl*(…, width)` | width argument | not provided; tiles only | none (compile-time error, no silent difference) |
 
+### G0 (`notes/G0.md`, W2 item started with W1b)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Recursion chip GPU tracegen (BaseAlu, ExtAlu, Poseidon2WideDeg3, Poseidon2LinearLayer, Poseidon2SBox, ExtFeltConvert, Select main + preprocessed; PrefixSumChecks main) | always on the device (`supports_device_*` = true) | host tracegen (the CPU prover's `generate_trace_into` / `generate_preprocessed_trace_into`), unless `SP1_METAL_GPU_TRACEGEN` lists the chip; host traces checked bit-exact vs the CPU, poisoned buffers, 6 sizes | PAR1 (removes the gate for these chips) |
+| Global chip GPU tracegen (search, decompress, finalize + septic-curve scans) | always on the device | host tracegen, unless `SP1_METAL_GPU_TRACEGEN` lists `Global`; trace, cumulative sum and public values checked bit-exact vs the CPU (10 sizes up to 2^15+1) | PAR2 (removes the gate for Global) |
+| `SP1_METAL_GPU_TRACEGEN` | — (Metal only; ignored elsewhere) | comma list of chip names, `all`, or `none`/`0`/empty (default `none`); unknown names are ignored with a warning | PAR1/PAR2 (variable retired once both close) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
