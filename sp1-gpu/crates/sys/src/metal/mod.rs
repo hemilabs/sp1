@@ -5,6 +5,11 @@
 //! (see `build_metal.rs`) and its build record. The runtime modules (allocator, streams, launch,
 //! pipelines) are added here by the H1 items.
 
+// H1b: streams, events and host callbacks.
+pub mod event;
+pub mod status;
+pub mod stream;
+
 /// The kernel library (`sp1_gpu.metallib`): every `metal/kernels/**/*.metal` compiled with
 /// `-std=metal3.2 -O2 -mmacosx-version-min=<METAL_MACOS_MIN>` and linked.
 pub static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sp1_gpu.metallib"));
