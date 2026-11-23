@@ -115,38 +115,50 @@ SP1_FN BpMat bp_layer_matrix(ext_t p0, ext_t p1, ext_t p2, ext_t p3) {
     const ext_t l12 = h6 - l13;
     const ext_t l15 = h7 * p3;
     const ext_t l14 = h7 - l15;
+    const ext_t a00 = l0 + l6 + l7 + l12 + l13;
+    const ext_t a10 = l4 + l5;
+    const ext_t a11 = l2 + l8 + l14 + l15;
+    const ext_t a13 = l3 + l9;
+    const ext_t a20 = l6 + l12;
+    const ext_t a22 = l0 + l1 + l7 + l13;
+    const ext_t a23 = l10 + l11;
+    const ext_t a33 = l2 + l3 + l8 + l9 + l15;
+    // Members in declaration order, after every sum (no aggregate written between calls).
     BpMat a;
-    a.a00 = l0 + l6 + l7 + l12 + l13;
+    a.a00 = a00;
     a.a01 = l10;
     a.a02 = l1;
     a.a03 = l11;
-    a.a10 = l4 + l5;
-    a.a11 = l2 + l8 + l14 + l15;
-    a.a13 = l3 + l9;
-    a.a20 = l6 + l12;
-    a.a22 = l0 + l1 + l7 + l13;
-    a.a23 = l10 + l11;
+    a.a10 = a10;
+    a.a11 = a11;
+    a.a13 = a13;
+    a.a20 = a20;
+    a.a22 = a22;
+    a.a23 = a23;
     a.a30 = l4;
     a.a31 = l14;
     a.a32 = l5;
-    a.a33 = l2 + l3 + l8 + l9 + l15;
+    a.a33 = a33;
     return a;
 }
 
-// A v: (A v)[i] = sum_o A[i][o] v[o].
+// A v: (A v)[i] = sum_o A[i][o] v[o]. Every entry is computed into a local before the result
+// is built (no aggregate is written between calls at the auto-O0 G-IR setting, ir_scan tier S).
 SP1_FN BpVec bp_mat_vec(BpMat a, BpVec v) {
-    return BpVec{a.a00 * v.s0 + a.a01 * v.s1 + a.a02 * v.s2 + a.a03 * v.s3,
-                 a.a10 * v.s0 + a.a11 * v.s1 + a.a13 * v.s3,
-                 a.a20 * v.s0 + a.a22 * v.s2 + a.a23 * v.s3,
-                 a.a30 * v.s0 + a.a31 * v.s1 + a.a32 * v.s2 + a.a33 * v.s3};
+    const ext_t r0 = a.a00 * v.s0 + a.a01 * v.s1 + a.a02 * v.s2 + a.a03 * v.s3;
+    const ext_t r1 = a.a10 * v.s0 + a.a11 * v.s1 + a.a13 * v.s3;
+    const ext_t r2 = a.a20 * v.s0 + a.a22 * v.s2 + a.a23 * v.s3;
+    const ext_t r3 = a.a30 * v.s0 + a.a31 * v.s1 + a.a32 * v.s2 + a.a33 * v.s3;
+    return BpVec{r0, r1, r2, r3};
 }
 
-// v^T A: (v^T A)[o] = sum_i v[i] A[i][o].
+// v^T A: (v^T A)[o] = sum_i v[i] A[i][o] (locals first, as bp_mat_vec).
 SP1_FN BpVec bp_vec_mat(BpVec v, BpMat a) {
-    return BpVec{v.s0 * a.a00 + v.s1 * a.a10 + v.s2 * a.a20 + v.s3 * a.a30,
-                 v.s0 * a.a01 + v.s1 * a.a11 + v.s3 * a.a31,
-                 v.s0 * a.a02 + v.s2 * a.a22 + v.s3 * a.a32,
-                 v.s0 * a.a03 + v.s1 * a.a13 + v.s2 * a.a23 + v.s3 * a.a33};
+    const ext_t o0 = v.s0 * a.a00 + v.s1 * a.a10 + v.s2 * a.a20 + v.s3 * a.a30;
+    const ext_t o1 = v.s0 * a.a01 + v.s1 * a.a11 + v.s3 * a.a31;
+    const ext_t o2 = v.s0 * a.a02 + v.s2 * a.a22 + v.s3 * a.a32;
+    const ext_t o3 = v.s0 * a.a03 + v.s1 * a.a13 + v.s2 * a.a23 + v.s3 * a.a33;
+    return BpVec{o0, o1, o2, o3};
 }
 
 SP1_FN ext_t bp_dot(BpVec u, BpVec v) {
