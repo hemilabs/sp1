@@ -51,6 +51,9 @@ pub mod stream;
 pub mod copy;
 pub mod launch;
 
+// I4b: the look-back mode (SP1_METAL_LOOKBACK) and the multi-pass fold-metadata fallback.
+pub mod lookback;
+
 // X3: the NTT (twiddle tables and the DFT entry points `sppark_init`, `dft_init_twiddles`,
 // `batch_coset_dft`).
 pub mod dft;

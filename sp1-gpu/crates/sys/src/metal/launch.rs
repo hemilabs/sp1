@@ -729,12 +729,17 @@ pub unsafe extern "C" fn cuda_launch_kernel(
 ) -> CudaRustError {
     let desc = launchable_kernel(&kernel);
     let id = super::kernels::kernel_id(&kernel).expect("launchable_kernel checked the pointer");
+    // SAFETY: the caller passes a live stream handle.
+    let stream = unsafe { stream::stream_from_handle(stream) };
+    // I4b: the multi-pass look-back fallback (SP1_METAL_LOOKBACK) replaces some kernels.
+    // SAFETY: the caller's contract.
+    if let Some(r) = unsafe { super::lookback::route(id, grid, block, args, &stream) } {
+        return status::from_result(r);
+    }
     let pipeline = match pipeline_for(id, desc) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    // SAFETY: the caller passes a live stream handle.
-    let stream = unsafe { stream::stream_from_handle(stream) };
     // SAFETY: the caller's contract.
     status::from_result(unsafe {
         launch_pipeline(desc, &pipeline, grid, block, args, shared_mem, &stream)
