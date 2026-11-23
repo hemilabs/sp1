@@ -377,7 +377,8 @@ pub fn layout(kinds: &[ArgKind]) -> (Vec<usize>, usize) {
 
 /// Packs the parameters `args` (CUDA's `void** args`: `args[i]` points at parameter i) of a kernel
 /// whose parameters are `kinds` into a `Params` struct, and collects its device pointers as
-/// `(argument, address)`: the `Ptr` arguments and, for `Bytes { ptrs: true }`, every 8-byte word.
+/// `(argument, address)`: the `Ptr` arguments and, for `Bytes { ptrs: true }`, every 8-byte word
+/// (for `BytesPtrPrefix`, its first `ptr_words` words).
 ///
 /// # Safety
 ///
@@ -437,6 +438,13 @@ unsafe fn pack_into(
                 while w + 8 <= end {
                     ptrs.push((i, params.word(w)));
                     w += 8;
+                }
+            }
+            ArgKind::BytesPtrPrefix { ptr_words, .. } => {
+                // The struct is 8-aligned (checked by the table generator), so its words start at
+                // `offset`.
+                for k in 0..*ptr_words as usize {
+                    ptrs.push((i, params.word(offset + 8 * k)));
                 }
             }
             _ => {}
