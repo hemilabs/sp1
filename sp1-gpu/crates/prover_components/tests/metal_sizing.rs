@@ -1,0 +1,242 @@
+//! V1′ (docs/metal-port/PLAN.md section 6 W1, gate "Setup on this Mac stays under the trace-buffer
+//! cap; 16 GB budget refuses cleanly"): Metal sizing through the real runtime budget.
+//!
+//! The Metal working-set budget is read once per process, so every case runs this binary again
+//! with `SP1_METAL_MAX_WORKING_SET_BYTES` (and the sizing variables) set. Only on Metal builds:
+//! the tests return at once on other backends.
+#![cfg(target_os = "macos")]
+
+use std::process::Command;
+
+use sp1_gpu_prover::{
+    check_gpu_sizing, lazy_shrink_wrap_buffers, local_gpu_opts, metal_sizing,
+    metal_tier::{startup_trace_buffer_bytes, METAL_MIN_BUDGET, METAL_TIERS},
+    trace_buffer_count, trace_buffer_sizes, trace_buffers, try_local_gpu_opts,
+};
+
+const GIB: u64 = 1 << 30;
+const CHILD: &str = "SP1_METAL_V1P_SIZING_CHILD";
+
+/// Every variable the sizing reads; children start without any of them.
+const SIZING_ENV: &[&str] = &[
+    "SP1_METAL_MAX_WORKING_SET_BYTES",
+    "SP1_METAL_HOST_RESERVE_BYTES",
+    "SP1_METAL_BUDGET_SCOPE",
+    "SP1_METAL_POOL_CACHE_BYTES",
+    "SP1_GPU_ELEMENT_THRESHOLD",
+    "ELEMENT_THRESHOLD",
+    "TRACE_CHUNK_SLOTS",
+    "SP1_GPU_DROP_LDES",
+    "SP1_GPU_RECOMPUTE_FIRST_LAYER",
+    "SP1_GPU_RECURSION_STREAM",
+];
+
+fn metal() -> bool {
+    sp1_gpu_cudart::sys::BACKEND == "metal"
+}
+
+fn is_child() -> bool {
+    std::env::var_os(CHILD).is_some()
+}
+
+fn run_child(test: &str, env: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([test, "--exact", "--nocapture", "--test-threads=1"]).env(CHILD, "1");
+    for var in SIZING_ENV {
+        cmd.env_remove(var);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("1 passed"), "{test} with {env:?}:\n{text}");
+    eprint!("{text}");
+    text
+}
+
+fn env_u64(name: &str) -> u64 {
+    std::env::var(name).unwrap().parse().unwrap()
+}
+
+/// The parent: each case in a child process of its own.
+#[test]
+fn metal_sizing_cases() {
+    if !metal() || is_child() {
+        return;
+    }
+    // A 16 GB Mac: 10.7 GiB of working set (PLAN 2.1), and one byte under the floor.
+    let sixteen_gb = (10.7 * GIB as f64) as u64;
+    for budget in [sixteen_gb, METAL_MIN_BUDGET - 1] {
+        run_child("child_refuses", &[("SP1_METAL_MAX_WORKING_SET_BYTES", &budget.to_string())]);
+    }
+    // This Mac with no budget set, and the simulated 24 GB (16 GiB) and 32-48 GB tiers.
+    run_child("child_tier", &[("V1P_EXPECT_TIER", "1")]);
+    run_child(
+        "child_tier",
+        &[("SP1_METAL_MAX_WORKING_SET_BYTES", "16G"), ("V1P_EXPECT_TIER", "0")],
+    );
+    run_child(
+        "child_tier",
+        &[("SP1_METAL_MAX_WORKING_SET_BYTES", "14G"), ("V1P_EXPECT_TIER", "0")],
+    );
+    run_child(
+        "child_tier",
+        &[("SP1_METAL_MAX_WORKING_SET_BYTES", "24G"), ("V1P_EXPECT_TIER", "1")],
+    );
+    // E-W0-1: which variable takes effect on the GPU path.
+    // `SP1_GPU_ELEMENT_THRESHOLD` below the tier caps it.
+    run_child(
+        "child_threshold",
+        &[("SP1_GPU_ELEMENT_THRESHOLD", "100000000"), ("V1P_EXPECT_THRESHOLD", "100000000")],
+    );
+    // Above the tier it is capped to the tier.
+    run_child(
+        "child_threshold",
+        &[("SP1_GPU_ELEMENT_THRESHOLD", "402653184"), ("V1P_EXPECT_THRESHOLD", "268435456")],
+    );
+    // The CPU-path `ELEMENT_THRESHOLD` has no effect on the GPU path.
+    run_child(
+        "child_threshold",
+        &[("ELEMENT_THRESHOLD", "50000000"), ("V1P_EXPECT_THRESHOLD", "268435456")],
+    );
+    // And on the 24 GB tier.
+    run_child(
+        "child_threshold",
+        &[("SP1_METAL_MAX_WORKING_SET_BYTES", "16G"), ("V1P_EXPECT_THRESHOLD", "134217728")],
+    );
+    // The overrides still work on Metal.
+    run_child(
+        "child_overrides",
+        &[
+            ("TRACE_CHUNK_SLOTS", "3"),
+            ("SP1_GPU_DROP_LDES", "0"),
+            ("SP1_GPU_RECOMPUTE_FIRST_LAYER", "false"),
+        ],
+    );
+}
+
+/// The parent of the allocation test, separate so that it can run under an exclusive gpu-run: it
+/// allocates the start-up trace buffers of this Mac's tier (about 3 GiB of shared buffers).
+#[test]
+#[ignore = "allocates ~3 GiB of shared buffers: run alone, under an exclusive gpu-run"]
+fn metal_startup_trace_buffers() {
+    if !metal() || is_child() {
+        return;
+    }
+    // This Mac's own budget, then the 24 GB tier. Allocator scope: the in-use bytes are exactly
+    // the allocator's.
+    run_child("child_startup_buffers", &[("SP1_METAL_BUDGET_SCOPE", "allocator")]);
+    run_child(
+        "child_startup_buffers",
+        &[("SP1_METAL_BUDGET_SCOPE", "allocator"), ("SP1_METAL_MAX_WORKING_SET_BYTES", "16G")],
+    );
+}
+
+#[test]
+fn child_refuses() {
+    if !is_child() {
+        return;
+    }
+    let budget = env_u64("SP1_METAL_MAX_WORKING_SET_BYTES");
+    let err = check_gpu_sizing().unwrap_err();
+    assert_eq!(err.budget, budget);
+    assert_eq!(err.min_budget, METAL_MIN_BUDGET);
+    assert_eq!(metal_sizing().unwrap_err(), err);
+    let opts_err = try_local_gpu_opts().unwrap_err();
+    assert_eq!(opts_err, err);
+    let msg = err.to_string();
+    assert!(msg.contains("16 GB of memory are not supported"), "{msg}");
+    eprintln!("refusal at {budget} bytes: {msg}");
+}
+
+#[test]
+fn child_tier() {
+    if !is_child() {
+        return;
+    }
+    let expect: usize = env_u64("V1P_EXPECT_TIER") as usize;
+    let tier = METAL_TIERS[expect];
+    check_gpu_sizing().unwrap();
+    assert_eq!(metal_sizing().unwrap(), tier);
+    let opts = try_local_gpu_opts().unwrap();
+    assert_eq!(opts.sharding_threshold.element_threshold, tier.element_threshold);
+    assert!(opts.drop_ldes && opts.recompute_gkr_trace);
+    assert_eq!(opts.trace_chunk_slots, 2);
+    assert_eq!(trace_buffer_count(), tier.trace_buffers);
+    assert!(lazy_shrink_wrap_buffers());
+    let (_, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    eprintln!(
+        "budget {total} bytes ({:.2} GiB) -> tier {:?}: threshold {}, {} trace buffers",
+        total as f64 / GIB as f64,
+        tier.name,
+        tier.element_threshold,
+        tier.trace_buffers
+    );
+}
+
+#[test]
+fn child_threshold() {
+    if !is_child() {
+        return;
+    }
+    let opts = local_gpu_opts();
+    assert_eq!(opts.sharding_threshold.element_threshold, env_u64("V1P_EXPECT_THRESHOLD"));
+}
+
+#[test]
+fn child_overrides() {
+    if !is_child() {
+        return;
+    }
+    let opts = local_gpu_opts();
+    assert_eq!(opts.trace_chunk_slots, 3);
+    assert!(!opts.drop_ldes);
+    assert!(!opts.recompute_gkr_trace);
+}
+
+/// Allocates what the worker builder allocates for trace buffers before any proof (the four
+/// provers' pools, through the same `trace_buffers` helper and sizes), and measures it through the
+/// runtime's `cuda_mem_get_info`.
+#[test]
+fn child_startup_buffers() {
+    if !is_child() {
+        return;
+    }
+    let in_use = || {
+        let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+        (total - free) as u64
+    };
+    let opts = local_gpu_opts();
+    let sizes = trace_buffer_sizes(&opts);
+    let count = trace_buffer_count();
+    let lazy = lazy_shrink_wrap_buffers();
+    let before = in_use();
+    let core = trace_buffers::<u32>(sizes.core, count, false);
+    let recursion = trace_buffers::<u32>(sizes.recursion, count, false);
+    let shrink = trace_buffers::<u32>(sizes.shrink, count, lazy);
+    let wrap = trace_buffers::<u32>(sizes.wrap, count, lazy);
+    let bytes = in_use() - before;
+    let expected = startup_trace_buffer_bytes(sizes, count, lazy);
+    assert!(lazy);
+    assert!(shrink.iter().chain(&wrap).all(|b| b.capacity() == 0));
+    assert!(core.iter().all(|b| b.capacity() == sizes.core));
+    // Pinned blocks are whole pages.
+    assert!(
+        bytes >= expected && bytes <= expected + 4 * count as u64 * 16384,
+        "{bytes} {expected}"
+    );
+    assert!(bytes <= 4 * GIB, "start-up trace buffers {bytes} bytes");
+    // CUDA's sizing on this Mac: 402,653,184 elements and 4 eager buffers per prover.
+    let cuda_sizes =
+        sp1_gpu_prover::metal_tier::TraceBufferSizes { core: 402_653_184 + (1 << 21), ..sizes };
+    let cuda = startup_trace_buffer_bytes(cuda_sizes, 4, false);
+    eprintln!(
+        "start-up trace buffers: {bytes} bytes ({:.2} GiB) measured, {expected} predicted; \
+         CUDA sizing on this Mac would allocate {cuda} bytes ({:.2} GiB)",
+        bytes as f64 / GIB as f64,
+        cuda as f64 / GIB as f64
+    );
+    drop((core, recursion, shrink, wrap));
+}

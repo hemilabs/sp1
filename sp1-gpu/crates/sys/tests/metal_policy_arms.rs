@@ -32,8 +32,9 @@ const AFTER: usize = 8;
 const CITATION: &str = "Metal arm (docs/metal-port/PLAN.md H3";
 
 /// Files (relative to `sp1-gpu/crates`) whose sites another item gives their Metal arms, with
-/// that item. `builder.rs` is V1′'s (PLAN H3 row: "not `builder.rs`, owned by V1′"; E-W0-7).
-const PENDING: &[(&str, &str)] = &[("prover_components/src/builder.rs", "V1′")];
+/// that item. Empty since V1′ armed `prover_components/src/builder.rs` (PLAN H3 row: "not
+/// `builder.rs`, owned by V1′"; E-W0-7).
+const PENDING: &[(&str, &str)] = &[];
 
 fn crates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()

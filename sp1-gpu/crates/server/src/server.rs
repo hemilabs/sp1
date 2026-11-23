@@ -5,7 +5,7 @@ use sp1_cuda::{
     transport::{Listener, ServerStream},
 };
 use sp1_gpu_cudart::TaskScope;
-use sp1_gpu_prover::cuda_worker_builder_with_machine;
+use sp1_gpu_prover::try_cuda_worker_builder_with_machine;
 use sp1_primitives::Elf;
 use sp1_prover::worker::{SP1LocalNode, SP1LocalNodeBuilder};
 use sp1_prover::SP1VerifyingKey;
@@ -149,12 +149,17 @@ impl Server {
                     .prover
                     .get_or_try_init(|| async {
                         let machine = machine.into();
-                        SP1LocalNodeBuilder::from_worker_client_builder(
-                            cuda_worker_builder_with_machine(task_scope, machine).await,
-                        )
-                        .build()
-                        .await
-                        .map(Arc::new)
+                        // A GPU the prover cannot be sized for (on Metal, a working-set budget
+                        // below the 24 GB tier: docs/metal-port/PLAN.md V1′) is refused with
+                        // this error, not a panic. Never an error on CUDA, HIP and SYCL.
+                        let builder = try_cuda_worker_builder_with_machine(task_scope, machine)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        SP1LocalNodeBuilder::from_worker_client_builder(builder)
+                            .build()
+                            .await
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string())
                     })
                     .await
                 {

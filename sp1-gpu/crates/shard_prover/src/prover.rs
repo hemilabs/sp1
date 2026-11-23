@@ -232,7 +232,14 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
     CudaShardProverInner<GC, PC>
 {
     pub async fn get_buffer(&self) -> Worker<PinnedBuffer<GC::F>> {
-        self.trace_buffers.clone().pop().await.expect("buffer pool exhausted")
+        let mut buffer = self.trace_buffers.clone().pop().await.expect("buffer pool exhausted");
+        // Metal arm (docs/metal-port/PLAN.md H3, V1′, X4): the shrink and wrap provers' pools
+        // start with empty buffers (`sp1_gpu_prover::trace_buffers`), allocated here when first
+        // taken and then kept in the pool. CUDA, HIP and SYCL pools are always full-size.
+        if sp1_gpu_cudart::sys::BACKEND == "metal" && buffer.capacity() < self.max_trace_size {
+            *buffer = PinnedBuffer::with_capacity(self.max_trace_size);
+        }
+        buffer
     }
 
     fn machine(&self) -> &Machine<GC::F, PC::Air> {
