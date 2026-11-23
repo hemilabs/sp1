@@ -45,3 +45,8 @@ pub mod kernels;
 // H1b: streams, events and host callbacks (status values are H1d's `status`).
 pub mod event;
 pub mod stream;
+
+// H1c: kernel launches (parameter packing, launch checks, flush rule, fault words, the
+// `SP1_METAL_PROFILE` counters), copies, fills and the device synchronize.
+pub mod copy;
+pub mod launch;

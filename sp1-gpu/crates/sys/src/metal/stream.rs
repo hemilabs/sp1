@@ -86,7 +86,7 @@ use metal::{
 };
 
 use super::alloc::{self, StreamKey};
-use super::{residency, status};
+use super::{launch, residency, status};
 use crate::runtime::{CudaRustError, CudaStreamHandle};
 
 /// The Metal device every stream, buffer and pipeline of this process uses: the process's one
@@ -244,7 +244,9 @@ pub fn device_error() -> Option<CudaRustError> {
     DEVICE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).map(|Sticky(e)| e)
 }
 
-fn set_device_error(error: CudaRustError) {
+/// Makes `error` the process-wide sticky error, unless one is set already (H1c: a kernel's fault
+/// word, PLAN section 3.5).
+pub(crate) fn set_device_error(error: CudaRustError) {
     let mut slot = DEVICE_ERROR.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         *slot = Some(Sticky(error));
@@ -274,6 +276,8 @@ struct Open {
     /// Encoders ended in this command buffer so far (each later one waits for the fence).
     encoders: u32,
     dispatches: u32,
+    /// The launch layer's state of this command buffer (H1c: fault words, bindings).
+    launch: launch::CommandBufferState,
 }
 
 struct InFlight {
@@ -431,6 +435,8 @@ pub struct ComputePass<'a> {
     pub command_buffer: &'a CommandBufferRef,
     /// Dispatches encoded into this command buffer so far; the launcher counts its own.
     pub dispatches: &'a mut u32,
+    /// The launch layer's state of this command buffer and of its open compute encoder (H1c).
+    pub launch: &'a mut launch::CommandBufferState,
 }
 
 /// What [`Stream::record`] captured: the timeline value that covers the work so far and, when a
@@ -624,7 +630,13 @@ impl Stream {
             cb.encode_wait_for_event(&self.host_gate, st.callbacks);
             st.gate_pending = false;
         }
-        st.open = Some(Open { cb, encoder: Encoder::None, encoders: 0, dispatches: 0 });
+        st.open = Some(Open {
+            cb,
+            encoder: Encoder::None,
+            encoders: 0,
+            dispatches: 0,
+            launch: launch::CommandBufferState::default(),
+        });
     }
 
     /// Ends the open encoder, updating the fence for the next one.
@@ -675,11 +687,14 @@ impl Stream {
                 enc.wait_for_fence(&self.fence);
             }
             open.encoder = Encoder::Compute(enc);
+            open.launch.new_compute_encoder();
         }
-        let Open { cb, encoder: Encoder::Compute(enc), dispatches, .. } = open else {
+        let Open { cb, encoder: Encoder::Compute(enc), dispatches, launch, .. } = open else {
             unreachable!("a compute encoder was just opened")
         };
-        Ok(autoreleasepool(|| f(ComputePass { encoder: enc, command_buffer: cb, dispatches })))
+        Ok(autoreleasepool(|| {
+            f(ComputePass { encoder: enc, command_buffer: cb, dispatches, launch })
+        }))
     }
 
     /// Runs `f` with the stream's open blit encoder; see [`Stream::encode_compute`].
@@ -925,6 +940,8 @@ impl Stream {
         };
         self.settle(value);
         self.poll_dependencies();
+        // H1c: the fault words of the kernels that completed become the device error.
+        launch::check_faults();
         status::from_result(self.sticky())
     }
 
@@ -938,12 +955,16 @@ impl Stream {
             }
             (self.flush_locked(&mut st, false).0, st.callbacks)
         };
+        // H1c: a host wait for the `SP1_METAL_PROFILE` counters, and the fault words checked
+        // once it is over.
+        let _wait = launch::profile::HostWait::start(launch::profile::WaitKind::StreamSync);
         self.wait_value(value)?;
         while self.host_gate.signaled_value() < callbacks {
             // The callback thread always signals the gate, also after a failure.
             wait_until_signaled(&self.host_gate, callbacks, WAIT_SLICE_MS);
         }
         self.poll_dependencies();
+        launch::check_faults();
         self.sticky()
     }
 
@@ -1319,5 +1340,6 @@ pub unsafe extern "C" fn cuda_launch_host_function(
     };
     // SAFETY: the caller passes a live stream handle.
     let stream = unsafe { stream_from_handle(stream) };
+    launch::profile::count_host_callback();
     status::from_result(stream.launch_host_function(func, data as *mut c_void))
 }
