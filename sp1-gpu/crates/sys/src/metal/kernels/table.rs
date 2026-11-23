@@ -3,7 +3,7 @@
 //
 // 273 getters declared in sys/src, 177 reached by non-test code; 133 ported to
 // MSL, 66 live getters still unported.
-// Library kernels that are not getters: kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, sp1_h0_smoke, zerocheck_layout_probe.
+// Library kernels that are not getters: kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, logup_gkr_fix_and_sum_circuit_layer_device_round, logup_gkr_fix_and_sum_interactions_layer_device_round, logup_gkr_fix_and_sum_last_circuit_layer_device_round, sp1_h0_smoke, zerocheck_layout_probe.
 
 use super::{ArgKind, KernelDesc, KernelStatus, KernelUsage};
 use crate::runtime::KernelPtr;

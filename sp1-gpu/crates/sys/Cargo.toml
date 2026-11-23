@@ -35,6 +35,9 @@ slop-matrix = { workspace = true }
 # X1's Poseidon2 KoalaBear-16 test (tests/metal_poseidon2_kb.rs) checks the MSL permutation and
 # Merkle kernels against Plonky3's permutation, sponge and compressor (p3-symmetric's traits).
 slop-symmetric = { workspace = true }
+# I2c's device-round test (tests/metal_logup_gkr_round.rs) checks the GKR rounds' device challenges
+# against Plonky3's DuplexChallenger, the prover's. Workspace path crate.
+slop-challenger = { workspace = true }
 
 [build-dependencies]
 sp1-core-executor = { workspace = true }

@@ -51,6 +51,9 @@ pub mod stream;
 pub mod copy;
 pub mod launch;
 
+// I2c: the device-round variants of the LogUp-GKR fix-and-sum kernels (chosen by the launch path).
+pub mod gkr_device_rounds;
+
 // X3: the NTT (twiddle tables and the DFT entry points `sppark_init`, `dft_init_twiddles`,
 // `batch_coset_dft`).
 pub mod dft;
