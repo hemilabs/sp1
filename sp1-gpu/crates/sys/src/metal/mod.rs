@@ -41,3 +41,7 @@ pub mod status;
 
 // H2: the getter -> pipeline table.
 pub mod kernels;
+
+// H1b: streams, events and host callbacks (status values are H1d's `status`).
+pub mod event;
+pub mod stream;

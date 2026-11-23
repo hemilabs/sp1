@@ -92,3 +92,20 @@ pub unsafe fn message(e: CudaRustError) -> Option<&'static str> {
     // SAFETY: by the contract, a pointer above 2 came from `error`, which leaks a CStr.
     unsafe { std::ffi::CStr::from_ptr(e.message) }.to_str().ok()
 }
+
+/// `Ok(())` for [`SUCCESS`], else the error (H1b).
+pub fn to_result(e: CudaRustError) -> Result<(), CudaRustError> {
+    if e == SUCCESS {
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+/// [`SUCCESS`] for `Ok`, else the error (H1b).
+pub fn from_result(result: Result<(), CudaRustError>) -> CudaRustError {
+    match result {
+        Ok(()) => SUCCESS,
+        Err(e) => e,
+    }
+}
