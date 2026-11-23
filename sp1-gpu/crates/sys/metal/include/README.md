@@ -7,3 +7,4 @@ Owners (`docs/metal-port/PLAN.md` section 6, wave 1):
 - `fields/{kb31,kb31_ext}.h`: F1.
 - `fields/{septic,bn254_fr}.h`: F2.
 - `compat.h`: F3.
+- `logup_gkr/gkr.h`: I2a (LogUp-GKR layer types, circuit helpers, block reduction; I2b includes it).

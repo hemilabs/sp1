@@ -118,6 +118,18 @@ pub fn max_threads_per_block(ptr: &runtime::KernelPtr) -> Option<u32> {
     }
 }
 
+/// Names the current stage of the Metal backend's `SP1_METAL_PROFILE` per-stage counters (host
+/// waits, readbacks, launches; docs/metal-port/PLAN.md section 3.1 "Profiling", E-W1b-6), for stage
+/// code in the crates above `sys`, which cannot see the `metal` module's cfg. A no-op on macOS
+/// builds of the other backends; not compiled for other targets (added by I2a).
+#[cfg(target_os = "macos")]
+pub fn metal_profile_stage(name: &str) {
+    #[cfg(metal_backend)]
+    metal::launch::profile::set_stage(name);
+    #[cfg(not(metal_backend))]
+    let _ = name;
+}
+
 pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;
