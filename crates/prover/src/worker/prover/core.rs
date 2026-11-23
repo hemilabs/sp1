@@ -339,12 +339,42 @@ fn gate_of(
 /// `0` lets them all run).
 fn record_gate() -> &'static tokio::sync::Semaphore {
     static GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    gate_of(&GATE, "SP1_WORKER_RECORD_TURNS", || {
-        default_record_turns(
-            std::thread::available_parallelism().ok().map(|n| n.get()),
-            sp1_recursion_gnark_ffi::host_memory::available_on_any_host(),
-        )
-    })
+    gate_of(&GATE, "SP1_WORKER_RECORD_TURNS", host_record_turns)
+}
+
+/// The record gate's default on this host: [`default_record_turns`] from the core count and
+/// `host_memory::available_on_any_host()`, or on macOS, where a unified-memory prover has set a
+/// cap ([`set_unified_memory_record_turns_cap`]), from the core count and that cap.
+fn host_record_turns() -> usize {
+    let cores = std::thread::available_parallelism().ok().map(|n| n.get());
+    #[cfg(target_os = "macos")]
+    if let Some(&cap) = UNIFIED_MEMORY_RECORD_TURNS_CAP.get() {
+        return record_turns_capped(cores, cap);
+    }
+    default_record_turns(cores, sp1_recursion_gnark_ffi::host_memory::available_on_any_host())
+}
+
+/// [`set_unified_memory_record_turns_cap`]'s cap.
+#[cfg(target_os = "macos")]
+static UNIFIED_MEMORY_RECORD_TURNS_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// macOS only: the record gate's default becomes the core-count rule of [`default_record_turns`]
+/// capped at `cap` (at least 2), in place of its memory term. The Metal prover sets it from its
+/// tier (docs/metal-port/PLAN.md E-W0-10): its host-memory figure is the GPU working-set budget's,
+/// which falls as the prover's own start-up buffers are allocated, so the memory term would give a
+/// different count depending on what is allocated when the first core shard builds the gate. The
+/// first call wins; it has no effect once the gate is built. `SP1_WORKER_RECORD_TURNS` still
+/// overrides it. Nothing sets one on other hosts.
+#[cfg(target_os = "macos")]
+pub fn set_unified_memory_record_turns_cap(cap: usize) {
+    let _ = UNIFIED_MEMORY_RECORD_TURNS_CAP.set(cap);
+}
+
+/// macOS only: the record gate's default number of turns in this process, as the gate would take
+/// it now when `SP1_WORKER_RECORD_TURNS` is unset.
+#[cfg(target_os = "macos")]
+pub fn default_worker_record_turns() -> usize {
+    host_record_turns()
 }
 
 /// Available memory each record turn needs when the gate is made: 3 turns need 24 GiB, 4 need
@@ -369,12 +399,17 @@ const RECORD_TURN_BYTES: u64 = 8 << 30;
 /// hosts with 12-31 cores get 3 and hosts with 32 or more keep one per 8 cores, as far as the
 /// memory allows.
 fn default_record_turns(cores: Option<usize>, available: Option<u64>) -> usize {
-    let Some(cores) = cores else { return 2 };
-    let by_cores = (cores / 8).max((cores / 4).min(3)).max(2);
     let by_memory = available.map_or(usize::MAX, |bytes| {
         usize::try_from(bytes / RECORD_TURN_BYTES).unwrap_or(usize::MAX)
     });
-    by_cores.min(by_memory).max(2)
+    record_turns_capped(cores, by_memory)
+}
+
+/// The core-count rule of [`default_record_turns`], at most `cap` turns and at least 2.
+fn record_turns_capped(cores: Option<usize>, cap: usize) -> usize {
+    let Some(cores) = cores else { return 2 };
+    let by_cores = (cores / 8).max((cores / 4).min(3)).max(2);
+    by_cores.min(cap).max(2)
 }
 
 impl<A, W, C> AsyncWorker<CoreProvingTask, Result<TaskMetadata, TaskError>> for CoreWorker<A, W, C>
@@ -1369,6 +1404,26 @@ mod tests {
         assert_eq!(default_record_turns(Some(13), Some(0)), 2);
         // Unknown memory: by cores only.
         assert_eq!(default_record_turns(Some(13), None), 3);
+    }
+
+    /// The capped rule a unified-memory prover sets on macOS: the core-count rule, at most the
+    /// cap, at least 2, whatever memory is available.
+    #[test]
+    fn record_turns_capped_by_a_tier() {
+        // An 18-core Mac (M5 Max) with the 32-48 GB tier's cap of 3: 3, as before any cap.
+        assert_eq!(record_turns_capped(Some(18), 3), 3);
+        assert_eq!(record_turns_capped(Some(18), 3), default_record_turns(Some(18), None));
+        // The 24 GB tier's cap of 2.
+        assert_eq!(record_turns_capped(Some(18), 2), 2);
+        // Fewer cores than the cap needs: the core-count rule.
+        assert_eq!(record_turns_capped(Some(10), 3), 2);
+        assert_eq!(record_turns_capped(Some(12), 3), 3);
+        // Never below 2, and 2 with an unknown core count.
+        assert_eq!(record_turns_capped(Some(18), 0), 2);
+        assert_eq!(record_turns_capped(None, 3), 2);
+        // A cap above the core-count rule does not raise it.
+        assert_eq!(record_turns_capped(Some(64), 3), 3);
+        assert_eq!(record_turns_capped(Some(18), 8), 3);
     }
 
     #[test]
