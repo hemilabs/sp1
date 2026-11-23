@@ -797,6 +797,9 @@ pub mod tracegen_setup {
         let program =
             Arc::new(Program::from(elf).expect("Failed to load ELF - file may be corrupted"));
 
+        #[cfg(target_os = "macos")]
+        let stdin = stand_in_stdin(stdin);
+
         let sp1_core_opts = SP1CoreOpts { global_dependencies_opt: true, ..Default::default() };
         let (records, _cycles) = generate_records::<Felt>(
             program.clone(),
@@ -810,5 +813,21 @@ pub mod tracegen_setup {
         let machine = RiscvAir::<Felt>::machine();
 
         (machine, record, program)
+    }
+
+    /// Metal test harness (docs/metal-port/PLAN.md T3, macOS only): a Mac has no Succinct guest
+    /// toolchain, so `test_artifacts::FIBONACCI_ELF` (which takes no input) is replaced there by
+    /// the checked-in `prover_components/programs/fibonacci` ELF, which reads `n` (a `usize`) from
+    /// stdin. When `SP1_GPU_TEST_FIB_STDIN_N` is set and the caller passed an empty stdin, `n` is
+    /// written so that stand-in runs; otherwise the stdin is unchanged.
+    #[cfg(target_os = "macos")]
+    fn stand_in_stdin(mut stdin: SP1Stdin) -> SP1Stdin {
+        if let Ok(n) = std::env::var("SP1_GPU_TEST_FIB_STDIN_N") {
+            if stdin.buffer.is_empty() {
+                let n: usize = n.parse().expect("SP1_GPU_TEST_FIB_STDIN_N must be a usize");
+                stdin.write(&n);
+            }
+        }
+        stdin
     }
 }

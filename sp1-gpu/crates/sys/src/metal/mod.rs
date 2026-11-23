@@ -50,3 +50,7 @@ pub mod stream;
 // `SP1_METAL_PROFILE` counters), copies, fills and the device synchronize.
 pub mod copy;
 pub mod launch;
+
+// T3: the zerocheck struct-layout probes of `layout_check.cu` (only the `ffi_layout` test calls
+// them); they panic as not ported until the MSL zerocheck structs exist (I3a/I3b).
+pub mod layout_probes;
