@@ -57,6 +57,32 @@ where
 {
     let cpu_challenger: DuplexChallenger<F, _> = challenger.clone().into();
 
+    #[cfg(all(feature = "deterministic-grind", target_os = "macos"))]
+    if slop_challenger::deterministic_grind_enabled() {
+        let mut gpu_challenger = cpu_challenger.to_device_sync(scope).unwrap();
+        let (witness, launches) = smallest_witness_on_device(
+            |start, end, min_word| {
+                let raw = gpu_challenger.as_mut_raw();
+                launch_grind_min(
+                    scope,
+                    deterministic_kernels().0,
+                    &raw,
+                    bits,
+                    start,
+                    end,
+                    min_word,
+                );
+            },
+            bits,
+            F::ORDER_U64,
+            max_chunk,
+            scope,
+        );
+        let witness = <F as slop_algebra::AbstractField>::from_canonical_u64(witness);
+        assert!(challenger.check_witness(bits, witness));
+        return (witness, launches);
+    }
+
     let mut result = DeviceBuffer::with_capacity_in(1, scope.clone());
     // FOUR bytes, not one, even though the kernel takes a `bool*`.
     //
@@ -181,6 +207,32 @@ where
 {
     let cpu_challenger: MultiField32Challenger<F, PF, _> = challenger.clone().into();
 
+    #[cfg(all(feature = "deterministic-grind", target_os = "macos"))]
+    if slop_challenger::deterministic_grind_enabled() {
+        let mut gpu_challenger = cpu_challenger.to_device_sync(scope).unwrap();
+        let (witness, launches) = smallest_witness_on_device(
+            |start, end, min_word| {
+                let raw = gpu_challenger.as_mut_raw();
+                launch_grind_min(
+                    scope,
+                    deterministic_kernels().1,
+                    &raw,
+                    bits,
+                    start,
+                    end,
+                    min_word,
+                );
+            },
+            bits,
+            F::ORDER_U64,
+            max_chunk,
+            scope,
+        );
+        let witness = <F as slop_algebra::AbstractField>::from_canonical_u64(witness);
+        assert!(challenger.check_witness(bits, witness));
+        return (witness, launches);
+    }
+
     let mut result = DeviceBuffer::with_capacity_in(1, scope.clone());
     // found_flag MUST be host-initialized to false. The kernel no longer
     // resets it (that reset raced with late waves clobbering a found witness).
@@ -241,6 +293,76 @@ where
     // for the security of the protocol.
     assert!(challenger.check_witness(bits, witness));
     (witness, launches)
+}
+
+/// The deterministic-grind kernels (KoalaBear duplex, MultiField32); Metal only.
+#[cfg(all(feature = "deterministic-grind", target_os = "macos"))]
+fn deterministic_kernels() -> (KernelPtr, KernelPtr) {
+    sp1_gpu_cudart::sys::challenger::deterministic_grind_kernels()
+        .expect("the deterministic-grind test mode needs the Metal backend")
+}
+
+/// Launches a deterministic-grind kernel over the candidates `[start, end)`: the smallest witness
+/// among them goes to `min_word` (a canonical value; `u32::MAX` when there is none). The arguments
+/// are the first-wins kernel's, with the minimum word in place of the found flag.
+#[cfg(all(feature = "deterministic-grind", target_os = "macos"))]
+fn launch_grind_min<R>(
+    scope: &TaskScope,
+    kernel: KernelPtr,
+    raw: &R,
+    bits: usize,
+    start: u64,
+    end: u64,
+    min_word: *mut u32,
+) {
+    let (block_dim, grid_dim) = grind_launch_shape(bits);
+    // The kernel ignores the result pointer; pass the minimum word so that it is a valid buffer.
+    let args = args!(*raw, min_word, bits, start, end, min_word);
+    unsafe {
+        scope.launch_kernel(kernel, (grid_dim, 1, 1), block_dim, &args, 0).unwrap();
+    }
+}
+
+/// The grind kernels' launch shape: 256 threads per block (`__launch_bounds__(256, 1)`), and about
+/// 4 x 2^bits threads, capped at 2^20.
+#[cfg(all(feature = "deterministic-grind", target_os = "macos"))]
+fn grind_launch_shape(bits: usize) -> (usize, usize) {
+    let block_dim: usize = 256;
+    let target_threads = (4usize << bits).min(1 << 20);
+    (block_dim, target_threads.div_ceil(block_dim).max(1))
+}
+
+/// The deterministic-grind search (docs/metal-port/PLAN.md section 3.0): launches the ranges
+/// `[0, chunk)`, `[chunk, 2 chunk)`, ... in order, each through `launch(start, end, min_word)`,
+/// and stops at the first range that holds a witness. Each launch leaves the smallest witness of
+/// its range in the minimum word, so the result is the smallest witness overall, on every run,
+/// which is what the CPU's sequential search (`slop_challenger::grind_smallest`) finds. Returns the
+/// witness as a canonical value and the number of launches.
+#[cfg(all(feature = "deterministic-grind", target_os = "macos"))]
+fn smallest_witness_on_device(
+    mut launch: impl FnMut(u64, u64, *mut u32),
+    bits: usize,
+    order: u64,
+    max_chunk: u64,
+    scope: &TaskScope,
+) -> (u64, u64) {
+    const CANDIDATES_PER_THREAD: u64 = 4;
+    let (block_dim, grid_dim) = grind_launch_shape(bits);
+    let chunk = ((grid_dim * block_dim) as u64 * CANDIDATES_PER_THREAD).min(max_chunk).max(1);
+    let mut min_word = DeviceBuffer::<u32>::from_host_slice(&[u32::MAX], scope).unwrap();
+    let mut start = 0u64;
+    let mut launches = 0u64;
+    loop {
+        let end = (start + chunk).min(order);
+        launch(start, end, min_word.as_mut_ptr());
+        launches += 1;
+        let min = min_word.to_host().unwrap()[0];
+        if min != u32::MAX {
+            return (min as u64, launches);
+        }
+        assert!(end < order, "no proof-of-work witness in the field");
+        start = end;
+    }
 }
 
 #[cfg(test)]

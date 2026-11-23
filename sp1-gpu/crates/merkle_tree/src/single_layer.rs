@@ -905,6 +905,94 @@ mod tests {
         .await;
     }
 
+    /// X2 (docs/metal-port/PLAN.md): the BN254 tree against the CPU prover's where
+    /// `test_poseidon2_bn254` does not reach: truncated trees (height 16 and above
+    /// `MIN_TRUNCATED_HEIGHT`, whose bottom paths are rehashed per query by
+    /// `recompute_bottom_paths`), the smallest trees (heights 0 and 1, only the batched compress
+    /// kernel or none), full-range values, and more queries.
+    #[tokio::test]
+    async fn test_poseidon2_bn254_truncated_against_cpu() {
+        run_in_place(|scope| async move {
+            let cpu_prover = slop_merkle_tree::BnProver::<SP1Field, SP1ExtensionField>::default();
+            let gpu_prover = Poseidon2Bn254CudaProver::new(&scope);
+            for (width, log_height) in
+                [(3usize, 16usize), (45, 16), (17, 17), (8, 1), (5, 0), (9, 7)]
+            {
+                let height = 1usize << log_height;
+                // Full 31-bit values (the packing's spill into the next limb), with p - 1 and 0
+                // at some positions.
+                const P: u32 = 0x7f00_0001;
+                let value = |row: usize, col: usize| {
+                    let x = ((row * width + col) as u32).wrapping_mul(2654435761);
+                    SP1Field::from_canonical_u32(match (row + col) % 13 {
+                        0 => P - 1,
+                        1 => 0,
+                        _ => x % P,
+                    })
+                };
+                let rows: Vec<SP1Field> = (0..height)
+                    .flat_map(|row| (0..width).map(move |col| value(row, col)))
+                    .collect();
+                let columns: Vec<SP1Field> = (0..width)
+                    .flat_map(|col| (0..height).map(move |row| value(row, col)))
+                    .collect();
+                let cpu_tensor = Tensor::from(rows).reshape([height, width]);
+                let gpu_tensor = sp1_gpu_cudart::DeviceTensor::from_host(
+                    &Tensor::from(columns).reshape([width, height]),
+                    &scope,
+                )
+                .unwrap()
+                .into_inner();
+
+                let message: Message<Tensor<SP1Field>> = vec![cpu_tensor].into();
+                let (cpu_commit, cpu_data) = cpu_prover.commit_tensors(message.clone()).unwrap();
+                let (gpu_commit, gpu_data) = gpu_prover.commit_tensors(&gpu_tensor).unwrap();
+                assert_eq!(gpu_commit, cpu_commit, "width {width}, log height {log_height}");
+
+                let mut indices = vec![0, 42 % height, 7 % height, height - 1];
+                indices.extend((0..12).map(|k| (k * 2654435761usize) % height));
+                let cpu_proof = cpu_prover.prove_openings_at_indices(cpu_data, &indices).unwrap();
+                let gpu_proof =
+                    gpu_prover.prove_openings_at_indices(&gpu_data, &gpu_tensor, &indices).unwrap();
+                assert_eq!(gpu_proof.merkle_root, cpu_proof.merkle_root, "width {width}");
+                assert_eq!(gpu_proof.paths, cpu_proof.paths, "width {width}");
+                assert_eq!(
+                    gpu_prover.compute_openings_at_indices(&gpu_tensor, &indices),
+                    cpu_prover.compute_openings_at_indices(message, &indices),
+                    "width {width}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// X2: 20 commits and openings of the same BN254 tensor (truncated tree) are identical
+    /// (G-DET; no grinding is involved).
+    #[tokio::test]
+    async fn test_poseidon2_bn254_repeated_commits_are_identical() {
+        run_in_place(|scope| async move {
+            let (width, log_height) = (37usize, 16usize);
+            let n = width << log_height;
+            let host: Vec<SP1Field> = (0..n)
+                .map(|i| SP1Field::from_canonical_u32((i as u32).wrapping_mul(2654435761) >> 2))
+                .collect();
+            let host = Tensor::from(host).reshape([width, 1 << log_height]);
+            let tensor =
+                sp1_gpu_cudart::DeviceTensor::from_host(&host, &scope).unwrap().into_inner();
+            let prover = Poseidon2Bn254CudaProver::new(&scope);
+            let indices = vec![0, 1, 255, 256, 4097, (1 << log_height) - 1];
+            let (commit, data) = prover.commit_tensors(&tensor).unwrap();
+            let proof = prover.prove_openings_at_indices(&data, &tensor, &indices).unwrap();
+            for _ in 0..20 {
+                let (c, d) = prover.commit_tensors(&tensor).unwrap();
+                let p = prover.prove_openings_at_indices(&d, &tensor, &indices).unwrap();
+                assert_eq!(c, commit);
+                assert_eq!(p.paths, proof.paths);
+            }
+        })
+        .await;
+    }
+
     /// The KoalaBear Merkle tree against the CPU prover's: commitments, paths and openings, for
     /// widths around the sponge's rate (8), full trees and truncated ones (height 16, whose bottom
     /// paths are rehashed per query), from synthetic data (no tracegen, so it also runs on

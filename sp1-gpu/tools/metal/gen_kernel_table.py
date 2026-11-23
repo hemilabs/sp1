@@ -97,8 +97,12 @@ MAX_THREADS_PER_THREADGROUP = 1024
 # `logup_gkr_poly_koala_bear{,_extension}_kernel`, `gkr_tracegen_kernel`) sit in commented-out
 # extern blocks of `sys/src/logup_gkr.rs`; 267 are declared in compiled code.
 EXPECTED = {
-    "getters_declared": 267,
-    "getters_live": 175,
+    # X2 adds the two Metal-only deterministic-grind getters (`sys/src/challenger.rs`,
+    # `cfg(metal_backend)`): 269 declared. Live: 175 at H2 minus `G0`'s drop to 174 (the stale
+    # count every W1 kernel item reported), plus the two X2 getters, which sp1-gpu-challenger
+    # references: 176.
+    "getters_declared": 269,
+    "getters_live": 176,
     "runtime_fns": 49,
     "runtime_statics": 4,
     "entry_points": 7,

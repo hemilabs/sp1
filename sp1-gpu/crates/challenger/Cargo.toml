@@ -23,5 +23,12 @@ sp1-primitives = { workspace = true }
 slop-algebra = { workspace = true }
 tokio = { workspace = true }
 sp1-hypercube = { workspace = true }
+slop-bn254 = { workspace = true }
+[features]
+# The deterministic-grind test mode (docs/metal-port/PLAN.md section 3.0; macOS + Metal only):
+# with SP1_METAL_DETERMINISTIC_GRIND=1 the device grinds return the smallest witness. Test builds
+# only.
+deterministic-grind = ["slop-challenger/deterministic-grind"]
+
 [lints]
 workspace = true

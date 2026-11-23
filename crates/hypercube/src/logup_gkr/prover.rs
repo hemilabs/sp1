@@ -83,7 +83,7 @@ impl<GC: IopCtx, SC: ShardContext<GC>> GkrProverImpl<GC, SC> {
             .unwrap();
         let beta_seed_dim = max_interaction_arity.next_power_of_two().ilog2();
 
-        let witness = challenger.grind(GKR_GRINDING_BITS);
+        let witness = slop_challenger::grind_pow(challenger, GKR_GRINDING_BITS);
 
         // Sample the logup challenges.
         let alpha = challenger.sample_ext_element::<GC::EF>();

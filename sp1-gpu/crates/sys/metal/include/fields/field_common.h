@@ -4,10 +4,17 @@
 
 // Every header function: always inlined, with internal linkage per TU (PLAN section 4.3, as F1's
 // KB31_FN). Internal linkage keeps a helper that is ever emitted out of line (another build, an
-// IR variant) from becoming a linkonce_odr symbol shared across TUs (R17b). Defined
-// unconditionally so a build cannot override it.
+// IR variant) from becoming a linkonce_odr symbol shared across TUs (R17b).
+//
+// SP1_FIELD_FN follows the `#ifndef X_FN` convention of kb31.h, so T1's compiler-inlining G-IR
+// variants (`auto-*`: `-DSP1_FIELD_FN='inline __attribute__((internal_linkage))'`) relax it
+// (errata E-W1-9, done by X2). Production builds never define it. SP1_FIELD_INLINE, the name the
+// headers use, is always SP1_FIELD_FN.
+#ifndef SP1_FIELD_FN
+#define SP1_FIELD_FN inline __attribute__((always_inline, internal_linkage))
+#endif
 #undef SP1_FIELD_INLINE
-#define SP1_FIELD_INLINE inline __attribute__((always_inline, internal_linkage))
+#define SP1_FIELD_INLINE SP1_FIELD_FN
 
 // Fixed-count loops over limbs and coefficients are written out with these macros rather than
 // `for` loops. The Metal front end does not unroll loops at -O2 (it emits `llvm.loop` metadata and
