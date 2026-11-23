@@ -1,0 +1,133 @@
+--- ~/zkminer/bin/gpu-run.bak-sp1t4	2026-11-14 10:41:02
++++ ~/zkminer/bin/gpu-run	2026-11-23 00:03:49
+@@ -79,6 +79,31 @@
+   set). Use this for full-budget benchmark runs (BASELINES numbers); it also unsets
+   an inherited RISC0_METAL_MAX_WORKING_SET_BYTES.
+ 
++SP1 Metal (sp1-gpu, item T4 of sp1-gpu/docs/metal-port/PLAN.md)
++  SP1's Metal allocator reads SP1_METAL_MAX_WORKING_SET_BYTES, else the same
++  RISC0_METAL_MAX_WORKING_SET_BYTES as an alias, so the budgets above apply to SP1 unchanged.
++  gpu-run adds two SP1 rules:
++  * --budget SIZE also removes an inherited SP1_METAL_MAX_WORKING_SET_BYTES, so SIZE applies
++    to SP1 too (through the alias). Otherwise an inherited SP1 value is kept and wins in SP1.
++  * --no-budget removes both variables, then exports SP1_METAL_MAX_WORKING_SET_BYTES = the
++    SP1 ceiling: memguard's STOP line (24 GiB wired on 36 GiB RAM, scaled by RAM the way
++    memguard scales it) minus SP1's 2 GiB host reserve, so 22 GiB here and 8 GiB on a
++    16 GiB Mac. Without it an SP1 process would allocate up to recommendedMaxWorkingSetSize
++    (28.08 GiB here, at memguard's 28 GiB KILL line) before its own budget refusal.
++    risc0 processes still get the full device budget. GPU_RUN_SP1_CEILING=SIZE sets another
++    ceiling; GPU_RUN_SP1_CEILING=0 turns the rule off (the old --no-budget behaviour for SP1).
++  A warning is printed when the budget an SP1 process would get is above the ceiling.
++  SP1 run classes (GPU-resident memory = bytes the Metal allocator holds):
++    light  --light     kernel unit tests (sp1-gpu-sys metal_* tests, field/kernel
++                       conformance, the probe pack): <= 2 GiB each, up to 3 at once
++    heavy  (default)   one shard through Metal (shard_prover/IOP-stage tests at real sizes,
++                       T2'/T3 shard runs, run_stress, stage G-BUD runs): exclusive, 16 GiB
++    huge   --huge      sp1-gpu-server end to end (Setup/ProveWithMode, compressed, wrap,
++                       Groth16) and any CPU-path SP1 prover run (25-32 GB footprint):
++                       exclusive, 0.60 x RAM admission, 16 GiB (the 24 GB-Mac tier); with
++                       --no-budget the SP1 ceiling (the 36 GB tier, 22 GiB here)
++  One heavy or huge SP1 process at a time (the lock is exclusive).
++
+ Test hooks: GPU_RUN_DIR=<dir> uses a private lock directory (lock files and holders log;
+ memguard is still the machine-wide one), GPU_RUN_MEMSIZE=<size> pretends RAM is <size>,
+ GPU_RUN_MEMGUARD_DIR=<dir> checks memguard's pid lock there (tests of the auto-start),
+@@ -91,13 +116,14 @@
+ 
+ Exit status: the command's status (128+N if it died from signal N); 75 if the lock
+ was busy or memory admission failed; 2 on usage errors. Backups of previous versions:
+-gpu-run.bak-w6, gpu-run.bak-t0r, gpu-run.bak-w7t1."""
++gpu-run.bak-w6, gpu-run.bak-t0r, gpu-run.bak-w7t1, gpu-run.bak-sp1t4 (before SP1 item T4)."""
+ import fcntl, json, os, re, select, signal, subprocess, sys, time
+ 
+ # GPU_RUN_DIR: a private lock/state directory for tests (the default is the machine-wide one).
+ MG_DIR = os.path.expanduser(os.environ.get('GPU_RUN_MEMGUARD_DIR') or '~/zkminer/.gpulock')  # memguard's pid lock dir
+ D = os.path.expanduser(os.environ.get('GPU_RUN_DIR') or MG_DIR); os.makedirs(D, exist_ok=True)
+ BUDGET_ENV = 'RISC0_METAL_MAX_WORKING_SET_BYTES'
++SP1_BUDGET_ENV = 'SP1_METAL_MAX_WORKING_SET_BYTES'  # SP1 reads it first, then BUDGET_ENV (T4)
+ GIB = 1 << 30
+ 
+ 
+@@ -154,11 +180,31 @@
+ nested = inherited_lock()
+ 
+ # ---- budget ------------------------------------------------------------------
++def sp1_ceiling():
++    """The most an SP1 Metal process may budget (T4): memguard's STOP line, scaled by RAM the
++    way memguard scales it (24 GiB x (RAM - 1.7 GiB) / 34.3 GiB), minus SP1's 2 GiB host
++    reserve (sp1-gpu-sys budget.rs DEFAULT_HOST_RESERVE). GPU_RUN_SP1_CEILING overrides it
++    (0: no ceiling). GPU_RUN_MEMSIZE pretends another RAM size."""
++    v = os.environ.get('GPU_RUN_SP1_CEILING')
++    if v is not None and v.strip() != '':
++        return 0 if v.strip() == '0' else parse_size(v)
++    if os.environ.get('GPU_RUN_MEMSIZE'): ram = parse_size(os.environ['GPU_RUN_MEMSIZE'])
++    else: ram = int(subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout)
++    if ram <= 0: return 0  # a usage error, reported by the admission check
++    usable = max(ram - 1.7 * GIB, ram / 2)  # memguard's USABLE
++    return max(int(24 * GIB * usable / (34.3 * GIB)) - 2 * GIB, GIB)
++
++
+ env = dict(os.environ)
++SP1_CEILING = sp1_ceiling()
++sp1_note = ''
+ if no_budget:
+-    env.pop(BUDGET_ENV, None); budget_note = 'none (full device budget)'
++    env.pop(BUDGET_ENV, None); env.pop(SP1_BUDGET_ENV, None); budget_note = 'none (full device budget)'
++    if SP1_CEILING:
++        env[SP1_BUDGET_ENV] = str(SP1_CEILING)
++        sp1_note = f'; SP1 {SP1_CEILING / GIB:.2f} GiB (SP1 ceiling)'
+ elif budget is not None:
+-    env[BUDGET_ENV] = str(budget); budget_note = f'{budget / GIB:.2f} GiB (--budget)'
++    env[BUDGET_ENV] = str(budget); env.pop(SP1_BUDGET_ENV, None); budget_note = f'{budget / GIB:.2f} GiB (--budget)'
+ elif env.get(BUDGET_ENV):
+     try: budget_note = f'{int(env[BUDGET_ENV]) / GIB:.2f} GiB (inherited)'
+     except ValueError: die(f'inherited {BUDGET_ENV}={env[BUDGET_ENV]!r} is not a byte count')
+@@ -168,8 +214,29 @@
+     d = parse_size(os.environ.get('GPU_RUN_LIGHT_BUDGET' if light else 'GPU_RUN_HEAVY_BUDGET',
+                                   '2G' if light else '16G'))
+     env[BUDGET_ENV] = str(d); budget_note = f'{d / GIB:.2f} GiB (default)'
++if not no_budget and budget is None and env.get(SP1_BUDGET_ENV):
++    sp1_note = f'; SP1 {env[SP1_BUDGET_ENV]!r} (inherited {SP1_BUDGET_ENV}, wins in SP1)'
++budget_note += sp1_note
+ 
+ 
++def sp1_effective():
++    """The budget an SP1 process would read (sp1-gpu-sys budget.rs: SP1 variable, else the alias;
++    a malformed value is ignored there), in bytes, or None for the full device budget."""
++    for k in (SP1_BUDGET_ENV, BUDGET_ENV):
++        m = re.fullmatch(r'\s*(\d+)\s*([kKmMgGtT]?)(?:i?[bB])?\s*', env.get(k) or '')
++        if m and int(m.group(1)) > 0:
++            return int(m.group(1)) << {'': 0, 'k': 10, 'm': 20, 'g': 30, 't': 40}[m.group(2).lower()]
++    return None
++
++
++if SP1_CEILING:
++    eff = sp1_effective()
++    if eff is not None and eff > SP1_CEILING:
++        sys.stderr.write(f'gpu-run: WARNING an SP1 Metal process would get a {eff / GIB:.2f} GiB budget, above the SP1 '
++                         f'ceiling {SP1_CEILING / GIB:.2f} GiB (memguard STOP line - 2 GiB); memguard may act '
++                         'before its allocator refuses (GPU_RUN_SP1_CEILING sets the ceiling)\n')
++
++
+ if nested:
+     if nested == 'light' and not light:
+         die(f'a {"huge" if huge else "heavy"} GPU lock cannot be taken inside a --light gpu-run (the outer lock is light); '
+@@ -194,7 +261,7 @@
+     if not os.access(mg, os.X_OK):
+         sys.stderr.write(f'gpu-run: WARNING memguard is not running and {mg} is missing\n'); return
+     menv = {k: v for k, v in os.environ.items()
+-            if not k.startswith(('MEMGUARD_', 'GPU_RUN_', 'RISC0_', 'MTL_', 'DYLD_', 'PYTHON'))}  # r2: also PYTHONPATH etc.
++            if not k.startswith(('MEMGUARD_', 'GPU_RUN_', 'RISC0_', 'SP1_', 'MTL_', 'DYLD_', 'PYTHON'))}  # r2: also PYTHONPATH etc.; T4: SP1_
+     try:
+         p = subprocess.Popen([mg], env=menv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+@@ -394,7 +461,8 @@
+ # The wrapper keeps its own copies until it exits (the child may close the inherited
+ # ones); the child's copies keep the lock alive if the wrapper dies first.
+ rec = {'pid': os.getpid(), 'child': child.pid, 'pgid': pgid, 'mode': mode, 'tag': tag, 'cwd': os.getcwd(),
+-       'cmd': ' '.join(a)[:200], 'budget': env.get(BUDGET_ENV, 'none'), 'start': time.strftime('%H:%M:%S')}
++       'cmd': ' '.join(a)[:200], 'budget': env.get(BUDGET_ENV, 'none'), 'sp1_budget': env.get(SP1_BUDGET_ENV, 'alias'),
++       'start': time.strftime('%H:%M:%S')}
+ if ADMIT: rec['avail_gib'] = round(admit_avail / GIB, 2)
+ with open(os.path.join(D, 'holders'), 'a') as h: h.write(json.dumps(rec) + '\n')
+ 

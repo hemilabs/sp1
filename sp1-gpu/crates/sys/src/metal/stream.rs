@@ -82,8 +82,7 @@ use crate::runtime::{CudaRustError, CudaStreamHandle};
 
 /// The Metal device every stream, buffer and pipeline of this process uses.
 pub fn device() -> &'static Device {
-    static DEVICE: OnceLock<Device> = OnceLock::new();
-    DEVICE.get_or_init(|| Device::system_default().expect("sp1-gpu (Metal): no Metal device"))
+    super::info::device().expect("sp1-gpu (Metal): no Metal device")
 }
 
 /// How a stream is built. [`StreamConfig::default`] is what `cuda_stream_create` uses; the
@@ -215,7 +214,7 @@ fn retire(id: u64, in_flight: &mut VecDeque<InFlight>, error: &mut Option<Sticky
                     } else {
                         command_buffer_error(&failed.cb)
                     };
-                    let e = status::error_owned(format!(
+                    let e = status::error(format!(
                         "sp1-gpu (Metal): stream {id} command buffer {} failed: {reason}",
                         failed.value
                     ));
@@ -892,7 +891,7 @@ impl Stream {
         if sender.send(job).is_err() {
             // The thread is gone only if a callback panicked through it.
             st.callbacks -= 1;
-            return Err(status::error(c"sp1-gpu (Metal): the stream's callback thread has exited"));
+            return Err(status::error("sp1-gpu (Metal): the stream's callback thread has exited"));
         }
         st.gate_pending = true;
         Ok(())
@@ -1094,7 +1093,7 @@ pub unsafe fn stream_from_handle(handle: CudaStreamHandle) -> Arc<Stream> {
 #[no_mangle]
 pub unsafe extern "C" fn cuda_stream_create(stream: *mut CudaStreamHandle) -> CudaRustError {
     if stream.is_null() {
-        return status::error(c"sp1-gpu (Metal): cuda_stream_create: null output pointer");
+        return status::error("sp1-gpu (Metal): cuda_stream_create: null output pointer");
     }
     let handle = into_handle(Stream::new(StreamConfig::default()));
     // SAFETY: the caller passes a writable handle slot.
@@ -1152,7 +1151,7 @@ pub unsafe extern "C" fn cuda_launch_host_function(
     data: *const c_void,
 ) -> CudaRustError {
     let Some(func) = host_fn else {
-        return status::error(c"sp1-gpu (Metal): cuda_launch_host_function: null function");
+        return status::error("sp1-gpu (Metal): cuda_launch_host_function: null function");
     };
     // SAFETY: the caller passes a live stream handle.
     let stream = unsafe { stream_from_handle(stream) };

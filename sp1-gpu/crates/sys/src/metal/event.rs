@@ -109,12 +109,12 @@ impl Event {
     pub fn elapsed_ms(start: &Event, end: &Event) -> Result<f32, CudaRustError> {
         if !start.timing || !end.timing {
             return Err(status::error(
-                c"sp1-gpu (Metal): cuda_event_elapsed_time: an event was created without timing",
+                "sp1-gpu (Metal): cuda_event_elapsed_time: an event was created without timing",
             ));
         }
         let (Some(s), Some(e)) = (start.last(), end.last()) else {
             return Err(status::error(
-                c"sp1-gpu (Metal): cuda_event_elapsed_time: an event has not been recorded",
+                "sp1-gpu (Metal): cuda_event_elapsed_time: an event has not been recorded",
             ));
         };
         for r in [&s, &e] {
@@ -138,7 +138,7 @@ impl Event {
 
 fn create(event: *mut CudaEventHandle, timing: bool) -> CudaRustError {
     if event.is_null() {
-        return status::error(c"sp1-gpu (Metal): cuda_event_create: null output pointer");
+        return status::error("sp1-gpu (Metal): cuda_event_create: null output pointer");
     }
     let handle = CudaEventHandle(Box::into_raw(Box::new(Event::new(timing))).cast());
     // SAFETY: the caller passes a writable handle slot.
@@ -155,7 +155,9 @@ pub unsafe fn event_from_handle<'a>(handle: CudaEventHandle) -> Option<&'a Event
     unsafe { (handle.0 as *const Event).as_ref() }
 }
 
-const NULL_EVENT: CudaRustError = status::error(c"sp1-gpu (Metal): null event handle");
+fn null_event() -> CudaRustError {
+    status::error("sp1-gpu (Metal): null event handle")
+}
 
 /// Creates an event without timing.
 ///
@@ -185,7 +187,7 @@ pub unsafe extern "C" fn cuda_event_create_timing(event: *mut CudaEventHandle) -
 #[no_mangle]
 pub unsafe extern "C" fn cuda_event_destroy(event: CudaEventHandle) -> CudaRustError {
     if event.0.is_null() {
-        return NULL_EVENT;
+        return null_event();
     }
     // SAFETY: the handle came from `cuda_event_create(_timing)` and is destroyed once.
     drop(unsafe { Box::from_raw(event.0 as *mut Event) });
@@ -203,7 +205,7 @@ pub unsafe extern "C" fn cuda_event_record(
     stream: CudaStreamHandle,
 ) -> CudaRustError {
     // SAFETY: the caller passes live handles.
-    let Some(event) = (unsafe { event_from_handle(event) }) else { return NULL_EVENT };
+    let Some(event) = (unsafe { event_from_handle(event) }) else { return null_event() };
     let stream = unsafe { stream_from_handle(stream) };
     status::from_result(event.record(&stream))
 }
@@ -216,7 +218,7 @@ pub unsafe extern "C" fn cuda_event_record(
 #[no_mangle]
 pub unsafe extern "C" fn cuda_event_synchronize(event: CudaEventHandle) -> CudaRustError {
     // SAFETY: the caller passes a live handle.
-    let Some(event) = (unsafe { event_from_handle(event) }) else { return NULL_EVENT };
+    let Some(event) = (unsafe { event_from_handle(event) }) else { return null_event() };
     status::from_result(event.synchronize())
 }
 
@@ -228,7 +230,7 @@ pub unsafe extern "C" fn cuda_event_synchronize(event: CudaEventHandle) -> CudaR
 #[no_mangle]
 pub unsafe extern "C" fn cuda_event_query(event: CudaEventHandle) -> CudaRustError {
     // SAFETY: the caller passes a live handle.
-    let Some(event) = (unsafe { event_from_handle(event) }) else { return NULL_EVENT };
+    let Some(event) = (unsafe { event_from_handle(event) }) else { return null_event() };
     event.query()
 }
 
@@ -244,13 +246,13 @@ pub unsafe extern "C" fn cuda_event_elapsed_time(
     end: CudaEventHandle,
 ) -> CudaRustError {
     if ms.is_null() {
-        return status::error(c"sp1-gpu (Metal): cuda_event_elapsed_time: null output pointer");
+        return status::error("sp1-gpu (Metal): cuda_event_elapsed_time: null output pointer");
     }
     // SAFETY: the caller passes live handles.
     let (Some(start), Some(end)) =
         (unsafe { event_from_handle(start) }, unsafe { event_from_handle(end) })
     else {
-        return NULL_EVENT;
+        return null_event();
     };
     match Event::elapsed_ms(start, end) {
         Ok(value) => {
@@ -273,7 +275,7 @@ pub unsafe extern "C" fn cuda_stream_wait_event(
     event: CudaEventHandle,
 ) -> CudaRustError {
     // SAFETY: the caller passes live handles.
-    let Some(event) = (unsafe { event_from_handle(event) }) else { return NULL_EVENT };
+    let Some(event) = (unsafe { event_from_handle(event) }) else { return null_event() };
     let stream = unsafe { stream_from_handle(stream) };
     status::from_result(event.make_wait(&stream))
 }

@@ -33,7 +33,7 @@ fn config() -> StreamConfig {
 #[track_caller]
 fn expect_err(result: Result<(), CudaRustError>, what: &str) -> String {
     match result {
-        Err(e) => status::message(e).unwrap_or_default(),
+        Err(e) => message_of(e).unwrap_or_default(),
         Ok(()) => panic!("{what}: expected the injected failure, got success"),
     }
 }
@@ -73,7 +73,7 @@ fn failure_is_device_wide() {
         Ok(()) => panic!("the injected failure was not reported"),
     };
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-    assert_eq!(status::message(err).unwrap(), msg);
+    assert_eq!(message_of(err).unwrap(), msg);
     // Sticky on every stream and event; later calls fail fast.
     assert!(sa.query() == err && sb.query() == err && sc.query() == err);
     assert!(e.query() == err);
@@ -163,11 +163,11 @@ fn query_alone_reports_a_dependency_failure() {
     while (stream_err.is_none() || event_err.is_none()) && Instant::now() < deadline {
         let q = sb.query();
         if q != status::SUCCESS && q != status::NOT_READY {
-            stream_err = status::message(q);
+            stream_err = message_of(q);
         }
         let q = eb.query();
         if q != status::SUCCESS && q != status::NOT_READY {
-            event_err = status::message(q);
+            event_err = message_of(q);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -263,8 +263,8 @@ fn probe_real_gpu_faults() {
     let r2 = s.synchronize();
     eprintln!(
         "probe real faults: unmapped address -> {:?}; past a bound buffer -> {:?}",
-        r1.map_err(status::message),
-        r2.map_err(status::message)
+        r1.map_err(message_of),
+        r2.map_err(message_of)
     );
 }
 
@@ -294,7 +294,7 @@ fn probe_long_gpu_waits() {
     let rb = sb.synchronize();
     eprintln!(
         "probe long wait for another stream: {:?} after {:.1} s",
-        rb.map_err(status::message),
+        rb.map_err(message_of),
         t.elapsed().as_secs_f64()
     );
     let _ = sa.synchronize();
@@ -310,7 +310,7 @@ fn probe_long_gpu_waits() {
     let r1 = s1.synchronize();
     eprintln!(
         "probe long single command buffer: {:?} after {:.1} s",
-        r1.map_err(status::message),
+        r1.map_err(message_of),
         t.elapsed().as_secs_f64()
     );
     reset();
@@ -331,7 +331,7 @@ fn probe_long_gpu_waits() {
     let r = s.synchronize();
     eprintln!(
         "probe long host callback: {:?} after {:.1} s",
-        r.map_err(status::message),
+        r.map_err(message_of),
         t.elapsed().as_secs_f64()
     );
     std::thread::sleep(Duration::from_millis(500));

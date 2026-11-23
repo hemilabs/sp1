@@ -20,6 +20,15 @@
 //! Round 5: Batch KZG opening proof
 //! ```
 
+// Metal arm (docs/metal-port/PLAN.md H3, S9): the `cuda` feature (sppark/HIP GPU PLONK) does not
+// exist on macOS; Metal PLONK on the GPU is PAR11. Every backend branch of this crate is behind
+// that feature, so on macOS none of them is compiled.
+#[cfg(all(feature = "cuda", target_os = "macos"))]
+compile_error!(
+    "sp1-gpu-plonk's `cuda` feature is not supported on macOS: the Metal backend has no GPU PLONK \
+     yet (docs/metal-port/PLAN.md PAR11)"
+);
+
 pub mod blinding;
 pub mod domain;
 pub mod fields;

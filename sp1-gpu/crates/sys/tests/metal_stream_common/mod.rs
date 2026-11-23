@@ -11,6 +11,12 @@ use sp1_gpu_sys::metal::status;
 use sp1_gpu_sys::metal::stream::{device, Stream};
 use sp1_gpu_sys::runtime::CudaRustError;
 
+/// The message of a Metal runtime error (`None` for success, out of memory and not ready).
+pub fn message_of(e: CudaRustError) -> Option<String> {
+    // SAFETY: every error the Metal runtime returns is one of `status`'s values.
+    unsafe { status::message(e) }.map(str::to_owned)
+}
+
 /// `unwrap` for results whose error is a `CudaRustError` (which has no `Debug`).
 pub trait Must<T> {
     fn must(self) -> T;
@@ -21,7 +27,7 @@ impl<T> Must<T> for Result<T, CudaRustError> {
     fn must(self) -> T {
         match self {
             Ok(v) => v,
-            Err(e) => panic!("Metal runtime error: {:?}", status::message(e)),
+            Err(e) => panic!("Metal runtime error: {:?}", message_of(e)),
         }
     }
 }

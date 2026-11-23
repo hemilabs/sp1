@@ -736,3 +736,144 @@ unchanged; these errata are what the W0 measurements change for W1 and later wav
   - `deps/sp1-wt-P1-BUILD` keeps the uncommitted stub, and `deps/sp1-wt-P1-PROF` keeps the uncommitted
     profiling patch. Neither is merged. H0 may start from `scratch/sp1/W0/P1-BUILD/stub-metal-backend.patch`.
   - C1 does not apply at W0, because there is no fork code change.
+
+## Errata after Wave 1 (2026-11-22..2026-11-23)
+
+The W1→W2 gate was checked on 2026-11-23 on `zkminer/metal` at `a38e4d295`. **Verdict: FAIL. Wave 1 is not
+closed.**
+- 14 of the 23 W1 items are merged: H0, H1a, H1d, H1e, H2, H3, V1′, F1, F2, F3, T1, T4, C1 (tooling only)
+  and the V1′ merge fix.
+- H1b failed its review, so its 9 dependants were not started: H1c, K1, X1, X2, X3, X4, X5, T2′ and T3.
+
+Gate logs are in `scratch/sp1/W1/GATE/`, and the per-item merge logs are `scratch/sp1/W1/merge-<ID>.log`.
+Numbers are in `BASELINES-SP1.md` "Wave 1". PARITY rows are in `PARITY.md`, which was created at this gate.
+The plan body above is unchanged.
+
+**Gate bullets, as checked at this gate**
+
+| Bullet | Verdict | Evidence |
+|---|---|---|
+| All runtime fns and 7 entry points; H2 coverage green | **FAIL** | `SP1_METAL_ABI_STRICT=1 … --test metal_kernel_table abi_coverage`: 327 required, 303 defined, 24 missing. 13 belong to H1b (`cuda_stream_*`, `cuda_event_*`, `cuda_launch_host_function`) and 11 to H1c (`cuda_launch_kernel`, `cuda_mem_copy_*`, `cuda_mem_set*`, `cuda_device_synchronize`). The 7 entry-point symbols exist, but the DFT bodies are X3's and error today. The non-strict table check is green (267 getters, 175 live). |
+| HAL tests green | **PARTIAL** | Green on the merged tree (`sys-tests.log`: 138 passed, 0 failed, 6 ignored by design, over 16 binaries): budget override errors early (`the_budget_refuses_early_without_allocating`, `metal_budget_env` 11/11), residency-set struct-pointer test with no `useResource`, the debug check catching a non-resident buffer, and heap mode 8/8. **Missing:** 50 dispatches then read without a flush, the launch check rejecting an oversize block (both H1c), pool reuse across streams, two-stream cross-queue event ordering and callback futures (all H1b). |
+| V1′ Setup under the trace-buffer cap; 16 GB refuses cleanly | **PASS** | Measured 3,238,002,688 B (3.02 GiB), or 3.14 GiB with the shrink buffer, against the 4 GiB cap. The 24 GB tier measured 1.01 GiB. A 10.69 GiB budget refuses with a clear error. `metal_sizing` passes 11/11 plus 1 exclusive ignored test (`v1p-*.log`). |
+| H3 grep test | **PASS** | `metal_policy_arms` 2/2: 58 sites, all 58 armed, `PENDING` empty. V1′ armed `builder.rs`. |
+| Every W1 kernel passes §7; T3 status list published | **FAIL** | No W1 kernel item is merged (K1, X1–X5), and `T3-status.md` does not exist. The header items pass their gates, and `make metal-gates` passes 23/23 (but see E-W1-9). |
+| T2′ fixtures plus CPU-vs-CPU self-check in deterministic-grind mode | **FAIL** | T2′ is not started (it depends on H1c and X5). The harness does not exist, so the check could not be run. |
+| C1 green | **FAIL (open)** | The Linux Docker (CUDA, HIP, SYCL) and Windows builds have never run: there is no Docker on this Mac, and Windows needs a push by the owner. The Mac preflight at `a38e4d295` passes: lockfile; audit of 134 files with 0 vendor; `cargo check` for cuda, hip and sycl at 21 s, 21 s and 22 s (`c1-preflight/`). |
+
+**Items not merged, and what this changes for W2**
+- **E-W1-1. H1b failed its review after 3 rounds.** The finding is major:
+  - With `SP1_METAL_STREAM_QUEUES=shared`, open command buffers that are not yet committed take up the queue's
+    64 slots. The 65th stream then hangs forever in `new_command_buffer`.
+  - The reviewer's probe `q4` hung at stream index 64.
+  - The default mode (one queue per stream) is not affected: 200 streams completed in 60.4 ms.
+  - The smallest fix is to remove the shared mode or refuse it. The other option is to count open plus
+    in-flight buffers per queue and commit before reaching 64. Either fix needs a test with more than 64 open
+    streams.
+  - The branch `sp1metal/H1b` at `16da5010e` (worktree `deps/sp1-wt-H1b`) is otherwise complete. Its notes
+    record the queue choice (one per stream), the MTLEvent/fence ordering (shared-timeline waits cost about
+    130 µs per command-buffer boundary) and the callback-thread design.
+- **E-W1-2. Blocked chain.** H1b is followed by H1c, which blocks K1, X1, X3 and T3. Those block X2, X4 and
+  X5, which block T2′. **Every W2 item except G0 depends on one of these.** G0 depends only on H3.
+- **E-W1-3. Next step: a "W1b" continuation before W2.**
+  1. H1b fix round 4, then merge.
+  2. H1c.
+  3. K1, X1 and X3 in parallel.
+  4. X2, X4, X5 and T3.
+  5. T2′.
+  6. Run this gate again.
+
+  G0 may start alongside, because it needs only H3. The W1b items keep their W1 rows and hand-offs. H1c in
+  particular must apply the hand-offs collected in E-W1-6 to E-W1-8.
+
+**Plan numbers corrected by W1**
+- **E-W1-4. Counts.**
+  - 272 getters → **267** declared; 5 are commented out in `logup_gkr.rs`. 175 are live and 92 are off-path.
+  - The ABI is 49 fns + 4 statics + 7 entry points.
+  - 45 GPU SNARK entry points (groth16 and plonk) are reachable through gnark-ffi but are off the server path
+    while `sp1-recursion-gnark-ffi/cuda` is off. Any W5 feature that enables it puts them on the path.
+  - H3's "61 sites in 21 files" is **58 sites** by the scan's pattern on the merged tree. Three gnark-ffi
+    `SP1_GPU_BACKEND` reads in `crates/recursion` are outside the scan (harmless, `PARITY.md` §2).
+- **E-W1-5. Sizing, as measured for this Mac.**
+  - The default budget is `recommendedMaxWorkingSetSize` = 28.08 GiB. That selects the 32-48 GB tier: core
+    threshold **2^28** (268,435,456), not the 134M used in W0; 2 trace buffers; 3 record turns.
+  - Start-up trace buffers are 3.02 GiB. The plan expected 10.3 GiB; CUDA's rule computes 9.80 GiB here.
+  - The refusal floor is a 14 GiB budget.
+  - T2′ fixtures and every CPU-vs-Metal comparison must pin the same threshold on both paths:
+    `SP1_GPU_ELEMENT_THRESHOLD` for Metal and `ELEMENT_THRESHOLD` for the CPU (E-W0-1).
+  - Until ZS3 sets `SP1_METAL_MAX_WORKING_SET_BYTES`, the product default budget sits at memguard's kill line,
+    with no host reserve at allocation.
+  - T4's `RISC0_METAL_MAX_WORKING_SET_BYTES` alias is compiled into the product allocator, not only the tooling.
+  - Under `gpu-run` every class is at or below 22 GiB, and `--light` gives 2 GiB.
+  - Tests that expect the device budget must clear the alias too (the V1′ merge fix `a38e4d295`).
+- **E-W1-6. Dispatch cost decides H1c's design** (raw metal-rs, not the production path).
+  - Encoding a dispatch costs 0.11–0.21 µs. One commit-and-wait round trip costs about 166 µs, the cost of
+    encoding about 780 dispatches.
+  - So H1c keeps the serial encoder with batching and flush rules (§3.5). Per-launch flushing is not
+    acceptable, and the `SP1_METAL_PROFILE` host-wait counters are the W2 metric for it.
+  - `use_resident` in heap mode is called once per encoder, not per dispatch (+0.18 µs each).
+- **E-W1-7. Residency commits cost milliseconds.**
+  - 2,000 added allocations followed by a set commit on a live queue took 3.5–6.2 ms; one add took 20–53 µs.
+  - H1c commits only at flush, and only when the set changed (H1e's `before_commit`).
+  - Stage code should allocate before a flush rather than between launches.
+  - For buffers reached only through pointers, set mode also needs H1c/H1b to order encoders (fences), because
+    Metal tracks hazards only for bound buffers.
+  - H1e's pointer check passes length 0 for packed pointers, so "out of range" is reported only through the
+    single-pointer API until H1c passes lengths.
+- **E-W1-8. Launch-check hand-offs to H1c.**
+  - The PSO cache is keyed by **kernel name**, not pipeline id (H2's table gives the name).
+  - Bind the fault word at buffer 30 on every dispatch (F3).
+  - Under `MTL_SHADER_VALIDATION=1`, Metal reports 64 B more static threadgroup memory per kernel. A kernel near
+    32 KB can pass normally and fail under G-VAL.
+  - Static threadgroup memory over 32 KB is already refused when the PSO is created (T1). Only static plus
+    dynamic memory needs the launch check.
+  - Keep `Arc<Pipeline>` per call site: the cache's global mutex costs about 0.77 µs per call per thread when 8
+    threads contend.
+
+**Kernel-item rules added by W1**
+- **E-W1-9. G-IR coverage gap for F2.**
+  - `make metal-gates` scans 18 TUs under `sys/metal/{kernels,tests}`. F2's conformance TUs live in
+    `sys/tests/metal_f2/` and are not scanned.
+  - Run directly, `--scan-loops` finds 5 unreviewed loop sites in `septic.h`/`bn254_fr.h`.
+  - F2's `SP1_FIELD_INLINE` is not `#ifndef X_FN`-guarded, so T1's compiler-inlining variants never relax it.
+  - The septic TU's -O0 IR was never scanned (the scan times out after 560 s).
+  - The first kernel item to include these headers (X2, PAR2) must register its TUs with T1, mark the 5 loops
+    and make the macro guardable. That is a W1b task for X2.
+- **E-W1-10. Shuffle semantics.**
+  - The segmented `shfl_xor` with `mask >= width` follows SYCL's rule, not CUDA's.
+  - Full-warp shuffles do not mask delta to 5 bits.
+  - `printf` arguments are not evaluated.
+  - No current SP1 call site depends on any of these. Kernel items must not rely on a cross-segment xor until
+    F3 aligns it (`PARITY.md` §2).
+- **E-W1-11. Fault word timing (PLAN 4.11).** F3 raises the fault at the check, not with "OR once per thread at
+  kernel end". This is accepted: it costs nothing on success and an early return cannot lose a fault. This
+  erratum supersedes §4.11's wording, and `TRANSLATION.md` should cite it.
+- **E-W1-12. Zerocheck policy hand-offs to I3b.**
+  - `zerocheck_pad_adj_coop_kernel` is launched by default on every backend, Metal included. Its threadgroup
+    memory is `max(coop_n_phys)*4` bytes and is not checked against 32 KiB. I3b ports it, or forces the
+    legacy path on Metal.
+  - `SP1_GPU_ZEROCHECK_BIV_G=2/4/12` is still honoured on Metal and selects vec kernels that are not ported. I3b
+    filters it.
+  - Measured max_reg over the 122 core chips is 94, under the host assert of 128.
+- **E-W1-13. F1 runtime-int constructor.** `kb31_t(int)` with a value known only at run time does a 64-bit `%`
+  (CUDA does too). Ported kernels use `from_canonical_u32` for run-time values.
+
+**Process and environment**
+- **E-W1-14. Toolchain.**
+  - The `stable` toolchain on this Mac has no rustfmt, so every fmt gate uses `cargo +1.97.1 fmt`.
+  - `--all-targets` builds of the sp1-gpu crates that use `test-artifacts` need the Succinct guest toolchain.
+    H3 and V1′ used empty placeholder ELFs with `SP1_SKIP_PROGRAM_BUILD=true` and then removed them.
+  - A plain `cargo test -p sp1-gpu-sys` on Metal fails to link `tests/free_live_blocks.rs` until H1b merges.
+- **E-W1-15. The shared merge target.**
+  - `target-merge/` (50 GB, untracked, not in `.gitignore`) makes `c1-preflight.sh` refuse the tree. With
+    `--allow-dirty`, it reports the preflight's own base snapshot as vendor changes.
+  - Merge and gate runs exclude it through a per-process `core.excludesFile`. An entry in `.gitignore` would be
+    the lasting fix, owned by C1.
+- **E-W1-16. P1-M14 is still pending.** There are no owner results for M1–M4 or macOS 26. `SP1_METAL_RESIDENCY`
+  set to `auto` picks the heap fallback on chips without results. The heap-mode suites pass on M5
+  (`metal_residency_heap` 8/8, and the allocator suites under `SP1_METAL_RESIDENCY=heap`).
+- **E-W1-17. Disk and worktrees at the gate.**
+  - 148 GiB free on `/System/Volumes/Data` at the start of the gate.
+  - The item target dirs of the merged items are deleted.
+  - `deps/sp1-wt-H1b/target` (12 GB) is kept for H1b's fix round.
+  - `deps/sp1-metal/target-merge` (50 GB) is kept for W1b merges.

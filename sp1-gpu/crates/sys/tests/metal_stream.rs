@@ -33,7 +33,7 @@ const N: u32 = 1 << 16;
 const ITERS: u32 = 20_000;
 
 fn ok(e: CudaRustError) {
-    assert!(e == SUCCESS, "expected success, got {:?}", status::message(e));
+    assert!(e == SUCCESS, "expected success, got {:?}", message_of(e));
 }
 
 fn config() -> StreamConfig {
@@ -72,9 +72,9 @@ fn status_codes_are_distinct() {
             && SUCCESS != status::OUT_OF_MEMORY
             && NOT_READY != status::OUT_OF_MEMORY
     );
-    assert_eq!(status::message(SUCCESS), None);
-    let e = status::error_owned("boom".into());
-    assert_eq!(status::message(e).as_deref(), Some("boom"));
+    assert_eq!(message_of(SUCCESS), None);
+    let e = status::error("boom");
+    assert_eq!(message_of(e).as_deref(), Some("boom"));
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn abi_create_query_synchronize_destroy() {
             cuda_event_query(CudaEventHandle(std::ptr::null_mut())),
             cuda_launch_host_function(d, None, std::ptr::null()),
         ] {
-            assert!(err != SUCCESS && status::message(err).is_some());
+            assert!(err != SUCCESS && message_of(err).is_some());
         }
     }
 }
@@ -369,7 +369,7 @@ fn cudart_callback_future_protocol() {
             match unsafe { cuda_stream_query(s) } {
                 e if e == SUCCESS => break,
                 e if e == NOT_READY => std::thread::sleep(Duration::from_micros(20)),
-                e => panic!("query error {:?}", status::message(e)),
+                e => panic!("query error {:?}", message_of(e)),
             }
         }
         assert_eq!(read(&a, 1)[0], r, "future resolved before the GPU work was done");
@@ -439,7 +439,7 @@ fn query_under_the_callbacks_lock_while_enqueuing_far_ahead() {
     drop(guard);
     enqueuer.join().unwrap();
     s.synchronize().must();
-    assert!(q == NOT_READY, "query returned {:?}", status::message(q));
+    assert!(q == NOT_READY, "query returned {:?}", message_of(q));
     assert!(query_ms < 100.0, "query took {query_ms:.1} ms");
     eprintln!("query behind a blocked enqueuer took {query_ms:.3} ms");
 }

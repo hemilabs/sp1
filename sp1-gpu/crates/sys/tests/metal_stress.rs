@@ -1,0 +1,467 @@
+//! T1: determinism stress of the Metal kernels (PLAN section 7 G-DET: "R17-shaped kernels run
+//! 1,000x via `run_stress.sh` with 0 diffs and a positive control that must fail").
+//!
+//! Every stress case runs one kernel `SP1_STRESS_REPS` times (default 30) on fixed inputs and prints
+//!
+//! ```text
+//! SP1AUDIT <family> <case>: k/n reps differ from rep 0, m/n differ from CPU
+//! ```
+//!
+//! `k` or `m` above 0 is a P0 (a nondeterministic or wrong kernel); the test then fails. The
+//! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels) and `control`:
+//! - `control race`: a kernel whose output depends on GPU scheduling (an atomic ticket per thread).
+//!   The driver must see k > 0 for it, or it could not see a nondeterministic kernel either; the
+//!   test fails if k = 0.
+//! - `control r17-repro`: risc0's R17 reproducer (`tools/metal/controls/ctl_r17_repro.metal`).
+//!   It reports whether the Apple GPU private-array defect is present on this machine and
+//!   toolchain (k = n so far on risc0's M5 Max runs); `r17-index-init` is its correct control,
+//!   which must be 0.
+//!
+//! `run_stress.sh` runs these with `--ignored`. `SP1_STRESS_LIB_DIR=<dir>` loads
+//! `<dir>/{kernels,tests,controls}.metallib` (built by `tools/metal/build_variant.sh` at -O0/-Oz or a
+//! compiler-inlining setting) instead of the embedded library and the libraries this test builds
+//! with the production flags. `SP1_STRESS_N` sets the element count (default 2^20). Run under
+//! `gpu-run --light` (about 60 MiB of GPU memory at the default size).
+#![cfg(all(target_os = "macos", metal_backend))]
+
+#[path = "../build_metal.rs"]
+mod build_metal;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use build_metal::{MacosMin, MetalBuild, MetalToolchain};
+use metal::{Buffer, CommandQueue, Device, Library, MTLResourceOptions, MTLSize};
+use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
+use sp1_gpu_sys::metal::{METALLIB, METAL_MACOS_MIN};
+use sp1_primitives::{SP1ExtensionField, SP1Field};
+
+type F = SP1Field;
+type EF = SP1ExtensionField;
+
+const P: u64 = 0x7f00_0001;
+/// The largest `currentAllocatedSize` of the device seen at a dispatch (G-MEM record).
+static PEAK_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
+fn report_memory(family: &str) {
+    println!(
+        "SP1AUDIT-MEM {family}: peak device currentAllocatedSize {:.1} MiB",
+        PEAK_ALLOCATED.load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+    );
+}
+
+fn env_or(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn reps() -> usize {
+    env_or("SP1_STRESS_REPS", 30).max(2)
+}
+
+fn elements() -> usize {
+    env_or("SP1_STRESS_N", 1 << 20).max(1)
+}
+
+// ---- The comparison driver ----
+
+/// Result of one stress case.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    reps: usize,
+    /// Reps whose output differs from rep 0's.
+    differ_rep0: usize,
+    /// Reps whose output differs from the CPU reference (0 without one).
+    differ_cpu: usize,
+    /// (rep, word index) of the first difference from rep 0.
+    first: Option<(usize, usize)>,
+}
+
+/// Runs `run` `reps` times and compares every output with rep 0 and with `cpu`.
+fn compare(reps: usize, mut run: impl FnMut() -> Vec<u32>, cpu: Option<&[u32]>) -> Outcome {
+    let rep0 = run();
+    let differs = |a: &[u32], b: &[u32]| {
+        a.len() != b.len() || a.iter().zip(b).position(|(x, y)| x != y).is_some()
+    };
+    let mut out = Outcome { reps, differ_rep0: 0, differ_cpu: 0, first: None };
+    if cpu.is_some_and(|c| differs(&rep0, c)) {
+        out.differ_cpu += 1;
+    }
+    for rep in 1..reps {
+        let got = run();
+        if differs(&got, &rep0) {
+            out.differ_rep0 += 1;
+            if out.first.is_none() {
+                let i = got.iter().zip(&rep0).position(|(x, y)| x != y).unwrap_or(got.len());
+                out.first = Some((rep, i));
+            }
+        }
+        if cpu.is_some_and(|c| differs(&got, c)) {
+            out.differ_cpu += 1;
+        }
+    }
+    out
+}
+
+fn report(family: &str, case: &str, o: &Outcome) {
+    println!(
+        "SP1AUDIT {family} {case}: {}/{} reps differ from rep 0, {}/{} differ from CPU{}",
+        o.differ_rep0,
+        o.reps,
+        o.differ_cpu,
+        o.reps,
+        o.first.map(|(r, i)| format!(" (first: rep {r}, word {i})")).unwrap_or_default()
+    );
+}
+
+/// A stress case that must be deterministic and equal to the CPU.
+fn must_be_exact(family: &str, case: &str, o: &Outcome) {
+    report(family, case, o);
+    assert_eq!((o.differ_rep0, o.differ_cpu), (0, 0), "{family} {case}: {o:?}");
+}
+
+#[test]
+fn compare_counts_differences() {
+    let mut i = 0u32;
+    let o = compare(
+        5,
+        || {
+            i += 1;
+            vec![1, if i == 3 { 9 } else { 2 }]
+        },
+        Some(&[1, 2]),
+    );
+    assert_eq!(o, Outcome { reps: 5, differ_rep0: 1, differ_cpu: 1, first: Some((2, 1)) });
+    let o = compare(3, || vec![7], None);
+    assert_eq!(o, Outcome { reps: 3, differ_rep0: 0, differ_cpu: 0, first: None });
+    let o = compare(3, || vec![7], Some(&[7, 7]));
+    assert_eq!(o.differ_cpu, 3, "a length difference counts");
+}
+
+// ---- GPU plumbing ----
+
+struct Gpu {
+    device: Device,
+    queue: CommandQueue,
+    kernels: Library,
+    tests: Library,
+    controls: Library,
+}
+
+fn crate_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn build_library(name: &str, kernels_dir: PathBuf) -> PathBuf {
+    let metal_tc = std::env::var_os("METAL_TC").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let toolchain = MetalToolchain::find(metal_tc.as_deref()).expect("Metal toolchain");
+    let build = MetalBuild {
+        crate_dir: crate_dir(),
+        kernels_dir,
+        include_dirs: vec![crate_dir().join("metal/include")],
+        out_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("metal_stress_{name}")),
+        cache_dir: None,
+        macos_min: MacosMin::parse(Some(METAL_MACOS_MIN)).unwrap(),
+        debug_sources: false,
+        jobs: Some(2),
+    };
+    let built = build.build(&toolchain).unwrap_or_else(|e| panic!("{name}: {e}"));
+    eprintln!(
+        "stress library {name} built ({:?}, key {}, {} inputs, record {})",
+        built.origin,
+        built.key,
+        built.inputs.len(),
+        built.buildinfo.display()
+    );
+    built.metallib
+}
+
+fn gpu() -> &'static Gpu {
+    static GPU: OnceLock<Gpu> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let device = Device::system_default().expect("no Metal device");
+        let dir = std::env::var_os("SP1_STRESS_LIB_DIR").map(PathBuf::from);
+        let load = |name: &str, build: &dyn Fn() -> PathBuf| {
+            let path =
+                dir.as_ref().map(|d| d.join(format!("{name}.metallib"))).unwrap_or_else(build);
+            eprintln!("stress library {name}: {}", path.display());
+            device
+                .new_library_with_file(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        };
+        let kernels = match &dir {
+            Some(_) => load("kernels", &|| unreachable!()),
+            None => {
+                eprintln!("stress library kernels: the embedded sp1_gpu.metallib");
+                device.new_library_with_data(METALLIB).expect("embedded metallib")
+            }
+        };
+        let tests = load("tests", &|| build_library("tests", crate_dir().join("metal/tests")));
+        let controls = load("controls", &|| {
+            build_library("controls", crate_dir().join("../../tools/metal/controls"))
+        });
+        let queue = device.new_command_queue();
+        Gpu { device, queue, kernels, tests, controls }
+    })
+}
+
+fn buffer<T: Copy>(data: &[T]) -> Buffer {
+    let bytes = std::mem::size_of_val(data).max(4) as u64;
+    gpu().device.new_buffer_with_data(
+        data.as_ptr().cast(),
+        bytes,
+        MTLResourceOptions::StorageModeShared,
+    )
+}
+
+/// Dispatches `name` from `lib` over `threads` threads (256 per threadgroup) with `buffers` at
+/// indices 0.., `bytes` (if any) set at the next index, after `before` ran; returns `out_words`
+/// words of buffer `out`.
+fn dispatch(
+    lib: &Library,
+    name: &str,
+    buffers: &[&Buffer],
+    bytes: Option<&[u32]>,
+    threads: usize,
+    out: &Buffer,
+    out_words: usize,
+) -> Vec<u32> {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    // Poison the output, so a skipped write cannot look like a repeatable result.
+    // SAFETY: shared storage, no command buffer uses `out` at this point.
+    unsafe { std::ptr::write_bytes(out.contents() as *mut u32, 0xa5, out_words) };
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    for (i, b) in buffers.iter().enumerate() {
+        enc.set_buffer(i as u64, Some(b), 0);
+    }
+    if let Some(w) = bytes {
+        enc.set_bytes(buffers.len() as u64, std::mem::size_of_val(w) as u64, w.as_ptr().cast());
+    }
+    let groups = (threads as u64).div_ceil(256).max(1);
+    enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(256, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed; `out` holds at least `out_words` u32 values.
+    unsafe { std::slice::from_raw_parts(out.contents() as *const u32, out_words) }.to_vec()
+}
+
+/// splitmix64 (fixed inputs).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn felt_word(&mut self) -> u32 {
+        (self.next() % P) as u32
+    }
+}
+
+// ---- Families ----
+
+/// `control`: the positive controls. See the module docs.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_control() {
+    let g = gpu();
+    let n = elements();
+    let reps = reps();
+    // The race: a fresh counter each rep, one ticket per thread.
+    let counter = buffer(&[0u32]);
+    let out = buffer(&vec![0u32; n]);
+    let prm = [n as u32, 0, 0, 0];
+    let o = compare(
+        reps,
+        || {
+            // SAFETY: shared storage, the previous command buffer has completed.
+            unsafe { *(counter.contents() as *mut u32) = 0 };
+            dispatch(&g.controls, "t1_ticket_race", &[&counter, &out], Some(&prm), n, &out, n)
+        },
+        None,
+    );
+    report("control", "race", &o);
+    assert!(
+        o.differ_rep0 > 0,
+        "the positive control did not differ in {reps} reps: the driver cannot see nondeterminism"
+    );
+    // R17: risc0's defect reproducer and its index-init control (codes are 0 when correct).
+    let stride = 4u32;
+    let scratch = buffer(&vec![0u32; n * stride as usize]);
+    let prm = [n as u32, 0, stride, 0];
+    let zeros = vec![0u32; n];
+    for (case, kernel) in [("r17-repro", "t1_r17_repro"), ("r17-index-init", "t1_r17_index_init")] {
+        let o = compare(
+            reps,
+            || dispatch(&g.controls, kernel, &[&scratch, &out], Some(&prm), n, &out, n),
+            Some(&zeros),
+        );
+        report("control", case, &o);
+        if case == "r17-repro" {
+            println!(
+                "SP1AUDIT control r17-defect: {} (the reproducer was wrong in {}/{reps} dispatches)",
+                if o.differ_cpu > 0 { "present" } else { "not seen" },
+                o.differ_cpu
+            );
+        } else {
+            assert_eq!(
+                (o.differ_rep0, o.differ_cpu),
+                (0, 0),
+                "the index-init control must be correct"
+            );
+        }
+    }
+    report_memory("control");
+}
+
+/// `smoke`: H0's `sp1_h0_smoke` from the kernel library.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_smoke() {
+    let g = gpu();
+    let n = elements();
+    let seed = 0x5eed_1234u32;
+    let out = buffer(&vec![0u32; n]);
+    let (nb, sb) = (buffer(&[n as u32]), buffer(&[seed]));
+    let cpu: Vec<u32> =
+        (0..n as u32).map(|i| i.wrapping_mul(2_654_435_761).wrapping_add(seed)).collect();
+    let o = compare(
+        reps(),
+        || dispatch(&g.kernels, "sp1_h0_smoke", &[&out, &nb, &sb], None, n, &out, n),
+        Some(&cpu),
+    );
+    must_be_exact("smoke", "sp1_h0_smoke", &o);
+    report_memory("smoke");
+}
+
+fn r_inv() -> u64 {
+    // 2^-32 mod P by Fermat.
+    let (mut acc, mut base, mut e) = (1u64, (1u64 << 32) % P, P - 2);
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = acc * base % P;
+        }
+        base = base * base % P;
+        e >>= 1;
+    }
+    acc
+}
+
+fn felt(raw: u32, rinv: u64) -> F {
+    F::from_canonical_u32((raw as u64 * rinv % P) as u32)
+}
+
+fn word(x: F) -> u32 {
+    (((x.as_canonical_u32() as u64) << 32) % P) as u32
+}
+
+fn ext(raw: &[u32], rinv: u64) -> EF {
+    EF::from_base_slice(&[
+        felt(raw[0], rinv),
+        felt(raw[1], rinv),
+        felt(raw[2], rinv),
+        felt(raw[3], rinv),
+    ])
+}
+
+fn ext_words(x: EF) -> [u32; 4] {
+    let c: &[F] = x.as_base_slice();
+    [word(c[0]), word(c[1]), word(c[2]), word(c[3])]
+}
+
+/// `fields`: F1's conformance kernels (buffers a, b, out, aux, n) against Plonky3. The inverse
+/// kernels run square-and-multiply loops on private aggregates: the R17-suspect shape of F1.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_fields() {
+    let g = gpu();
+    let n = elements();
+    let rinv = r_inv();
+    let mut rng = Rng(0x7131);
+    let a: Vec<u32> = (0..4 * n).map(|_| rng.felt_word()).collect();
+    let b: Vec<u32> = (0..4 * n).map(|_| rng.felt_word()).collect();
+    let aux = buffer(&vec![0u32; n]);
+    let (ba, bb) = (buffer(&a), buffer(&b));
+    let out = buffer(&vec![0u32; 4 * n]);
+    let nn = [n as u32];
+    let base = |op: fn(F, F) -> F| -> Vec<u32> {
+        (0..n).map(|i| word(op(felt(a[i], rinv), felt(b[i], rinv)))).collect()
+    };
+    let exts = |op: fn(EF, EF) -> EF| -> Vec<u32> {
+        (0..n)
+            .flat_map(|i| {
+                ext_words(op(ext(&a[4 * i..4 * i + 4], rinv), ext(&b[4 * i..4 * i + 4], rinv)))
+            })
+            .collect()
+    };
+    let cases: [(&str, usize, Vec<u32>); 4] = [
+        ("f1_kb_mul", 1, base(|x, y| x * y)),
+        ("f1_kb_inv", 1, base(|x, _| x.try_inverse().unwrap_or(F::zero()))),
+        ("f1_ext_mul", 4, exts(|x, y| x * y)),
+        ("f1_ext_inv", 4, exts(|x, _| x.try_inverse().unwrap_or(EF::zero()))),
+    ];
+    for (kernel, width, cpu) in cases {
+        let o = compare(
+            reps(),
+            || dispatch(&g.tests, kernel, &[&ba, &bb, &out, &aux], Some(&nn), n, &out, width * n),
+            Some(&cpu),
+        );
+        must_be_exact("fields", kernel, &o);
+    }
+    report_memory("fields");
+}
+
+/// A short run of every family (3 reps, 2^16 elements) in the normal test suite, so the driver and
+/// the libraries keep working between stress runs; the positive control must still be seen.
+#[test]
+fn stress_quick() {
+    let g = gpu();
+    let n = 1 << 16;
+    let counter = buffer(&[0u32]);
+    let out = buffer(&vec![0u32; n]);
+    let prm = [n as u32, 0, 0, 0];
+    // Up to 20 reps for the race, stopping at the first difference.
+    let mut seen = false;
+    let mut first: Option<Vec<u32>> = None;
+    for _ in 0..20 {
+        // SAFETY: shared storage, no command buffer in flight.
+        unsafe { *(counter.contents() as *mut u32) = 0 };
+        let got =
+            dispatch(&g.controls, "t1_ticket_race", &[&counter, &out], Some(&prm), n, &out, n);
+        let mut sorted = got.clone();
+        sorted.sort_unstable();
+        assert!(
+            sorted.iter().enumerate().all(|(i, &v)| v == i as u32),
+            "tickets are a permutation"
+        );
+        match &first {
+            None => first = Some(got),
+            Some(f) if *f != got => {
+                seen = true;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    assert!(seen, "the ticket race gave the same order 20 times");
+    let (nb, sb) = (buffer(&[n as u32]), buffer(&[7u32]));
+    let cpu: Vec<u32> =
+        (0..n as u32).map(|i| i.wrapping_mul(2_654_435_761).wrapping_add(7)).collect();
+    let o = compare(
+        3,
+        || dispatch(&g.kernels, "sp1_h0_smoke", &[&out, &nb, &sb], None, n, &out, n),
+        Some(&cpu),
+    );
+    must_be_exact("quick", "sp1_h0_smoke", &o);
+}

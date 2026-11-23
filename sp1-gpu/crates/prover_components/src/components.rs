@@ -35,8 +35,15 @@ impl SP1ProverComponents for SP1CudaProverComponents {
     /// Two setups must agree: a setup that goes wrong on the device would otherwise give every
     /// shard of a proof a key the program's real vk rejects (seen on an RX 9070 XT). The second
     /// setup costs ~120 ms per proof, within noise end to end.
+    ///
+    /// Metal arm (docs/metal-port/PLAN.md H3, V1′; owner decision X5): one setup, as on the CPU;
+    /// `SP1_CORE_SETUP_CHECKS=2` still selects CUDA's check, and PAR12 tests it on Metal.
     fn core_setup_checks() -> usize {
-        2
+        if sp1_gpu_cudart::sys::BACKEND == "metal" {
+            1
+        } else {
+            2
+        }
     }
 }
 
@@ -87,6 +94,47 @@ where
         + ZerocheckAir<GC::F, GC::EF>
         + std::fmt::Debug,
 {
+    new_cuda_prover_with_buffers(
+        verifier,
+        max_trace_size,
+        num_workers,
+        false,
+        recompute_first_layer,
+        drop_ldes,
+        scope,
+    )
+    .await
+}
+
+/// The pinned host trace buffers of a prover: `count` buffers of `max_trace_size` elements, or,
+/// with `lazy`, `count` empty buffers that the shard prover allocates at `max_trace_size` when it
+/// first takes them (`CudaShardProverInner::get_buffer`). Pinned buffers are `cuda_malloc_host`
+/// memory: on Metal, shared `MTLBuffer`s of the working-set budget (H1a, S8).
+pub fn trace_buffers<F>(max_trace_size: usize, count: usize, lazy: bool) -> Vec<PinnedBuffer<F>> {
+    let capacity = if lazy { 0 } else { max_trace_size };
+    (0..count).map(|_| PinnedBuffer::<F>::with_capacity(capacity)).collect()
+}
+
+/// [`new_cuda_prover`], whose trace buffers are allocated on first use with `lazy_buffers` (the
+/// Metal shrink and wrap provers; docs/metal-port/PLAN.md V1′, X4).
+pub async fn new_cuda_prover_with_buffers<GC, PC>(
+    verifier: &sp1_hypercube::MachineVerifier<GC, SP1SC<GC, PC::Air>>,
+    max_trace_size: usize,
+    num_workers: usize,
+    lazy_buffers: bool,
+    recompute_first_layer: bool,
+    drop_ldes: bool,
+    scope: TaskScope,
+) -> CudaShardProver<GC, PC>
+where
+    GC: IopCtx<F = SP1Field, EF = SP1ExtensionField>,
+    PC: CudaShardProverComponents<GC>,
+    PC::P: CudaTcsProver<GC>,
+    PC::Air: CudaTracegenAir<GC::F>
+        + for<'a> slop_air::Air<DagBuilder<'a>>
+        + ZerocheckAir<GC::F, GC::EF>
+        + std::fmt::Debug,
+{
     let machine = verifier.machine().clone();
 
     let log_stacking_height = verifier.log_stacking_height();
@@ -110,13 +158,11 @@ where
         all_interactions.insert(chip.name().to_string(), Arc::new(device_interactions));
     }
 
-    let mut trace_buffers = Vec::with_capacity(num_workers);
-    for _ in 0..num_workers {
-        let pinned_buffer = PinnedBuffer::<GC::F>::with_capacity(max_trace_size);
-        trace_buffers.push(pinned_buffer);
-    }
-
-    let trace_buffers = Arc::new(WorkerQueue::new(trace_buffers));
+    let trace_buffers = Arc::new(WorkerQueue::new(trace_buffers::<GC::F>(
+        max_trace_size,
+        num_workers,
+        lazy_buffers,
+    )));
     CudaShardProver::<GC, PC>::new(
         trace_buffers,
         max_log_row_count as u32,

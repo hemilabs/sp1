@@ -1,5 +1,6 @@
 mod builder;
 mod components;
+pub mod metal_tier;
 
 pub use builder::*;
 pub use components::*;

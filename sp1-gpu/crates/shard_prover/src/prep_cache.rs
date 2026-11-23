@@ -39,6 +39,10 @@ pub(crate) fn prep_cache_budget() -> u64 {
             // zkop-mix 9.86-9.90 -> 9.51-9.55 s, sha256-chain 34.66-35.12 -> 34.37-34.39 s;
             // a compressed 20M-step Fibonacci proof 29.3-29.7 -> 28.7-28.9 s.
             (Ok((_, total)), "sycl") if total >= 30 << 30 => 1024,
+            // Metal arm (docs/metal-port/PLAN.md H3): CUDA's rule, with `total` the Metal
+            // working-set budget (PLAN 2.2): 2048 MiB above 24 GiB (36 GB Macs and up), else 0.
+            // The caches are emptied under memory pressure, as on CUDA.
+            (Ok((_, total)), "metal") if total > 24 << 30 => 2048,
             _ => 0,
         };
         let mib = std::env::var("SP1_GPU_PREP_CACHE_MIB")

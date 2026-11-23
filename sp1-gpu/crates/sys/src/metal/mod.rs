@@ -5,11 +5,6 @@
 //! (see `build_metal.rs`) and its build record. The runtime modules (allocator, streams, launch,
 //! pipelines) are added here by the H1 items.
 
-// H1b: streams, events and host callbacks.
-pub mod event;
-pub mod status;
-pub mod stream;
-
 /// The kernel library (`sp1_gpu.metallib`): every `metal/kernels/**/*.metal` compiled with
 /// `-std=metal3.2 -O2 -mmacosx-version-min=<METAL_MACOS_MIN>` and linked.
 pub static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sp1_gpu.metallib"));
@@ -28,3 +23,25 @@ pub const METAL_MACOS_MIN: &str = env!("SP1_METAL_MACOS_MIN");
 pub fn buildinfo_value(key: &str) -> Option<&'static str> {
     METALLIB_BUILDINFO.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
 }
+
+// H1a: allocator, address map and working-set budget.
+pub mod addr;
+pub mod alloc;
+pub mod budget;
+
+// H1e: residency (queue-level residency set, heap fallback, debug pointer check).
+pub mod residency;
+
+// H1d: status values and the default stream, device info and the remaining runtime functions, the
+// PSO cache with its prewarm and offline archive loader, and the 7 non-getter entry points.
+pub mod entry;
+pub mod info;
+pub mod pso;
+pub mod status;
+
+// H2: the getter -> pipeline table.
+pub mod kernels;
+
+// H1b: streams, events and host callbacks (status values are H1d's `status`).
+pub mod event;
+pub mod stream;
