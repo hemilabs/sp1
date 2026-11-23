@@ -9,7 +9,9 @@
 //!
 //! `k` or `m` above 0 is a P0 (a nondeterministic or wrong kernel); the test then fails. The
 //! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels), `zerocheck`
-//! (I3a's `pad_adj` interpreters, a private register file in a loop) and `control`:
+//! (I3a's `pad_adj` interpreters, a private register file in a loop), `x1` (X1's Poseidon2
+//! KoalaBear-16 permutation and Merkle leaf/compress kernels, added by I1 for E-W1b-8: a 16-word
+//! private state in non-unrolled loops) and `control`:
 //! - `control race`: a kernel whose output depends on GPU scheduling (an atomic ticket per thread).
 //!   The driver must see k > 0 for it, or it could not see a nondeterministic kernel either; the
 //!   test fails if k = 0.
@@ -33,10 +35,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use build_metal::{MacosMin, MetalBuild, MetalToolchain};
-use metal::{Buffer, CommandQueue, Device, Library, MTLResourceOptions, MTLSize};
+use metal::{Buffer, CommandQueue, Device, Library, MTLResourceOptions, MTLResourceUsage, MTLSize};
 use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
+use slop_symmetric::{
+    CryptographicHasher, PaddingFreeSponge, Permutation, PseudoCompressionFunction,
+    TruncatedPermutation,
+};
 use sp1_gpu_sys::metal::{METALLIB, METAL_MACOS_MIN};
-use sp1_primitives::{SP1ExtensionField, SP1Field};
+use sp1_primitives::{poseidon2_init, SP1ExtensionField, SP1Field, SP1Perm};
 
 type F = SP1Field;
 type EF = SP1ExtensionField;
@@ -421,6 +427,205 @@ fn stress_fields() {
         must_be_exact("fields", kernel, &o);
     }
     report_memory("fields");
+}
+
+/// Dispatches `name` from `lib` with `params` as `constant P& p [[buffer(0)]]` (PLAN 3.3: device
+/// pointers inside are `gpuAddress`es, so every buffer they reach is made resident with
+/// `use_resource`) and a fault word at buffer 30, over `threads` threads in groups of `group`.
+/// The caller prepares (and poisons) the buffers; returns nothing.
+fn dispatch_params(
+    lib: &Library,
+    name: &str,
+    params: &[u8],
+    resident: &[&Buffer],
+    threads: usize,
+    group: usize,
+) {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    let fault = buffer(&[0u32]);
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, params.len() as u64, params.as_ptr().cast());
+    enc.set_buffer(30, Some(&fault), 0);
+    for b in resident {
+        enc.use_resource(b, MTLResourceUsage::Read | MTLResourceUsage::Write);
+    }
+    let groups = (threads as u64).div_ceil(group as u64).max(1);
+    enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(group as u64, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed.
+    let fw = unsafe { *(fault.contents() as *const u32) };
+    assert_eq!(fw, 0, "{name}: fault word {fw:#x}");
+}
+
+/// A buffer's words (shared storage; no command buffer in flight).
+fn words(b: &Buffer, n: usize) -> Vec<u32> {
+    // SAFETY: shared storage holding at least `n` words; the last command buffer completed.
+    unsafe { std::slice::from_raw_parts(b.contents() as *const u32, n) }.to_vec()
+}
+
+/// Overwrites the first `data.len()` words of `b` (shared storage, nothing in flight).
+fn write_words(b: &Buffer, data: &[u32]) {
+    // SAFETY: shared storage holding at least data.len() words; no command buffer uses it.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.contents() as *mut u32, data.len()) };
+}
+
+/// `MerkleTreeHasherRaw<SP1Field>` (merkle_tree/src/hasher.rs, 32 bytes): the KoalaBear kernels
+/// read none of it (X1 note); dangling pointers and the Montgomery one, as the Rust caller.
+fn kb_hasher_bytes() -> Vec<u8> {
+    let mut v = Vec::with_capacity(32);
+    for _ in 0..3 {
+        v.extend_from_slice(&8u64.to_le_bytes());
+    }
+    v.extend_from_slice(&word(F::one()).to_le_bytes());
+    v.extend_from_slice(&[0u8; 4]);
+    v
+}
+
+fn x1_perm() -> &'static SP1Perm {
+    static PERM: OnceLock<SP1Perm> = OnceLock::new();
+    PERM.get_or_init(poseidon2_init)
+}
+
+/// `x1`: X1's Poseidon2 KoalaBear-16 kernels (E-W1b-8: X1 ran 20x20 commits but no stress
+/// family, although its kernels keep a 16-word private state in non-unrolled loops, the R17
+/// shape). Cases: the test library's one-thread and quad permutations (`x1_permute`,
+/// `x1_permute_quad`, X1's conformance kernels) and the production library's leaf hash and
+/// one-thread-per-node layer compression (`leaf_hash_merkle_tree_koala_bear_16_kernel`,
+/// `compress_merkle_tree_koala_bear_16_kernel`, packed parameters as the runtime binds them).
+/// Every rep is compared with rep 0 and with Plonky3 (permutation, `PaddingFreeSponge`,
+/// `TruncatedPermutation`). Sizes follow `SP1_STRESS_N` (default 2^20 words: 2^16 states, a
+/// 33-column leaf matrix of 2^14 rows, a compression layer of 2^14 nodes).
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_x1() {
+    const WIDTH: usize = 16;
+    let g = gpu();
+    let n = elements();
+    let rinv = r_inv();
+    let mut rng = Rng(0x5831_5354);
+    let states = (n / WIDTH).max(1);
+    let input: Vec<u32> = (0..states * WIDTH).map(|_| rng.felt_word()).collect();
+    let cpu_perm: Vec<u32> = input
+        .chunks(WIDTH)
+        .flat_map(|st| {
+            let mut s: [F; WIDTH] = std::array::from_fn(|i| felt(st[i], rinv));
+            x1_perm().permute_mut(&mut s);
+            s.map(word)
+        })
+        .collect();
+    let bin = buffer(&input);
+    let out = buffer(&vec![0u32; states * WIDTH]);
+    let cnt = [states as u32];
+    let o = compare(
+        reps(),
+        || {
+            dispatch(
+                &g.tests,
+                "x1_permute",
+                &[&bin, &out],
+                Some(&cnt),
+                states,
+                &out,
+                states * WIDTH,
+            )
+        },
+        Some(&cpu_perm),
+    );
+    must_be_exact("x1", "x1_permute", &o);
+    let o = compare(
+        reps(),
+        || {
+            dispatch(
+                &g.tests,
+                "x1_permute_quad",
+                &[&bin, &out],
+                Some(&cnt),
+                4 * states,
+                &out,
+                states * WIDTH,
+            )
+        },
+        Some(&cpu_perm),
+    );
+    must_be_exact("x1", "x1_permute_quad", &o);
+
+    // Leaf hash: a column-major 33 x 2^h matrix (33 crosses the sponge rate of 8 four times).
+    let cols = 33usize;
+    let h = ((n / cols).max(2).ilog2() as usize).max(1);
+    let rows = 1usize << h;
+    let matrix: Vec<u32> = (0..cols * rows).map(|_| rng.felt_word()).collect();
+    let sponge = PaddingFreeSponge::<SP1Perm, WIDTH, 8, 8>::new(x1_perm().clone());
+    let leaves: Vec<u32> = (0..rows)
+        .flat_map(|r| {
+            sponge.hash_iter((0..cols).map(|c| felt(matrix[c * rows + r], rinv))).map(word)
+        })
+        .collect();
+    let nodes = 2 * rows - 1;
+    let bm = buffer(&matrix);
+    let digests = buffer(&vec![0u32; nodes * 8]);
+    let mut prm = kb_hasher_bytes();
+    for v in [bm.gpu_address(), digests.gpu_address(), cols as u64, h as u64] {
+        prm.extend_from_slice(&v.to_le_bytes());
+    }
+    let poison = vec![0xa5a5_a5a5u32; nodes * 8];
+    let o = compare(
+        reps(),
+        || {
+            write_words(&digests, &poison);
+            dispatch_params(
+                &g.kernels,
+                "leaf_hash_merkle_tree_koala_bear_16_kernel",
+                &prm,
+                &[&bm, &digests],
+                rows,
+                256,
+            );
+            words(&digests, nodes * 8)[(rows - 1) * 8..].to_vec()
+        },
+        Some(&leaves),
+    );
+    must_be_exact("x1", "leaf_hash_merkle_tree_koala_bear_16_kernel", &o);
+
+    // One layer of compression: the parents (layer h - 1) of the leaves above, one thread per
+    // node in blocks of 128 (FAST_COMPRESS_BLOCK), the children rewritten before every rep.
+    let compressor = TruncatedPermutation::<SP1Perm, 2, 8, WIDTH>::new(x1_perm().clone());
+    let digest = |i: usize| -> [F; 8] { std::array::from_fn(|k| felt(leaves[8 * i + k], rinv)) };
+    let parents = rows / 2;
+    let cpu_parents: Vec<u32> = (0..parents)
+        .flat_map(|j| compressor.compress([digest(2 * j), digest(2 * j + 1)]).map(word))
+        .collect();
+    let mut tree = vec![0xa5a5_a5a5u32; nodes * 8];
+    tree[(rows - 1) * 8..].copy_from_slice(&leaves);
+    let mut prm = kb_hasher_bytes();
+    for v in [digests.gpu_address(), (h - 1) as u64] {
+        prm.extend_from_slice(&v.to_le_bytes());
+    }
+    let o = compare(
+        reps(),
+        || {
+            write_words(&digests, &tree);
+            dispatch_params(
+                &g.kernels,
+                "compress_merkle_tree_koala_bear_16_kernel",
+                &prm,
+                &[&digests],
+                parents,
+                128,
+            );
+            words(&digests, nodes * 8)[(parents - 1) * 8..(2 * parents - 1) * 8].to_vec()
+        },
+        Some(&cpu_parents),
+    );
+    must_be_exact("x1", "compress_merkle_tree_koala_bear_16_kernel", &o);
+    report_memory("x1");
 }
 
 /// A short run of every family (3 reps, 2^16 elements) in the normal test suite, so the driver and
