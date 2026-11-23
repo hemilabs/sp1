@@ -310,9 +310,17 @@ where
             // Large layers (>= 128 nodes) get a launch each; the small top layers are batched into a
             // single launch below, since they all fit in one block. 512 threads per block on CUDA
             // (upstream's tuning, #2893); 128 on HIP, where `SP1_KERNEL` caps a block at 256.
+            // Metal arm (docs/metal-port/PLAN.md H3): CUDA's 512. The X1 compress kernel declares
+            // `[[max_total_threads_per_threadgroup(512)]]`; H1c's launch check rejects the launch,
+            // naming the kernel, if its pipeline allows fewer. One node per thread, so the block
+            // size changes only timing.
             let batch_threshold: usize = 7; // layers with < 2^7 = 128 nodes are batched
             let batch_start = height.min(batch_threshold);
-            let compress_block: u32 = if sp1_gpu_cudart::sys::is_hip_backend() { 128 } else { 512 };
+            let compress_block: u32 = match sp1_gpu_cudart::sys::BACKEND {
+                "hip" => 128,
+                "metal" => 512,
+                _ => 512,
+            };
             for k in (batch_start..height).rev() {
                 let block_dim: Dim3 = (compress_block, 1, 1).into();
                 let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();

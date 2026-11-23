@@ -63,7 +63,9 @@ pub mod tests {
     use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle, TestGC, TraceDenseData, TraceOffset};
 
     use super::primitives::evaluate_jagged_columns;
-    use super::prover::{compile_chips, upload_compiled_bytecode, zerocheck, CompiledChip};
+    use super::prover::{
+        compile_chips, upload_compiled_bytecode, zerocheck, CompiledChip, CompiledChunk,
+    };
     use sp1_gpu_air::ir::ChunkBudget;
 
     use core::{borrow::Borrow, mem::size_of};
@@ -1586,11 +1588,47 @@ pub mod tests {
     fn test_zerocheck_high_max_reg() {
         let mut chips: BTreeSet<Chip<Felt, _>> = BTreeSet::new();
         chips.insert(Chip::new(ZerocheckTestChip::HighMaxReg(ZerocheckHighMaxRegChip)));
+        // Metal arm (docs/metal-port/PLAN.md H3, E6): Metal has the MAX_REGS 32/64/128 tiers
+        // only (256-1024 are PAR4), so compiling this chip (max_reg 188) must fail loudly there.
+        if sp1_gpu_cudart::sys::BACKEND == "metal" {
+            let err =
+                std::panic::catch_unwind(|| compile_chips(&chips, ChunkBudget::recommended()))
+                    .expect_err("max_reg 188 must be refused on Metal");
+            let msg = err
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(msg.contains("max_reg=188") && msg.contains("at most 128"), "{msg}");
+            return;
+        }
         let machine_compiled = compile_chips(&chips, ChunkBudget::recommended());
         // Modest row count: per-row work is heavy (200 constraints × 64
         // cols of degree-2 polynomial evaluation), so a million rows
         // would be unnecessarily slow.
         run_zerocheck_and_verify(&chips, machine_compiled, &[1 << 16], &[], 16);
+    }
+
+    /// Every chip of the core RiscvAir machine compiles to chunks within Metal's MAX_REGS cap of
+    /// 128 (docs/metal-port/PLAN.md H3, E6: measured at most 94). Host-only: on Metal it is also
+    /// the run of `compile_chips`' Metal assert over the real machine.
+    #[test]
+    fn core_machine_chunks_fit_the_metal_register_tiers() {
+        let machine = sp1_core_machine::riscv::RiscvAir::<Felt>::machine();
+        let chips: BTreeSet<_> = machine.chips().iter().cloned().collect();
+        let compiled = compile_chips(&chips, ChunkBudget::recommended());
+        assert_eq!(compiled.len(), chips.len());
+        let max_reg = compiled
+            .iter()
+            .flat_map(|c| c.chunks.iter())
+            .filter_map(|c| match c {
+                CompiledChunk::Sequential(bc) => Some(bc.max_reg),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        println!("core RiscvAir: {} chips, max_reg {max_reg}", chips.len());
+        assert!(max_reg <= 128, "max_reg {max_reg}");
     }
 
     fn zerocheck_function_verify_with_sizes(input_size: Vec<u32>) {

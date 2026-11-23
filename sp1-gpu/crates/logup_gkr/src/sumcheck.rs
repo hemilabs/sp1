@@ -72,12 +72,20 @@ pub(crate) fn fill_grid(iters: usize, block: usize, old: usize) -> usize {
 /// 5060 Ti; without the cap, bench-fib core took 5.84 -> 5.53 s and compressed 10.34 -> 9.80 s (an
 /// RTX 5060 Ti was unchanged either way). Wave64 HIP (CDNA, the MI300X) keeps the cap it was
 /// measured with.
+/// Not on Metal either (docs/metal-port/PLAN.md H3): `cuda_sm_count` there is the GPU core count
+/// (32 on an M5 Max), so one 256-thread threadgroup per core is the RDNA case of too few threads
+/// per core to hide memory latency, not CUDA's one wave over 170 SMs. Unmeasured on Metal; the
+/// partial sums are exact field sums, so the grid changes only timing (W6 measures it with the
+/// A/B switch below).
 /// `SP1_GPU_REDUCE_BLOCKS_PER_SM=<n>` sets the blocks per SM, `0` removes the cap (A/B switch).
 fn fill_grid_one_wave(iters: usize, block: usize, old: usize) -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let cap = *CAP.get_or_init(|| {
         match std::env::var("SP1_GPU_REDUCE_BLOCKS_PER_SM").ok().and_then(|v| v.parse().ok()) {
             Some(0) => usize::MAX,
+            // Metal arm (docs/metal-port/PLAN.md H3, E-W0-7): uncapped, as on RDNA (see above);
+            // `sp1_hip_wave64` is not asked.
+            None if sp1_gpu_cudart::sys::BACKEND == "metal" => usize::MAX,
             // SAFETY: takes nothing and only reads the current device's attributes.
             None if sp1_gpu_cudart::sys::BACKEND == "hip"
                 && unsafe { sp1_gpu_cudart::sys::runtime::sp1_hip_wave64() } == 0 =>
