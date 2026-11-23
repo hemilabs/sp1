@@ -100,6 +100,16 @@
         uint sp1_lane [[thread_index_in_simdgroup]],                                              \
         uint sp1_simd_width [[threads_per_simdgroup]]
 
+/// SP1_KERNEL_INDEX_ARGS without the SIMD lane and width (`threadIdx`, `blockIdx`, `blockDim`,
+/// `gridDim`, `sp1_thread_rank`), for kernels that do not depend on the SIMD-group (added by K1).
+/// The G-IR audit (metal_audit.py) requires `simd32` for any kernel whose IR keeps a SIMD-group
+/// argument, which an unoptimised (-O0) build does even when the kernel never reads it.
+#define SP1_GRID_INDEX_ARGS                                                                       \
+    uint3 threadIdx [[thread_position_in_threadgroup]],                                           \
+        uint3 blockIdx [[threadgroup_position_in_grid]],                                          \
+        uint3 blockDim [[threads_per_threadgroup]], uint3 gridDim [[threadgroups_per_grid]],      \
+        uint sp1_thread_rank [[thread_index_in_threadgroup]]
+
 /// The buffer index of the fault word. The runtime binds the launch's fault word there on every
 /// dispatch (H1c); kernels that never fault leave the parameter out.
 #define SP1_FAULT_BUFFER_INDEX 30
