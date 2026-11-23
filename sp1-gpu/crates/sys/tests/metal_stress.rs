@@ -8,7 +8,8 @@
 //! ```
 //!
 //! `k` or `m` above 0 is a P0 (a nondeterministic or wrong kernel); the test then fails. The
-//! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels) and `control`:
+//! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels), `zerocheck`
+//! (I3a's `pad_adj` interpreters, a private register file in a loop) and `control`:
 //! - `control race`: a kernel whose output depends on GPU scheduling (an atomic ticket per thread).
 //!   The driver must see k > 0 for it, or it could not see a nondeterministic kernel either; the
 //!   test fails if k = 0.
@@ -464,4 +465,193 @@ fn stress_quick() {
         Some(&cpu),
     );
     must_be_exact("quick", "sp1_h0_smoke", &o);
+}
+
+// ---- zerocheck (I3a): the pad_adj bytecode interpreters ----
+
+/// The `pad_adj` tiers of `zerocheck_aux.metal`: a runtime-indexed private register file
+/// (`felt_t regs[MAX_REGS]`) in the interpreter loop, the R17 shape.
+const PAD_ADJ_TIERS: [(u32, &str); 6] = [
+    (32, "zerocheck_pad_adj_32_kernel"),
+    (64, "zerocheck_pad_adj_64_kernel"),
+    (128, "zerocheck_pad_adj_128_kernel"),
+    (256, "zerocheck_pad_adj_256_kernel"),
+    (512, "zerocheck_pad_adj_512_kernel"),
+    (1024, "zerocheck_pad_adj_1024_kernel"),
+];
+
+/// Random chunks for one tier: the device `ChunkStatic` table (13 words each, `ChunkStaticC`), the
+/// buffers it points into, and the CPU result words (4 per chunk).
+struct PadAdjInputs {
+    statics: Buffer,
+    buffers: Vec<Buffer>,
+    public_values: Buffer,
+    alphas: Buffer,
+    cpu: Vec<u32>,
+}
+
+fn pad_adj_inputs(n_chunks: usize, n_instrs: usize, max_reg: u32, seed: u64) -> PadAdjInputs {
+    let rinv = r_inv();
+    let mut rng = Rng(seed);
+    let consts: Vec<u32> = (0..64).map(|_| rng.felt_word()).collect();
+    let pv: Vec<u32> = (0..16).map(|_| rng.felt_word()).collect();
+    let publics: Vec<u32> = (0..16).map(|_| (rng.next() % 16) as u32).collect();
+    let alphas: Vec<u32> = (0..4 * 128).map(|_| rng.felt_word()).collect();
+    let (mut instrs, mut pos, mut alpha_idx) = (Vec::new(), Vec::new(), Vec::new());
+    let mut chunks = Vec::new();
+    let mut cpu = Vec::with_capacity(4 * n_chunks);
+    for _ in 0..n_chunks {
+        let (i0, a0) = (instrs.len(), pos.len());
+        let offset = (rng.next() % 64) as u32;
+        let mut regs = vec![F::zero(); max_reg as usize];
+        let mut written: Vec<u32> = Vec::new();
+        let mut acc = EF::zero();
+        for i in 0..n_instrs {
+            let op = if written.len() < 2 { rng.next() % 3 } else { rng.next() % 8 } as u32;
+            let reg = |rng: &mut Rng| written[(rng.next() % written.len() as u64) as usize];
+            let (a, b) = match op {
+                0 => (0, 0),
+                1 => ((rng.next() % 64) as u32, 0),
+                2 => ((rng.next() % 16) as u32, 0),
+                6 => (reg(&mut rng), 0),
+                7 => (reg(&mut rng), (rng.next() % 64) as u32),
+                _ => (reg(&mut rng), reg(&mut rng)),
+            };
+            let out = (rng.next() % u64::from(max_reg)) as u32;
+            let (ra, rb) = (regs[(a % max_reg) as usize], regs[(b % max_reg) as usize]);
+            let x = match op {
+                0 => F::zero(),
+                1 => felt(consts[a as usize], rinv),
+                2 => felt(pv[publics[a as usize] as usize], rinv),
+                3 => ra + rb,
+                4 => ra - rb,
+                5 => ra * rb,
+                6 => F::zero() - ra,
+                _ => ra * felt(consts[b as usize], rinv),
+            };
+            regs[out as usize] = x;
+            if !written.contains(&out) {
+                written.push(out);
+            }
+            instrs.push(
+                u64::from(op)
+                    | (rng.next() % 8) << 8
+                    | u64::from(out) << 16
+                    | u64::from(a) << 32
+                    | u64::from(b) << 48,
+            );
+            for _ in 0..[0, 0, 1, 2][(rng.next() % 4) as usize] {
+                let k = (rng.next() % 64) as u32;
+                pos.push(i as u16);
+                alpha_idx.push(k);
+                let o = 4 * (offset + k) as usize;
+                acc += ext(&alphas[o..o + 4], rinv) * x;
+            }
+        }
+        cpu.extend(ext_words(acc));
+        chunks.push((i0, a0, instrs.len() - i0, pos.len() - a0, offset));
+    }
+    let (bi, bc, bp) = (buffer(&instrs), buffer(&consts), buffer(&publics));
+    let (bpos, bal) = (buffer(&pos), buffer(&alpha_idx));
+    let mut statics = Vec::with_capacity(13 * n_chunks);
+    for (c, &(i0, a0, ni, na, offset)) in chunks.iter().enumerate() {
+        statics.extend([
+            bi.gpu_address() + 8 * i0 as u64,
+            0,
+            bc.gpu_address(),
+            bp.gpu_address(),
+            bpos.gpu_address() + 2 * a0 as u64,
+            bal.gpu_address() + 4 * a0 as u64,
+            ni as u64 | (na as u64) << 32,
+            c as u64,
+            u64::from(offset) << 32,
+            0,
+            0,
+            0,
+            0,
+        ]);
+    }
+    PadAdjInputs {
+        statics: buffer(&statics),
+        buffers: vec![bi, bc, bp, bpos, bal],
+        public_values: buffer(&pv),
+        alphas: buffer(&alphas),
+        cpu,
+    }
+}
+
+/// Dispatches a `pad_adj` tier the way the runtime does: the parameters (`PadAdjParams`, device
+/// pointers as gpuAddress) by `set_bytes` at buffer 0, the fault word at buffer 30, and every
+/// buffer reached through a pointer made resident with `use_resource`. Returns the output words;
+/// asserts the fault word is 0.
+fn dispatch_pad_adj(
+    lib: &Library,
+    name: &str,
+    inp: &PadAdjInputs,
+    n: usize,
+    out: &Buffer,
+) -> Vec<u32> {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    // SAFETY: shared storage, no command buffer uses `out` at this point.
+    unsafe { std::ptr::write_bytes(out.contents() as *mut u32, 0xa5, 4 * n) };
+    let fault = buffer(&[0u32; 4]);
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let params: [u64; 5] = [
+        inp.statics.gpu_address(),
+        n as u64,
+        inp.public_values.gpu_address(),
+        inp.alphas.gpu_address(),
+        out.gpu_address(),
+    ];
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, std::mem::size_of_val(&params) as u64, params.as_ptr().cast());
+    enc.set_buffer(30, Some(&fault), 0);
+    let read = metal::MTLResourceUsage::Read;
+    for b in inp.buffers.iter().chain([&inp.statics, &inp.public_values, &inp.alphas]) {
+        enc.use_resource(b, read);
+    }
+    enc.use_resource(out, metal::MTLResourceUsage::Write);
+    enc.dispatch_thread_groups(MTLSize::new(n.div_ceil(64) as u64, 1, 1), MTLSize::new(64, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed.
+    let word = unsafe { *(fault.contents() as *const u32) };
+    assert_eq!(word, 0, "{name}: fault word {word:#x}");
+    // SAFETY: `out` holds 4 n words.
+    unsafe { std::slice::from_raw_parts(out.contents() as *const u32, 4 * n) }.to_vec()
+}
+
+fn zerocheck_family(n_chunks: usize, n_instrs: usize, reps: usize, family: &str) {
+    let g = gpu();
+    let out = buffer(&vec![0u32; 4 * n_chunks]);
+    for (i, (max_reg, kernel)) in PAD_ADJ_TIERS.into_iter().enumerate() {
+        let inp = pad_adj_inputs(n_chunks, n_instrs, max_reg, 0x13a0 + i as u64);
+        let o = compare(
+            reps,
+            || dispatch_pad_adj(&g.kernels, kernel, &inp, n_chunks, &out),
+            Some(&inp.cpu),
+        );
+        must_be_exact(family, kernel, &o);
+    }
+}
+
+/// `zerocheck`: every `pad_adj` tier on `SP1_STRESS_N / 256` chunks of 256 instructions with
+/// registers across the whole tier, against the CPU.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_zerocheck() {
+    zerocheck_family((elements() / 256).max(1), 256, reps(), "zerocheck");
+    report_memory("zerocheck");
+}
+
+/// A short run of the `zerocheck` family (3 reps, 256 chunks) in the normal test suite.
+#[test]
+fn stress_zerocheck_quick() {
+    zerocheck_family(256, 256, 3, "quick-zerocheck");
 }
