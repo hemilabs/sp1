@@ -9,7 +9,8 @@
 //!
 //! `k` or `m` above 0 is a P0 (a nondeterministic or wrong kernel); the test then fails. The
 //! families are `smoke` (H0's library kernel), `fields` (F1's conformance kernels), `zerocheck`
-//! (I3a's `pad_adj` interpreters, a private register file in a loop), `x1` (X1's Poseidon2
+//! (I3a's `pad_adj` interpreters, a private register file in a loop), `zerocheck_seq` (I3b's
+//! zerocheck interpreter kernels, the same shape inside row and node loops), `x1` (X1's Poseidon2
 //! KoalaBear-16 permutation and Merkle leaf/compress kernels, added by I1 for E-W1b-8: a 16-word
 //! private state in non-unrolled loops) and `control`:
 //! - `control race`: a kernel whose output depends on GPU scheduling (an atomic ticket per thread).
@@ -859,4 +860,156 @@ fn stress_zerocheck() {
 #[test]
 fn stress_zerocheck_quick() {
     zerocheck_family(256, 256, 3, "quick-zerocheck");
+}
+
+// ---- zerocheck_seq (I3b): the zerocheck DAG-bytecode interpreters ----
+
+#[path = "support/zc_seq.rs"]
+mod zc_seq;
+
+/// The interpreter kernels of `zerocheck_seq.metal`: (name, max_reg, ext trace, bivariate). A
+/// runtime-indexed private register file (`K regs[MAX_REGS]`) in the interpreter loop, inside the
+/// row loop (and the node loop of the bivariate kernel): the R17 shape.
+const ZC_SEQ_KERNELS: [(&str, u16, bool, bool); 9] = [
+    ("zerocheck_fused_sequential_kb_32_kernel", 32, false, false),
+    ("zerocheck_fused_sequential_kb_64_kernel", 64, false, false),
+    ("zerocheck_fused_sequential_kb_128_kernel", 128, false, false),
+    ("zerocheck_fused_sequential_ext_32_kernel", 32, true, false),
+    ("zerocheck_fused_sequential_ext_64_kernel", 64, true, false),
+    ("zerocheck_fused_sequential_ext_128_kernel", 128, true, false),
+    ("zerocheck_fused_sequential_bivariate_kb_32_kernel", 32, false, true),
+    ("zerocheck_fused_sequential_bivariate_kb_64_kernel", 64, false, true),
+    ("zerocheck_fused_sequential_bivariate_kb_128_kernel", 128, false, true),
+];
+
+/// One case on the device: every buffer, the parameter words and the CPU result words.
+struct ZcSeqInputs {
+    buffers: Vec<Buffer>,
+    params: Vec<u64>,
+    n_out: usize,
+    grid: usize,
+    cpu: Vec<u32>,
+}
+
+/// The raw words of field values (the device representation is the Plonky3 one: Montgomery).
+fn raw_words<T: Copy>(v: &[T]) -> Vec<u32> {
+    let n = std::mem::size_of_val(v) / 4;
+    // SAFETY: field elements are plain u32 words.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u32>(), n) }.to_vec()
+}
+
+fn zc_seq_inputs(scale: usize, max_reg: u16, ext: bool, bivariate: bool, seed: u64) -> ZcSeqInputs {
+    let mut rng = zc_seq::Rng(seed);
+    let s = scale as u32;
+    let chips: Vec<zc_seq::ChipShape> =
+        vec![(16, 4, 1024 * s), (40, 0, 256 * s), (3, 2, 66), (1, 0, 2), (0, 6, 30)];
+    let shape = zc_seq::CaseShape {
+        ext,
+        bivariate,
+        chips: &chips,
+        chunks_per_chip: 2,
+        n_instrs: 256,
+        max_reg,
+        // The Rust launcher's tiles: 256 threads x 4 rows (univariate) or x 1 quadruple.
+        tile: if bivariate { 256 } else { 1024 },
+        rest_point_dim: if bivariate { 8 + scale.ilog2() } else { 9 + scale.ilog2() },
+    };
+    let c = zc_seq::Case::random(&mut rng, &shape);
+    let cpu = if bivariate { c.bivariate_model() } else { c.univariate_model() };
+    let flat = zc_seq::Flat::new(&c.chunks);
+    let tables = [
+        buffer(&flat.instrs),
+        buffer(&flat.leaves),
+        buffer(&flat.consts),
+        buffer(&flat.publics),
+        buffer(&flat.assert_pos),
+        buffer(&flat.assert_alphas),
+    ];
+    let statics =
+        buffer(&flat.statics(&c.chunks, [0, 1, 2, 3, 4, 5].map(|i| tables[i].gpu_address())));
+    let trace = if ext { buffer(&c.trace_ext) } else { buffer(&c.trace_felt) };
+    let rest = [
+        buffer(&c.dispatch),
+        statics,
+        buffer(&c.layouts),
+        trace,
+        buffer(&c.public_values),
+        buffer(&c.alphas),
+        buffer(&c.lagrange),
+        buffer(&c.lambda),
+        buffer(&c.gkr_powers),
+    ];
+    // FusedSeqParams / FusedBivParams: the pointers in order, then rest_point_dim (a u32 in an
+    // 8-byte slot), then the output (appended by the dispatcher).
+    let n_ptrs = if bivariate { 8 } else { 9 };
+    let mut params: Vec<u64> = rest[..n_ptrs].iter().map(|b| b.gpu_address()).collect();
+    params.push(u64::from(c.rest_point_dim));
+    let grid = if bivariate { c.dispatch.len() } else { 3 * c.dispatch.len() };
+    let mut buffers: Vec<Buffer> = tables.into_iter().collect();
+    buffers.extend(rest);
+    ZcSeqInputs { buffers, params, n_out: cpu.len(), grid, cpu: raw_words(&cpu) }
+}
+
+/// Dispatches an interpreter kernel the way the runtime does: parameters by `set_bytes` at buffer
+/// 0, the fault word at buffer 30, one extension element of dynamic threadgroup memory per
+/// SIMD-group, `use_resource` for every buffer reached through a pointer, block 256. Returns the
+/// output words; asserts the fault word is 0.
+fn dispatch_zc_seq(lib: &Library, name: &str, inp: &ZcSeqInputs, out: &Buffer) -> Vec<u32> {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    assert!(pso.max_total_threads_per_threadgroup() >= 256, "{name}: max threads below 256");
+    let words = 4 * inp.n_out;
+    // SAFETY: shared storage, no command buffer uses `out` at this point.
+    unsafe { std::ptr::write_bytes(out.contents() as *mut u32, 0xa5, words) };
+    let fault = buffer(&[0u32; 4]);
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let mut params = inp.params.clone();
+    params.push(out.gpu_address());
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, std::mem::size_of_val(params.as_slice()) as u64, params.as_ptr().cast());
+    enc.set_buffer(30, Some(&fault), 0);
+    enc.set_threadgroup_memory_length(0, 8 * 16);
+    for b in &inp.buffers {
+        enc.use_resource(b, metal::MTLResourceUsage::Read);
+    }
+    enc.use_resource(out, metal::MTLResourceUsage::Write);
+    enc.dispatch_thread_groups(MTLSize::new(inp.grid as u64, 1, 1), MTLSize::new(256, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+    // SAFETY: the command buffer completed.
+    let word = unsafe { *(fault.contents() as *const u32) };
+    assert_eq!(word, 0, "{name}: fault word {word:#x}");
+    // SAFETY: `out` holds `words` words.
+    unsafe { std::slice::from_raw_parts(out.contents() as *const u32, words) }.to_vec()
+}
+
+fn zc_seq_family(scale: usize, reps: usize, family: &str) {
+    let g = gpu();
+    for (i, (kernel, max_reg, ext, bivariate)) in ZC_SEQ_KERNELS.into_iter().enumerate() {
+        let inp = zc_seq_inputs(scale, max_reg, ext, bivariate, 0x13b0_5000 + i as u64);
+        let out = buffer(&vec![0u32; 4 * inp.n_out]);
+        let o = compare(reps, || dispatch_zc_seq(&g.kernels, kernel, &inp, &out), Some(&inp.cpu));
+        must_be_exact(family, kernel, &o);
+    }
+}
+
+/// `zerocheck_seq`: every interpreter kernel (3 tiers x kb/ext univariate, 3 tiers bivariate) on
+/// five chips (the tallest `SP1_STRESS_N / 1024` rows, at least 1,024) with 256-instruction
+/// chunks whose registers span the tier, forwarding flags and skipped stores, against the CPU.
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_zerocheck_seq() {
+    zc_seq_family((elements() / (1 << 20)).max(1).next_power_of_two(), reps(), "zerocheck_seq");
+    report_memory("zerocheck_seq");
+}
+
+/// A short run of the `zerocheck_seq` family (3 reps) in the normal test suite.
+#[test]
+fn stress_zerocheck_seq_quick() {
+    zc_seq_family(1, 3, "quick-zerocheck_seq");
 }

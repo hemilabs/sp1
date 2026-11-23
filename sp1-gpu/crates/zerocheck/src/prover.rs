@@ -3050,21 +3050,44 @@ fn launch_chunk_into<K: Field>(
 fn bivariate_nodes_per_pass() -> u32 {
     static G: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *G.get_or_init(|| {
-        std::env::var("SP1_GPU_ZEROCHECK_BIV_G")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|g| [1, 2, 4, 12].contains(g))
-            // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
-            // keccak / recursion shards (kr/zerocheck harness).
-            .unwrap_or(bivariate_nodes_per_pass_default(sp1_gpu_cudart::sys::BACKEND))
+        // Metal arm (docs/metal-port/PLAN.md H3, I3b): `bivariate_nodes_per_pass_for` keeps G = 1.
+        let backend = sp1_gpu_cudart::sys::BACKEND;
+        let requested = std::env::var("SP1_GPU_ZEROCHECK_BIV_G").ok().and_then(|v| v.parse().ok());
+        bivariate_nodes_per_pass_for(backend, requested)
     })
+}
+
+/// [`bivariate_nodes_per_pass`] on `backend` with `SP1_GPU_ZEROCHECK_BIV_G` parsed as
+/// `requested`.
+fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
+    let default = bivariate_nodes_per_pass_default(backend);
+    let g = requested
+        .filter(|g| [1, 2, 4, 12].contains(g))
+        // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
+        // keccak / recursion shards (kr/zerocheck harness).
+        .unwrap_or(default);
+    // Metal arm (docs/metal-port/PLAN.md H3, I3b; E-W1-12): Metal has only the scalar tiered
+    // bivariate kernels (G = 1); the node-vectorised `_bivariate_vec{2,4,12}` kernels are not
+    // ported (PAR4), so any other G would launch an unported kernel. The override is ignored.
+    if backend == "metal" && g != 1 {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "SP1_GPU_ZEROCHECK_BIV_G={g} ignored: Metal has only the scalar bivariate \
+                 zerocheck kernels (docs/metal-port/PLAN.md PAR4)"
+            )
+        });
+        return default;
+    }
+    g
 }
 
 /// The default of [`bivariate_nodes_per_pass`] on `backend`: 4 (CUDA, HIP, SYCL).
 fn bivariate_nodes_per_pass_default(backend: &str) -> u32 {
     match backend {
         // Metal arm (docs/metal-port/PLAN.md H3, I3b): 1, the generic tiered bivariate kernels
-        // (32/64/128). I3b ports `vec4` only if it measures faster on Metal; then this becomes 4.
+        // (32/64/128). I3b did not port `vec4`; whether to port and measure it (and then make this
+        // 4) is handed to I3d/W6 (docs/metal-port/notes/I3b.md, PAR4).
         "metal" => 1,
         _ => 4,
     }
@@ -3770,6 +3793,10 @@ where
     A: ZerocheckAir<Felt, Ext>,
     C: FieldChallenger<Felt>,
 {
+    // The SP1_METAL_PROFILE stage of zerocheck (E-W1b-6; I3b): host waits, readbacks and launches
+    // from here to the next stage are counted as "zerocheck".
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage("zerocheck");
     // Download `trace_mle.column_heights` once for the per-column demux at
     // the bottom of this function. This is the shard's input height vector
     // — set at trace construction and not mutated through the rounds.
@@ -4353,6 +4380,19 @@ mod tests {
         assert!(!uniform_kernels_available_for("metal"));
         assert_eq!(backend_max_fused_regs("metal"), Some(128));
         assert_eq!(bivariate_nodes_per_pass_default("metal"), 1);
+
+        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on CUDA, HIP and SYCL; on Metal only
+        // G = 1 exists, so every other request falls back to it.
+        for backend in ["cuda", "hip", "sycl"] {
+            assert_eq!(bivariate_nodes_per_pass_for(backend, None), 4);
+            for g in [1, 2, 4, 12] {
+                assert_eq!(bivariate_nodes_per_pass_for(backend, Some(g)), g);
+            }
+            assert_eq!(bivariate_nodes_per_pass_for(backend, Some(3)), 4);
+        }
+        for g in [None, Some(1), Some(2), Some(3), Some(4), Some(12)] {
+            assert_eq!(bivariate_nodes_per_pass_for("metal", g), 1, "{g:?}");
+        }
 
         assert!(coop_code_in_lds_for("cuda"));
         assert!(coop_code_in_lds_for("sycl"));
