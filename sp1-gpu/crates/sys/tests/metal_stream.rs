@@ -1,9 +1,10 @@
 //! H1b: streams, events and host callbacks on Metal (PLAN section 6 W1, section 3.1).
 //!
 //! Run under `gpu-run --light` (each test allocates at most a few MiB of shared buffers). The
-//! `#[ignore]` test `measure_queue_modes` takes the shared-queue vs queue-per-stream measurement;
-//! run it with `--ignored --nocapture --test-threads=1` on a quiet machine. Failures are
-//! sticky for the whole process, so the tests that inject them live in `metal_stream_fault.rs`.
+//! `#[ignore]` tests `measure_stream_patterns` and `measure_command_buffer_boundaries` take the
+//! H1b note's measurements; run them with `--ignored --nocapture --test-threads=1` on a quiet
+//! machine. Failures are sticky for the whole process, so the tests that inject them live in
+//! `metal_stream_fault.rs`.
 #![cfg(all(target_os = "macos", metal_backend))]
 
 mod metal_stream_common;
@@ -18,7 +19,7 @@ use metal_stream_common::*;
 use sp1_gpu_sys::metal::event::Event;
 use sp1_gpu_sys::metal::status::{self, NOT_READY, SUCCESS};
 use sp1_gpu_sys::metal::stream::{
-    into_handle, stream_from_handle, QueueMode, Stream, StreamConfig, QUEUE_MODE_ENV,
+    into_handle, stream_from_handle, Stream, StreamConfig, MAX_IN_FLIGHT,
 };
 use sp1_gpu_sys::runtime::{
     cuda_event_create, cuda_event_create_timing, cuda_event_destroy, cuda_event_elapsed_time,
@@ -35,11 +36,9 @@ fn ok(e: CudaRustError) {
     assert!(e == SUCCESS, "expected success, got {:?}", status::message(e));
 }
 
-fn config(queue: QueueMode) -> StreamConfig {
-    StreamConfig { queue, order_command_buffers: true, fence_encoders: true }
+fn config() -> StreamConfig {
+    StreamConfig { order_command_buffers: true, fence_encoders: true }
 }
-
-const MODES: [QueueMode; 2] = [QueueMode::PerStream, QueueMode::Shared];
 
 fn new_stream() -> CudaStreamHandle {
     let mut s = CudaStreamHandle(std::ptr::null_mut());
@@ -62,11 +61,8 @@ fn new_event(timing: bool) -> CudaEventHandle {
 }
 
 #[test]
-fn default_config_is_per_stream_and_ordered() {
-    // The tests run without SP1_METAL_STREAM_QUEUES; the H1b note records the choice.
-    if std::env::var(QUEUE_MODE_ENV).is_err() {
-        assert_eq!(StreamConfig::default(), config(QueueMode::PerStream));
-    }
+fn default_config_is_ordered() {
+    assert_eq!(StreamConfig::default(), config());
 }
 
 #[test]
@@ -152,9 +148,7 @@ fn stale_reads_across_command_buffers(cfg: StreamConfig, rounds: u32) -> usize {
 
 #[test]
 fn stream_order_across_command_buffers() {
-    for mode in MODES {
-        assert_eq!(stale_reads_across_command_buffers(config(mode), 30), 0, "{mode:?}");
-    }
+    assert_eq!(stale_reads_across_command_buffers(config(), 30), 0);
 }
 
 /// Writer (compute), blit copy, reader (compute) in one command buffer; returns the stale reads.
@@ -174,26 +168,22 @@ fn stale_reads_across_encoders(cfg: StreamConfig, rounds: u32) -> usize {
 
 #[test]
 fn stream_order_across_encoders() {
-    for mode in MODES {
-        assert_eq!(stale_reads_across_encoders(config(mode), 30), 0, "{mode:?}");
-    }
+    assert_eq!(stale_reads_across_encoders(config(), 30), 0);
 }
 
 /// The two probes with the explicit ordering switched off: how Metal behaves on its own with
 /// untracked buffers (informational; the H1b note records the counts).
 #[test]
 fn probe_order_without_explicit_sync() {
-    let off = |queue| StreamConfig { queue, order_command_buffers: false, fence_encoders: false };
-    for mode in MODES {
-        let cbs = stale_reads_across_command_buffers(off(mode), 30);
-        let encs = stale_reads_across_encoders(off(mode), 30);
-        eprintln!("probe {mode:?} without explicit order: {cbs} stale reads across command buffers, {encs} across encoders (30 rounds x {N})");
-    }
+    let off = StreamConfig { order_command_buffers: false, fence_encoders: false };
+    let cbs = stale_reads_across_command_buffers(off, 30);
+    let encs = stale_reads_across_encoders(off, 30);
+    eprintln!("probe without explicit order: {cbs} stale reads across command buffers, {encs} across encoders (30 rounds x {N})");
 }
 
 /// Writer on `a_stream`, event, reader on `b_stream`; returns the stale reads.
-fn stale_reads_across_streams(mode: QueueMode, rounds: u32, wait: bool) -> usize {
-    let (sa, sb) = (Stream::new(config(mode)), Stream::new(config(mode)));
+fn stale_reads_across_streams(rounds: u32, wait: bool) -> usize {
+    let (sa, sb) = (Stream::new(config()), Stream::new(config()));
     let (a, b) = (buffer(N as usize, 0), buffer(N as usize, 0));
     let e = Event::new(false);
     let mut bad = 0;
@@ -213,42 +203,35 @@ fn stale_reads_across_streams(mode: QueueMode, rounds: u32, wait: bool) -> usize
 
 #[test]
 fn cross_stream_event_ordering() {
-    for mode in MODES {
-        assert_eq!(stale_reads_across_streams(mode, 30, true), 0, "{mode:?}");
-    }
+    assert_eq!(stale_reads_across_streams(30, true), 0);
 }
 
 #[test]
 fn probe_cross_stream_without_wait() {
     // Positive control: without the event wait, the reader on the other stream can overtake the
     // writer. Informational (it shows that the ordering test can fail), not asserted.
-    for mode in MODES {
-        let bad = stale_reads_across_streams(mode, 30, false);
-        eprintln!("control {mode:?}: {bad} stale reads without the event wait (30 rounds x {N})");
-    }
+    let bad = stale_reads_across_streams(30, false);
+    eprintln!("control: {bad} stale reads without the event wait (30 rounds x {N})");
 }
 
 /// The shape of `TaskScope`'s H2D path (`cuda/src/task.rs:544-614`): main records, aux waits,
 /// aux copies, aux records, main waits and consumes; repeated with fresh values.
 #[test]
 fn task_shape_main_aux_round_trip() {
-    for mode in MODES {
-        let (main, aux) = (Stream::new(config(mode)), Stream::new(config(mode)));
-        let (src, staged, out) =
-            (buffer(N as usize, 0), buffer(N as usize, 0), buffer(N as usize, 0));
-        let (alloc_done, copy_done) = (Event::new(false), Event::new(false));
-        for r in 1..=20u32 {
-            // "alloc" on main: a slow kernel fills `src`.
-            launch(&main, &kernels().slow_write, slow(&src, N, ITERS, r), &[&src]);
-            alloc_done.record(&main).must();
-            alloc_done.make_wait(&aux).must();
-            aux.encode_blit(|enc| enc.copy_from_buffer(&src, 0, &staged, 0, src.length())).must();
-            copy_done.record(&aux).must();
-            copy_done.make_wait(&main).must();
-            launch(&main, &kernels().copy, copy(&staged, &out, N), &[&staged, &out]);
-            main.synchronize().must();
-            assert_eq!(mismatches(&out, N as usize, r), 0, "{mode:?} round {r}");
-        }
+    let (main, aux) = (Stream::new(config()), Stream::new(config()));
+    let (src, staged, out) = (buffer(N as usize, 0), buffer(N as usize, 0), buffer(N as usize, 0));
+    let (alloc_done, copy_done) = (Event::new(false), Event::new(false));
+    for r in 1..=20u32 {
+        // "alloc" on main: a slow kernel fills `src`.
+        launch(&main, &kernels().slow_write, slow(&src, N, ITERS, r), &[&src]);
+        alloc_done.record(&main).must();
+        alloc_done.make_wait(&aux).must();
+        aux.encode_blit(|enc| enc.copy_from_buffer(&src, 0, &staged, 0, src.length())).must();
+        copy_done.record(&aux).must();
+        copy_done.make_wait(&main).must();
+        launch(&main, &kernels().copy, copy(&staged, &out, N), &[&staged, &out]);
+        main.synchronize().must();
+        assert_eq!(mismatches(&out, N as usize, r), 0, "round {r}");
     }
 }
 
@@ -312,27 +295,23 @@ unsafe extern "C" fn record_callback(data: *mut c_void) {
 
 #[test]
 fn host_callbacks_run_in_order_after_the_work_and_gate_later_work() {
-    for mode in MODES {
-        let s = Stream::new(config(mode));
-        let (a, out) = (buffer(N as usize, 0), buffer(N as usize, 0));
-        let log = Arc::new(CallbackLog {
-            seen: Mutex::new(Vec::new()),
-            host_value: buffer(N as usize, 0),
-        });
-        const ROUNDS: u32 = 40;
-        for r in 1..=ROUNDS {
-            launch(&s, &kernels().slow_write, slow(&a, N, ITERS / 4, r), &[&a]);
-            let arg = Box::new(CallbackArg { log: Arc::clone(&log), index: r, a: a.clone() });
-            s.launch_host_function(record_callback, Box::into_raw(arg) as *mut c_void).must();
-            // Reads what the callback wrote; it must not start before the callback returned.
-            launch(&s, &kernels().copy, copy(&log.host_value, &out, N), &[&log.host_value, &out]);
-            s.synchronize().must();
-            assert_eq!(mismatches(&out, N as usize, 1000 + r), 0, "{mode:?} round {r}");
-        }
-        let seen = log.seen.lock().unwrap().clone();
-        let want: Vec<(u32, u32)> = (1..=ROUNDS).map(|r| (r, r)).collect();
-        assert_eq!(seen, want, "{mode:?}");
+    let s = Stream::new(config());
+    let (a, out) = (buffer(N as usize, 0), buffer(N as usize, 0));
+    let log =
+        Arc::new(CallbackLog { seen: Mutex::new(Vec::new()), host_value: buffer(N as usize, 0) });
+    const ROUNDS: u32 = 40;
+    for r in 1..=ROUNDS {
+        launch(&s, &kernels().slow_write, slow(&a, N, ITERS / 4, r), &[&a]);
+        let arg = Box::new(CallbackArg { log: Arc::clone(&log), index: r, a: a.clone() });
+        s.launch_host_function(record_callback, Box::into_raw(arg) as *mut c_void).must();
+        // Reads what the callback wrote; it must not start before the callback returned.
+        launch(&s, &kernels().copy, copy(&log.host_value, &out, N), &[&log.host_value, &out]);
+        s.synchronize().must();
+        assert_eq!(mismatches(&out, N as usize, 1000 + r), 0, "round {r}");
     }
+    let seen = log.seen.lock().unwrap().clone();
+    let want: Vec<(u32, u32)> = (1..=ROUNDS).map(|r| (r, r)).collect();
+    assert_eq!(seen, want);
 }
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -441,49 +420,180 @@ unsafe extern "C" fn locking_callback(_: *mut c_void) {
 /// reviewer's probe `review_spec_deadlock.rs`).
 #[test]
 fn query_under_the_callbacks_lock_while_enqueuing_far_ahead() {
-    for mode in MODES {
-        let s = Stream::new(config(mode));
-        let guard = CALLBACK_LOCK.lock().unwrap();
-        s.launch_host_function(locking_callback, std::ptr::null_mut()).must();
-        let enqueuer = {
-            let s = Arc::clone(&s);
-            std::thread::spawn(move || {
-                let e = Event::new(true);
-                for _ in 0..200 {
-                    e.record(&s).must();
-                }
-            })
-        };
-        std::thread::sleep(Duration::from_millis(300));
-        let t = Instant::now();
-        let q = s.query();
-        let query_ms = t.elapsed().as_secs_f64() * 1e3;
-        drop(guard);
-        enqueuer.join().unwrap();
-        s.synchronize().must();
-        assert!(q == NOT_READY, "{mode:?}: query returned {:?}", status::message(q));
-        assert!(query_ms < 100.0, "{mode:?}: query took {query_ms:.1} ms");
-        eprintln!("{mode:?}: query behind a blocked enqueuer took {query_ms:.3} ms");
-    }
+    let s = Stream::new(config());
+    let guard = CALLBACK_LOCK.lock().unwrap();
+    s.launch_host_function(locking_callback, std::ptr::null_mut()).must();
+    let enqueuer = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || {
+            let e = Event::new(true);
+            for _ in 0..200 {
+                e.record(&s).must();
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    let q = s.query();
+    let query_ms = t.elapsed().as_secs_f64() * 1e3;
+    drop(guard);
+    enqueuer.join().unwrap();
+    s.synchronize().must();
+    assert!(q == NOT_READY, "query returned {:?}", status::message(q));
+    assert!(query_ms < 100.0, "query took {query_ms:.1} ms");
+    eprintln!("query behind a blocked enqueuer took {query_ms:.3} ms");
 }
 
 /// Dropped streams with work in flight are tracked until it completes; each drop prunes the
-/// completed ones, so the list does not grow between host waits.
+/// completed ones, so the list does not grow between host waits. It waits for the dropped work
+/// rather than for a fixed time, so a contended GPU only makes it slower (review round 3), and
+/// it drops 300 busy streams, not thousands, which under contention pushed other tests' gated
+/// command buffers past the GPU watchdog (the H1b note, known limits).
 #[test]
 fn orphans_are_pruned_when_streams_drop() {
     let a = buffer(256, 0);
-    for i in 0..2000 {
+    for i in 0..300 {
         let s = Stream::new(StreamConfig::default());
         launch(&s, &kernels().slow_write, slow(&a, 256, 1, i), &[&a]);
         drop(s);
     }
-    std::thread::sleep(Duration::from_millis(200));
-    let s = Stream::new(StreamConfig::default());
-    launch(&s, &kernels().slow_write, slow(&a, 256, 50_000, 1), &[&a]);
-    drop(s);
+    // Each round drops one more busy stream, which prunes the completed orphans.
+    let pruned = wait_until(Duration::from_secs(30), || {
+        let s = Stream::new(StreamConfig::default());
+        launch(&s, &kernels().slow_write, slow(&a, 256, 1, 0), &[&a]);
+        drop(s);
+        std::thread::sleep(Duration::from_millis(5));
+        sp1_gpu_sys::metal::stream::orphan_count() < 50
+    });
     let n = sp1_gpu_sys::metal::stream::orphan_count();
-    // Other tests in this binary drop busy streams too; without pruning this would be ~2000.
-    assert!(n < 50, "{n} orphans left after 2000 dropped streams and an idle GPU");
+    // Other tests in this binary drop busy streams too; without pruning this would be ~300.
+    assert!(pruned, "{n} orphans left 30 s after 300 dropped streams");
+}
+
+/// Runs `f` on a thread and fails the test if it has not returned within `limit`, so that a
+/// hang inside Metal's `commandBuffer` is reported instead of stalling the test binary.
+fn within<R: Send + 'static>(
+    limit: Duration,
+    what: &str,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let r = f();
+        let _ = tx.send(());
+        r
+    });
+    assert!(rx.recv_timeout(limit).is_ok(), "{what}: no return within {limit:?} (hung)");
+    worker.join().unwrap()
+}
+
+/// More streams than a Metal queue has command-buffer slots (64), and more than cudart's default
+/// pool creates (64 tasks with a main and an H2D stream each), each holding an open command
+/// buffer at once. With a queue shared by all streams the 65th stream hung in `commandBuffer`
+/// for good (review round 3, probe `q4`); the shared mode was removed in fix round 4, and this
+/// guards the only remaining mode. Run from one thread, then from 8 threads at once.
+#[test]
+fn more_than_64_streams_with_open_command_buffers() {
+    const STREAMS: u32 = 160;
+    let ms = within(Duration::from_secs(60), "one thread", || {
+        let t = Instant::now();
+        let bufs: Vec<_> = (0..STREAMS).map(|_| buffer(256, 0)).collect();
+        let streams: Vec<_> = (0..STREAMS).map(|_| Stream::new(config())).collect();
+        for (i, (s, b)) in streams.iter().zip(&bufs).enumerate() {
+            launch(s, &kernels().slow_write, slow(b, 256, 1, i as u32 + 1), &[b]);
+        }
+        for s in &streams {
+            s.synchronize().must();
+        }
+        for (i, b) in bufs.iter().enumerate() {
+            assert_eq!(mismatches(b, 256, i as u32 + 1), 0, "stream {i}");
+        }
+        t.elapsed().as_secs_f64() * 1e3
+    });
+    eprintln!("{STREAMS} streams with an open command buffer each, one thread: {ms:.1} ms");
+    let ms = within(Duration::from_secs(60), "8 threads", || {
+        let t = Instant::now();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8u32)
+            .map(|w| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let bufs: Vec<_> = (0..STREAMS / 8).map(|_| buffer(256, 0)).collect();
+                    let streams: Vec<_> = (0..STREAMS / 8).map(|_| Stream::new(config())).collect();
+                    for (i, (s, b)) in streams.iter().zip(&bufs).enumerate() {
+                        launch(s, &kernels().slow_write, slow(b, 256, 1, w * 100 + i as u32), &[b]);
+                    }
+                    // Every thread holds its streams' open command buffers before any commits.
+                    barrier.wait();
+                    for s in &streams {
+                        s.synchronize().must();
+                    }
+                    for (i, b) in bufs.iter().enumerate() {
+                        assert_eq!(
+                            mismatches(b, 256, w * 100 + i as u32),
+                            0,
+                            "thread {w} stream {i}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().for_each(|w| w.join().unwrap());
+        t.elapsed().as_secs_f64() * 1e3
+    });
+    eprintln!("{STREAMS} streams with an open command buffer each, 8 threads: {ms:.1} ms");
+}
+
+static BUDGET_LOCK: Mutex<()> = Mutex::new(());
+
+unsafe extern "C" fn budget_callback(_: *mut c_void) {
+    drop(BUDGET_LOCK.lock().unwrap());
+}
+
+/// Many threads racing on one stream whose command buffers pile up behind a host callback:
+/// the stream never holds more than `MAX_IN_FLIGHT` of its queue's 64 slots, counting the
+/// command buffers racing threads are creating (review round 3: 48 in flight plus a spare per
+/// racing thread could pass 64). So the queue keeps `64 - MAX_IN_FLIGHT` slots free, which the
+/// test takes with raw `commandBuffer` calls that must not block.
+#[test]
+fn racing_threads_stay_within_the_command_buffer_budget() {
+    const THREADS: usize = 64;
+    let s = Stream::new(config());
+    let guard = BUDGET_LOCK.lock().unwrap();
+    s.launch_host_function(budget_callback, std::ptr::null_mut()).must();
+    let racers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                // Timing records: one command buffer each, all gated on the callback.
+                let e = Event::new(true);
+                for _ in 0..4 {
+                    e.record(&s).must();
+                }
+            })
+        })
+        .collect();
+    // Let the racers reach the budget (at most 256 records, so it is reached).
+    std::thread::sleep(Duration::from_millis(300));
+    let queue = s.queue().to_owned();
+    let free = 64 - MAX_IN_FLIGHT;
+    let probe = std::thread::spawn(move || {
+        metal::objc::rc::autoreleasepool(|| {
+            (0..free).map(|_| queue.new_command_buffer().to_owned()).collect::<Vec<_>>()
+        })
+    });
+    let t = Instant::now();
+    while !probe.is_finished() && t.elapsed() < Duration::from_millis(1000) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let blocked = !probe.is_finished();
+    // Unblock either way: the callback returns, the gated command buffers run, slots free up.
+    drop(guard);
+    let raw = probe.join().unwrap();
+    racers.into_iter().for_each(|r| r.join().unwrap());
+    drop(raw);
+    s.synchronize().must();
+    assert!(!blocked, "the stream held more than {MAX_IN_FLIGHT} of its queue's 64 slots");
 }
 
 static DESTROY_RAN: AtomicU32 = AtomicU32::new(0);
@@ -654,7 +764,9 @@ fn callback_thread_exits_when_idle_and_restarts() {
     }
     let weak = Arc::downgrade(&s);
     drop(s);
-    assert!(weak.upgrade().is_none());
+    // An idle callback thread holds the stream for a moment while it checks for a last job, so
+    // a loaded machine can see it alive briefly after the drop (review round 4 contention runs).
+    assert!(wait_until(Duration::from_secs(10), || weak.strong_count() == 0), "stream leaked");
 }
 
 static SLOW_CALLBACK_DONE: AtomicU32 = AtomicU32::new(0);
@@ -689,26 +801,21 @@ fn record_queue(queue: &metal::CommandQueueRef) {
 }
 
 /// `add_queue_hook` reaches every queue exactly once: streams created before, after, and while
-/// it runs, and the shared queue.
+/// it runs.
 #[test]
 fn queue_hook_reaches_every_queue_once() {
-    let before = Stream::new(config(QueueMode::PerStream));
-    let shared = Stream::new(config(QueueMode::Shared));
+    let before = Stream::new(config());
     let streams = std::thread::scope(|scope| {
         let creators: Vec<_> = (0..4)
-            .map(|_| {
-                scope.spawn(|| {
-                    (0..50).map(|_| Stream::new(config(QueueMode::PerStream))).collect::<Vec<_>>()
-                })
-            })
+            .map(|_| scope.spawn(|| (0..50).map(|_| Stream::new(config())).collect::<Vec<_>>()))
             .collect();
         std::thread::sleep(Duration::from_millis(2));
         sp1_gpu_sys::metal::stream::add_queue_hook(record_queue);
         creators.into_iter().flat_map(|c| c.join().unwrap()).collect::<Vec<_>>()
     });
-    let after = Stream::new(config(QueueMode::PerStream));
+    let after = Stream::new(config());
     let hooked = HOOKED.lock().unwrap().clone();
-    for s in streams.iter().chain([&before, &shared, &after]) {
+    for s in streams.iter().chain([&before, &after]) {
         let label = s.queue().label().to_string();
         let n = hooked.iter().filter(|h| **h == label).count();
         assert_eq!(n, 1, "queue {label:?} of stream {} hooked {n} times", s.id());
@@ -738,8 +845,8 @@ unsafe extern "C" fn flag_callback(data: *mut c_void) {
 
 /// One `TaskScope`-shaped iteration count, timed: `small` small dispatches on main, the
 /// main/aux event round trip with a blit, and a callback future every 10th iteration.
-fn task_pattern_ms(mode: QueueMode, iters: u32, small: u32) -> f64 {
-    let (main, aux) = (Stream::new(config(mode)), Stream::new(config(mode)));
+fn task_pattern_ms(iters: u32, small: u32) -> f64 {
+    let (main, aux) = (Stream::new(config()), Stream::new(config()));
     let (a, b, c) = (buffer(4096, 0), buffer(4096, 0), buffer(4096, 0));
     let (e1, e2) = (Event::new(false), Event::new(false));
     let flag = AtomicU32::new(0);
@@ -771,8 +878,8 @@ fn task_pattern_ms(mode: QueueMode, iters: u32, small: u32) -> f64 {
 }
 
 /// Two streams with independent long work: wall time, to see whether they overlap.
-fn independent_ms(mode: QueueMode, per_stream: u32) -> f64 {
-    let (sa, sb) = (Stream::new(config(mode)), Stream::new(config(mode)));
+fn independent_ms(per_stream: u32) -> f64 {
+    let (sa, sb) = (Stream::new(config()), Stream::new(config()));
     // Few threads per dispatch, so that one dispatch leaves most of the GPU idle.
     let (a, b) = (buffer(1024, 0), buffer(1024, 0));
     let t = Instant::now();
@@ -789,8 +896,8 @@ fn independent_ms(mode: QueueMode, per_stream: u32) -> f64 {
 
 /// Host callback round trip after one tiny dispatch (commit, GPU, callback thread), and
 /// synchronize of one tiny command buffer, in microseconds.
-fn latencies_us(mode: QueueMode, n: u32) -> (f64, f64) {
-    let s = Stream::new(config(mode));
+fn latencies_us(n: u32) -> (f64, f64) {
+    let s = Stream::new(config());
     let a = buffer(64, 0);
     let flag = AtomicU32::new(0);
     let mut cb_total = 0.0;
@@ -821,8 +928,8 @@ unsafe extern "C" fn sleep_callback(_: *mut c_void) {
 
 /// Head-of-line blocking: stream A has a 20 ms host callback in flight, and its next command
 /// buffer waits for it (the host gate). Returns how long 10 tiny dispatches on stream B take.
-fn blocked_by_other_streams_callback_ms(mode: QueueMode) -> f64 {
-    let (sa, sb) = (Stream::new(config(mode)), Stream::new(config(mode)));
+fn blocked_by_other_streams_callback_ms() -> f64 {
+    let (sa, sb) = (Stream::new(config()), Stream::new(config()));
     let (a, b) = (buffer(64, 0), buffer(64, 0));
     launch(&sa, &kernels().slow_write, slow(&a, 64, 1, 1), &[&a]);
     sa.launch_host_function(sleep_callback, std::ptr::null_mut()).must();
@@ -841,53 +948,41 @@ fn blocked_by_other_streams_callback_ms(mode: QueueMode) -> f64 {
 
 #[test]
 fn probe_head_of_line_blocking() {
-    for mode in MODES {
-        let ms = blocked_by_other_streams_callback_ms(mode);
-        eprintln!("probe {mode:?}: stream B 10 tiny dispatches took {ms:.2} ms while stream A's next command buffer waited for a 20 ms callback");
-    }
+    let ms = blocked_by_other_streams_callback_ms();
+    eprintln!("probe: stream B 10 tiny dispatches took {ms:.2} ms while stream A's next command buffer waited for a 20 ms callback");
 }
 
 #[test]
 #[ignore = "measurement; run explicitly on a quiet machine"]
-fn measure_queue_modes() {
+fn measure_stream_patterns() {
     // Warm-up (pipelines, queues).
-    for mode in MODES {
-        task_pattern_ms(mode, 20, 4);
-        independent_ms(mode, 4);
-        latencies_us(mode, 20);
-    }
+    task_pattern_ms(20, 4);
+    independent_ms(4);
+    latencies_us(20);
     let reps = 5;
-    let mut task: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    let mut indep: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    let mut cb: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    let mut sync: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    let mut hol: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-    // Interleaved A/B: PerStream, Shared, PerStream, Shared, ...
+    let (mut task, mut indep, mut cb, mut sync, mut hol) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for _ in 0..reps {
-        for (k, mode) in MODES.into_iter().enumerate() {
-            task[k].push(task_pattern_ms(mode, 1000, 8));
-            indep[k].push(independent_ms(mode, 40));
-            let (c, s) = latencies_us(mode, 500);
-            cb[k].push(c);
-            sync[k].push(s);
-            hol[k].push(blocked_by_other_streams_callback_ms(mode));
-        }
+        task.push(task_pattern_ms(1000, 8));
+        indep.push(independent_ms(40));
+        let (c, s) = latencies_us(500);
+        cb.push(c);
+        sync.push(s);
+        hol.push(blocked_by_other_streams_callback_ms());
     }
     let stats = |v: &Vec<f64>| {
         let mut s = v.clone();
         s.sort_by(f64::total_cmp);
         (s[s.len() / 2], s[0], s[s.len() - 1])
     };
-    for (k, mode) in MODES.into_iter().enumerate() {
-        let (tm, tl, th) = stats(&task[k]);
-        let (im, il, ih) = stats(&indep[k]);
-        let (cm, cl, ch) = stats(&cb[k]);
-        let (sm, sl, sh) = stats(&sync[k]);
-        let (hm, hl, hh) = stats(&hol[k]);
-        eprintln!("MEASURE {mode:?}: task pattern 1000 iters median {tm:.1} ms [{tl:.1}, {th:.1}]; two independent streams 40+40 slow dispatches median {im:.1} ms [{il:.1}, {ih:.1}]; tiny dispatch + callback round trip median {cm:.1} us [{cl:.1}, {ch:.1}]; tiny sync median {sm:.1} us [{sl:.1}, {sh:.1}]; other stream behind a 20 ms callback median {hm:.2} ms [{hl:.2}, {hh:.2}] ({reps} interleaved reps)");
-    }
+    let (tm, tl, th) = stats(&task);
+    let (im, il, ih) = stats(&indep);
+    let (cm, cl, ch) = stats(&cb);
+    let (sm, sl, sh) = stats(&sync);
+    let (hm, hl, hh) = stats(&hol);
+    eprintln!("MEASURE per-stream queues: task pattern 1000 iters median {tm:.1} ms [{tl:.1}, {th:.1}]; two independent streams 40+40 slow dispatches median {im:.1} ms [{il:.1}, {ih:.1}]; tiny dispatch + callback round trip median {cm:.1} us [{cl:.1}, {ch:.1}]; tiny sync median {sm:.1} us [{sl:.1}, {sh:.1}]; other stream behind a 20 ms callback median {hm:.2} ms [{hl:.2}, {hh:.2}] ({reps} reps)");
     // Reference: the same 80 slow dispatches on one stream.
-    let s = Stream::new(config(QueueMode::PerStream));
+    let s = Stream::new(config());
     let a = buffer(1024, 0);
     let t = Instant::now();
     for i in 0..80 {
@@ -902,11 +997,7 @@ fn measure_queue_modes() {
 /// of a command-buffer boundary, with the order wait on and off, in microseconds per command
 /// buffer.
 fn per_command_buffer_us(order: bool, n: u32) -> f64 {
-    let s = Stream::new(StreamConfig {
-        queue: QueueMode::PerStream,
-        order_command_buffers: order,
-        fence_encoders: true,
-    });
+    let s = Stream::new(StreamConfig { order_command_buffers: order, fence_encoders: true });
     let a = buffer(64, 0);
     let t = Instant::now();
     for i in 0..n {

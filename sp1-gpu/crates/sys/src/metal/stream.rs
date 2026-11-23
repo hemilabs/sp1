@@ -1,7 +1,7 @@
 //! Streams and host callbacks on Metal (H1b; PLAN section 3.1 "Streams" and "Host callbacks",
 //! section 3.5).
 //!
-//! A CUDA stream becomes a [`Stream`]: a command queue, one open command buffer with at most one
+//! A CUDA stream becomes a [`Stream`]: its own command queue, one open command buffer with at most one
 //! open encoder, a **timeline** `MTLSharedEvent` and an **order** `MTLEvent`. The k-th command
 //! buffer the stream commits signals value k on its timeline and then value k on its order event,
 //! as its last two commands. So "all work submitted so far is done" is `timeline >= committed`,
@@ -19,7 +19,11 @@
 //!   main and an auxiliary H2D stream with events, `cuda/src/task.rs:544-614`) encode a wait for
 //!   the recording stream's order event in the waiter's open command buffer. Recording always
 //!   commits, so every value a command buffer waits for belongs to a command buffer that is
-//!   already committed: no wait can deadlock, with one queue per stream or one shared queue.
+//!   already committed: no wait can deadlock.
+//! - **One queue per stream, always.** A mode with one queue shared by all streams was measured
+//!   (fix rounds 0-3, the H1b note) and then removed in fix round 4: open command buffers that
+//!   are not committed hold the shared queue's 64 slots, so 64 streams with open work made the
+//!   next stream hang in `commandBuffer` for good (cudart's pool has up to 128 streams).
 //! - **Host callbacks** (`cuda_launch_host_function`) commit the open work and hand the callback
 //!   to the stream's callback thread. The thread waits for the timeline, runs the callback, then
 //!   signals the stream's **host gate** event. The next command buffer of the stream waits for
@@ -27,13 +31,22 @@
 //!   run in launch order, one at a time per stream. The thread exits after a second without
 //!   callbacks and is spawned again by the next one.
 //! - **Command buffer limit.** A Metal queue blocks `commandBuffer` while 64 of its command
-//!   buffers are created and not yet complete (`probe_command_buffer_limit`). A stream never
-//!   calls it while it holds its lock: it keeps at most [`MAX_IN_FLIGHT`] command buffers in
-//!   flight and waits for the oldest one without the lock, and it creates the command buffer
-//!   with the lock released (a shared queue can still be full because of other streams). So a
-//!   thread that enqueues far ahead of a host callback never stops `query`, `poll` or event
-//!   queries on the stream, which the callback may depend on (cudart's `StreamCallbackFuture`
-//!   calls `query` under the mutex its callback takes).
+//!   buffers are created and not yet released or complete (`probe_command_buffer_limit`). A
+//!   stream counts every command buffer of its queue that may hold a slot: the ones in flight,
+//!   the open one, and the ones threads are creating right now. It creates one only while that
+//!   count is below [`MAX_IN_FLIGHT`] (48), so with its own queue `commandBuffer` never blocks,
+//!   however many threads race on the stream. At the budget it waits for its oldest in-flight
+//!   command buffer, without its lock. So a thread that enqueues far ahead of a host callback
+//!   never stops `query`, `poll` or event queries on the stream, which the callback may depend
+//!   on (cudart's `StreamCallbackFuture` calls `query` under the mutex its callback takes).
+//! - **Rule for callers that hold locks.** Like a full CUDA launch queue, a stream at its budget
+//!   makes enqueuing calls wait: `encode_compute`, `encode_blit`, `wait_for_event`, `record`
+//!   (timing events, or after a host callback) and `pending_value` (after a host callback) can
+//!   wait for the oldest in-flight command buffer. If that one is gated on a host callback that
+//!   takes a lock the caller holds, it stalls until the GPU watchdog fails it (about 5 s). So
+//!   do not enqueue on a stream, or call `pending_value`, while holding a lock that one of its
+//!   host callbacks takes (H1a's `cuda_free_async`, H1c's launches). `query`, `poll`,
+//!   `completed_value` and event queries never wait.
 //! - **Errors** are sticky for the whole process, as a device fault is for a CUDA context. A
 //!   command buffer that ends in `MTLCommandBufferStatusError` makes its stream's error sticky
 //!   and sets the device error, which every later call on every stream returns
@@ -54,7 +67,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
-use metal::foreign_types::{ForeignType, ForeignTypeRef};
+use metal::foreign_types::ForeignTypeRef;
 use metal::objc::rc::autoreleasepool;
 use metal::objc::runtime::{Object, Sel};
 use metal::objc::Message;
@@ -73,40 +86,10 @@ pub fn device() -> &'static Device {
     DEVICE.get_or_init(|| Device::system_default().expect("sp1-gpu (Metal): no Metal device"))
 }
 
-/// Chooses how streams map to command queues: `per-stream` (the default) or `shared`.
-pub const QUEUE_MODE_ENV: &str = "SP1_METAL_STREAM_QUEUES";
-
-/// How a stream maps to a command queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueMode {
-    /// Every stream owns a command queue (PLAN section 3.1's starting point and the default; see
-    /// the H1b note for the measurement).
-    PerStream,
-    /// All streams share one command queue.
-    Shared,
-}
-
-impl QueueMode {
-    /// The mode `SP1_METAL_STREAM_QUEUES` selects (read once per process). An unknown value
-    /// panics with the accepted ones, rather than being silently ignored.
-    pub fn from_env() -> Self {
-        static MODE: OnceLock<QueueMode> = OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var(QUEUE_MODE_ENV) {
-            Err(_) => QueueMode::PerStream,
-            Ok(v) => match v.trim() {
-                "" | "per-stream" => QueueMode::PerStream,
-                "shared" => QueueMode::Shared,
-                other => panic!("{QUEUE_MODE_ENV}={other:?}: expected `per-stream` or `shared`"),
-            },
-        })
-    }
-}
-
 /// How a stream is built. [`StreamConfig::default`] is what `cuda_stream_create` uses; the
 /// other settings exist for the H1b measurements and probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamConfig {
-    pub queue: QueueMode,
     /// Each command buffer waits for the order value of the one committed before it.
     pub order_command_buffers: bool,
     /// Each encoder after the first in a command buffer waits for a fence the previous one
@@ -116,7 +99,7 @@ pub struct StreamConfig {
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { queue: QueueMode::from_env(), order_command_buffers: true, fence_encoders: true }
+        Self { order_command_buffers: true, fence_encoders: true }
     }
 }
 
@@ -127,7 +110,6 @@ pub type CommitHook = fn(&CommandBufferRef);
 
 static QUEUE_HOOKS: RwLock<Vec<QueueHook>> = RwLock::new(Vec::new());
 static COMMIT_HOOKS: RwLock<Vec<CommitHook>> = RwLock::new(Vec::new());
-static SHARED_QUEUE: OnceLock<CommandQueue> = OnceLock::new();
 
 /// Registers `hook` for every command queue: the live ones now, and every later one when it is
 /// created. A stream created concurrently gets the hook exactly once either way: creation holds
@@ -136,17 +118,8 @@ static SHARED_QUEUE: OnceLock<CommandQueue> = OnceLock::new();
 pub fn add_queue_hook(hook: QueueHook) {
     let mut hooks = QUEUE_HOOKS.write().unwrap_or_else(|e| e.into_inner());
     hooks.push(hook);
-    let mut seen: Vec<*mut metal::MTLCommandQueue> = Vec::new();
-    if let Some(queue) = SHARED_QUEUE.get() {
-        seen.push(queue.as_ptr());
-        hook(queue);
-    }
     for stream in live_streams() {
-        let queue = stream.queue.as_ptr();
-        if !seen.contains(&queue) {
-            seen.push(queue);
-            hook(&stream.queue);
-        }
+        hook(&stream.queue);
     }
 }
 
@@ -155,22 +128,14 @@ pub fn add_commit_hook(hook: CommitHook) {
     COMMIT_HOOKS.write().unwrap_or_else(|e| e.into_inner()).push(hook);
 }
 
-fn shared_queue(hooks: &[QueueHook]) -> &'static CommandQueue {
-    SHARED_QUEUE.get_or_init(|| {
-        let queue = autoreleasepool(|| device().new_command_queue());
-        queue.set_label("sp1-gpu shared");
-        hooks.iter().for_each(|hook| hook(&queue));
-        queue
-    })
-}
-
 /// How long a host wait sleeps in `waitUntilSignaledValue:timeoutMS:` before it looks for a
 /// failed command buffer.
 const WAIT_SLICE_MS: u64 = 20;
 
-/// The most command buffers a stream keeps committed and not seen complete before it waits for
-/// the oldest one (without its lock). Metal blocks at 64 created and not complete per queue;
-/// the margin covers command buffers that threads racing on one stream create at once.
+/// The most command buffers of a stream's queue that may hold one of Metal's 64 slots at once:
+/// in flight (committed, not seen complete), open, or being created by a thread. A stream at
+/// this budget waits for its oldest in-flight command buffer (without its lock) before it
+/// creates another, so `commandBuffer` never blocks on its own queue.
 pub const MAX_IN_FLIGHT: usize = 48;
 
 /// How long a callback thread waits for a callback before it exits.
@@ -278,8 +243,9 @@ fn poll_orphans() {
 }
 
 /// Looks for failed command buffers on every stream, live or dropped, without waiting for a
-/// stream's lock: a stream whose lock is held is polled by the holder, so one busy stream never
-/// stalls a host wait on another.
+/// stream's lock, so one busy stream never stalls a host wait on another. A stream whose lock
+/// is held is skipped: a failure there is found at that stream's next flush, poll, query or
+/// wait (later, never lost).
 fn poll_all() {
     for stream in live_streams() {
         stream.try_poll();
@@ -327,6 +293,9 @@ struct State {
     committed: u64,
     /// Committed command buffers not yet seen complete, oldest first.
     in_flight: VecDeque<InFlight>,
+    /// Command buffers threads are creating for this stream right now, with the lock released
+    /// (they count toward [`MAX_IN_FLIGHT`]).
+    creating: usize,
     /// Host callbacks launched so far; callback k signals the host gate to k.
     callbacks: u64,
     /// The next command buffer must wait for the host gate to reach `callbacks`.
@@ -401,15 +370,9 @@ impl Stream {
         // Held until the stream is registered: see `add_queue_hook`.
         let hooks = QUEUE_HOOKS.read().unwrap_or_else(|e| e.into_inner());
         let (queue, timeline, order, host_gate, fence) = autoreleasepool(|| {
-            let queue = match config.queue {
-                QueueMode::PerStream => {
-                    let queue = device().new_command_queue();
-                    queue.set_label(&format!("sp1-gpu stream {id}"));
-                    hooks.iter().for_each(|hook| hook(&queue));
-                    queue
-                }
-                QueueMode::Shared => shared_queue(&hooks).clone(),
-            };
+            let queue = device().new_command_queue();
+            queue.set_label(&format!("sp1-gpu stream {id}"));
+            hooks.iter().for_each(|hook| hook(&queue));
             let timeline = device().new_shared_event();
             let order = device().new_event();
             let host_gate = device().new_shared_event();
@@ -428,6 +391,7 @@ impl Stream {
                 open: None,
                 committed: 0,
                 in_flight: VecDeque::new(),
+                creating: 0,
                 callbacks: 0,
                 gate_pending: false,
                 error: None,
@@ -504,34 +468,45 @@ impl Stream {
     }
 
     /// The stream's lock, with a command buffer open (and no sticky error). Metal's
-    /// `commandBuffer` can block (see "Command buffer limit" in the module documentation), so
-    /// it is called without the lock, and only once fewer than [`MAX_IN_FLIGHT`] command
-    /// buffers of this stream are in flight; the wait for that is made without the lock too.
+    /// `commandBuffer` blocks once 64 command buffers of the queue hold a slot, so it is called
+    /// without the lock, and only while fewer than [`MAX_IN_FLIGHT`] command buffers of this
+    /// stream are in flight, open or being created; the wait for that is made without the lock.
     fn lock_open(&self) -> Result<MutexGuard<'_, State>, CudaRustError> {
         let mut spare: Option<CommandBuffer> = None;
         loop {
             let mut st = self.lock();
             if let Some(e) = self.error_locked(&st) {
+                if spare.take().is_some() {
+                    st.creating -= 1;
+                }
                 return Err(e);
             }
             if st.open.is_some() {
-                // Another thread opened one meanwhile; `spare` is released uncommitted, which
-                // gives its slot back to the queue.
+                // Another thread opened one meanwhile. The spare is released uncommitted
+                // before its count is, which gives its slot back to the queue.
+                if let Some(cb) = spare.take() {
+                    drop(cb);
+                    st.creating -= 1;
+                }
                 return Ok(st);
             }
             if let Some(cb) = spare.take() {
+                st.creating -= 1;
                 self.install_locked(&mut st, cb);
                 return Ok(st);
             }
             self.retire_locked(&mut st);
-            if st.in_flight.len() >= MAX_IN_FLIGHT {
+            if st.in_flight.len() + st.creating >= MAX_IN_FLIGHT {
                 let oldest = st.in_flight.front().map(|f| (f.value, f.cb.clone()));
                 drop(st);
-                if let Some((value, cb)) = oldest {
-                    self.wait_without_lock(value, Some(&cb));
+                match oldest {
+                    Some((value, cb)) => self.wait_without_lock(value, Some(&cb)),
+                    // Only command buffers other threads are creating: one is installed soon.
+                    None => std::thread::yield_now(),
                 }
                 continue;
             }
+            st.creating += 1;
             drop(st);
             spare = Some(autoreleasepool(|| self.queue.new_command_buffer().to_owned()));
         }

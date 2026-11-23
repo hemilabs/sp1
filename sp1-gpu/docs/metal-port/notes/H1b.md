@@ -2,6 +2,8 @@
 
 Date 2026-11-22. Branch `sp1metal/H1b` (worktree `/Users/user/zkminer/deps/sp1-wt-H1b`), from `zkminer/metal` @ `a01ef7b0e` (H0 merged). Machine M5 Max, 36 GB, macOS 27.2. Paths are relative to `sp1-gpu/crates/` unless they are absolute. Round-0 logs are in `/Users/user/zkminer/scratch/sp1/W1/H1b/`, fix-round-1 logs in `/Users/user/zkminer/scratch/sp1/W1/H1b/r1/`.
 
+**Fix round 4 (2026-11-23, answering review round 3) removed the shared-queue mode** (`SP1_METAL_STREAM_QUEUES`): every stream has its own queue, and a stream now counts the command buffers threads are creating toward its budget of 48 of the queue's 64 slots. See "Fix round 4" at the end; the shared-queue numbers below are kept as the record of the measurement the PLAN row asked for.
+
 Fix round 1 changed the error model (now device-wide), the GPU wait mechanism (now `MTLEvent`, about 10x cheaper per command-buffer boundary), and the callback thread (it no longer takes the stream lock, which fixed a deadlock). The section "Fix round 1" at the end maps each review finding to its resolution.
 
 ## What H1b delivers
@@ -10,12 +12,12 @@ PLAN §6 W1 row H1b, §3.1 "Streams", "Events" and "Host callbacks", and §3.5.
 
 | Requirement | Where | Status |
 |---|---|---|
-| Streams: `cuda_stream_create`/`destroy`/`synchronize`/`query` | `sys/src/metal/stream.rs` | done. Each stream has a command queue (see the queue decision below), one open command buffer, at most one open encoder, a **timeline** `MTLSharedEvent` and an **order** `MTLEvent`. The k-th committed command buffer signals timeline k and then order k, as its last two commands. The CPU reads the timeline: `query` commits and compares it (and the host gate) with the last submitted values, and `synchronize` commits and waits for it. The GPU waits on the order event. The null handle is a lazily created default stream that is never destroyed (CUDA's `cudaStreamDefault`). |
+| Streams: `cuda_stream_create`/`destroy`/`synchronize`/`query` | `sys/src/metal/stream.rs` | done. Each stream has its own command queue (see the queue decision below), one open command buffer, at most one open encoder, a **timeline** `MTLSharedEvent` and an **order** `MTLEvent`. The k-th committed command buffer signals timeline k and then order k, as its last two commands. The CPU reads the timeline: `query` commits and compares it (and the host gate) with the last submitted values, and `synchronize` commits and waits for it. The GPU waits on the order event. The null handle is a lazily created default stream that is never destroyed (CUDA's `cudaStreamDefault`). |
 | Events: `cuda_event_create(_timing)`/`destroy`/`record`/`synchronize`/`query`/`elapsed_time` | `sys/src/metal/event.rs` | done. An event is the (stream, timeline value) of its last record. Recording commits the stream's open command buffer. An event that was never recorded is complete. A wait uses the record that is current when the wait is issued. |
-| **Cross-queue `cuda_stream_wait_event` from day one** | `Event::make_wait`, `Stream::wait_for_event` | done. It ends the waiter's encoder and encodes `encodeWaitForEvent(recorder's order event, value)` into the waiter's open command buffer. Recording always commits, so every value a command buffer waits for belongs to a command buffer that is already committed. No GPU wait can deadlock, with per-stream or shared queues. A wait on a value the timeline already shows as done encodes nothing. The waiter remembers the recording stream and value (see Errors). |
+| **Cross-queue `cuda_stream_wait_event` from day one** | `Event::make_wait`, `Stream::wait_for_event` | done. It ends the waiter's encoder and encodes `encodeWaitForEvent(recorder's order event, value)` into the waiter's open command buffer. Recording always commits, so every value a command buffer waits for belongs to a command buffer that is already committed. No GPU wait can deadlock. A wait on a value the timeline already shows as done encodes nothing. The waiter remembers the recording stream and value (see Errors). |
 | Host callbacks: `cuda_launch_host_function` | `Stream::launch_host_function` | done; see the deviation below. The call commits the open work and queues the callback to the stream's callback thread. The thread waits for the timeline, runs the callback, then signals the stream's **host gate** event. The next command buffer of the stream waits for the gate, so later GPU work starts only once the callback has returned, as on CUDA. Callbacks run in launch order, one at a time per stream. `query` and `synchronize` also cover callbacks that are still pending. |
 | Elapsed time | `Event::elapsed_ms` | done. Timing events always record into their own command buffer, and elapsed time = `GPUEndTime(end) − GPUEndTime(start)`. A non-timing event is an error. A record that has not completed yet returns `NOT_READY`, as CUDA does. |
-| Measure one shared queue vs one per stream; record the choice | `SP1_METAL_STREAM_QUEUES` (`per-stream` default, `shared`), test `measure_queue_modes` | done. **Choice: one queue per stream**; the numbers are below. |
+| Measure one shared queue vs one per stream; record the choice | rounds 0-3: `SP1_METAL_STREAM_QUEUES` and test `measure_queue_modes` (at `16da5010e`); fix round 4: removed, `measure_stream_patterns` keeps the per-stream half | done. **Choice: one queue per stream**; the numbers are below. The shared mode was removed in fix round 4 (it hung with more than 63 streams holding open work). |
 | `sp1-gpu-cudart` futures pass unchanged | ABI replay test, plus a scratch run of cudart's own code (round 0) | verified as far as the link allows; see "cudart" below. |
 | Errors | `retire`, `device_error`, `Stream::poll_dependencies`/`settle` | **Device-wide sticky error, as a CUDA context.** A command buffer that ends with `MTLCommandBufferStatusError` makes its stream's error sticky, carrying the command buffer's `localizedDescription`, and sets the process-wide device error. Every later call on every stream returns that error. Nothing on the CPU waits forever: a host wait that runs past a 20 ms slice polls every stream, live or dropped, for failures. The timeline is **not** set from the CPU, so command buffers that wait for a failed one stay blocked on the GPU and never run on inputs that were not produced. `completed_value()` only reports work the GPU finished. |
 
@@ -32,7 +34,7 @@ The other parts of the item:
   - `pending_value`/`completed_value`, for H1a's stream-ordered `cuda_free_async`. `pending_value` now also covers a host callback that is still pending: it opens the command buffer that waits for the callback's gate.
   - `device_error()`. **H1a must not reuse memory freed on a stream once `device_error()` is set**, because the GPU may never reach the free's value. Leaking it is the right response, as the process is poisoned anyway.
   - `device()`;
-  - `add_queue_hook`, by which H1e attaches its residency set to every queue, live ones included. It now reaches every queue exactly once, even when streams are created concurrently: `Stream::new` holds the hook list's read lock from queue creation until the stream is registered, and `add_queue_hook` holds the write lock while it pushes and walks the live streams and the shared queue. A hook must not create streams or add hooks.
+  - `add_queue_hook`, by which H1e attaches its residency set to every queue, live ones included. It now reaches every queue exactly once, even when streams are created concurrently: `Stream::new` holds the hook list's read lock from queue creation until the stream is registered, and `add_queue_hook` holds the write lock while it pushes and walks the live streams (and, until fix round 4, the shared queue). A hook must not create streams or add hooks.
   - `add_commit_hook`, by which H1e commits the set before each commit;
   - `stream_from_handle`/`into_handle`.
 
@@ -164,7 +166,7 @@ Release build, exclusive `gpu-run`. **The machine was not quiet:** load average 
 - With `MTLEvent` order waits, a shared queue **no longer overlaps independent streams**: 82.4 ms, the same as one stream. In round 0, with shared-event waits, both modes overlapped at 56.7 ms. Measured, not explained. The likely reason is that an `MTLEvent` wait holds the queue on the GPU, while a shared-event wait is handled off the GPU.
 - Shared is faster on the tiny-dispatch TaskScope shape (35.7 vs 49.5 ms per 1,000 iterations, i.e. 14 µs per iteration), which the reviewer's H2D numbers do not show. A real prover shard is dominated by kernels, not by the per-iteration overhead.
 - The decisive differences are both in favour of per-stream: two streams overlap only with per-stream queues, and with a shared queue a command buffer that waits (for a host callback's gate, or a cross-stream event) holds back every later command buffer of every stream (head-of-line blocking).
-- Per-stream stays the default; `SP1_METAL_STREAM_QUEUES=shared` stays as a measurement switch. An unknown value panics, naming the accepted values.
+- Per-stream stays the default. Until fix round 4, `SP1_METAL_STREAM_QUEUES=shared` stayed as a measurement switch; fix round 4 removed it (see there). To rerun the A/B measurement, check out `16da5010e`.
 
 ### Other reviewer probes on the final code (`r1/review-perf-rerun.log`)
 
@@ -180,7 +182,7 @@ GPU runs were under `~/zkminer/bin/gpu-run --light`, except the measurements and
 - `drop_without_destroy_runs_pending_work_and_releases_the_stream`;
 - `callback_thread_exits_when_idle_and_restarts`;
 - `pending_value_covers_a_pending_callback`: the value is reached only after a 20 ms callback has returned;
-- `queue_hook_reaches_every_queue_once`: streams created before, after and concurrently, from 4 threads, plus the shared queue. It keys on queue labels, because queue addresses are reused after a queue is freed;
+- `queue_hook_reaches_every_queue_once`: streams created before, after and concurrently, from 4 threads (plus the shared queue until fix round 4). It keys on queue labels, because queue addresses are reused after a queue is freed;
 - `enqueue_far_ahead_of_callbacks_does_not_deadlock`: 3,000 × record, wait and callback. Before the fix it failed with the GPU timeout.
 
 **`sys/tests/metal_stream_fault.rs`** (new) has one test, `failures_are_sticky_for_the_device`, which runs these scenarios in order and clears the device error between them:
@@ -189,7 +191,7 @@ GPU runs were under `~/zkminer/bin/gpu-run --light`, except the measurements and
 3. destroy after the error with an open encoder;
 4. a failure on a stream dropped while its command buffer runs, found by `synchronize_all`;
 5. the real GPU timeout;
-6. the device-wide failure in shared-queue mode, last, because a failure leaves the shared queue blocked for the rest of the process.
+6. (until fix round 4) the device-wide failure in shared-queue mode.
 
 It also holds the ignored probes `probe_real_gpu_faults` and `probe_long_gpu_waits`. Shared helpers are in `sys/tests/metal_stream_common/mod.rs`. The probe kernels are compiled from MSL source at run time, so the production metallib gets no test kernels.
 
@@ -232,11 +234,12 @@ It also holds the ignored probes `probe_real_gpu_faults` and `probe_long_gpu_wai
 - `cuda_device_synchronize` itself is H1c's; `stream::synchronize_all()` is ready for it.
 - The `CUDA_*` statics and `DEFAULT_STREAM` are H1d's (E-W0-6). Until they exist, nothing outside `sys` links against the H1b symbols.
 - **A host callback must return within about 5 s** (the watchdog probe above). CUDA has no such limit. SP1's callbacks are wakers.
-- After a failure, command buffers that wait for the failed one stay blocked on the GPU for the life of the process. In shared-queue mode that blocks the whole queue. Since the error is device-wide, every call fails anyway, as on a poisoned CUDA context. The server must restart, as with CUDA.
+- After a failure, command buffers that wait for the failed one stay blocked on the GPU for the life of the process. Since the error is device-wide, every call fails anyway, as on a poisoned CUDA context. The server must restart, as with CUDA.
 - The dependency check (`poll_dependencies`) covers the streams a stream waited for directly, not transitively. That matters only for a failed command buffer that still signals its events, which the watchdog failure does not do. Transitive waiters in the measured model stay blocked on the GPU, and their host wait finds the failure.
 - Timing resolution is that of `GPUEndTime` (CFTimeInterval). An event recorded on an idle stream gets an empty command buffer, whose end time is when the GPU reached it.
 - A host callback runs on the stream's callback thread, not on a Metal dispatch queue.
-- `SP1_METAL_STREAM_QUEUES` is new. It belongs in PLAN §3.7's env list at the wave gate.
+- **Many queues dropped while busy, under GPU contention.** Dropping about 2,000 busy streams in one process while other processes load the GPU made other streams' command buffers that wait on a host gate hit the 5 s Metal watchdog (`kIOGPUCommandBufferCallbackErrorTimeout`; review round 3, `conc2/` and `conc7/`, round-1 code too). The cause is the host-gate-as-GPU-wait design with thousands of queues in one process, not the command-buffer budget. SP1 creates few streams (cudart's pool: at most 128), so production risk is low. The orphan test now drops 300.
+- **GPU throughput with short command buffers is about half of raw Metal** (review round 3, `q6_attribution`, measured by the reviewer under exclusive `gpu-run`, load ~18): 2,000 command buffers of a ~15 µs kernel took 58.0 ms through the stream layer and 31.5 ms raw; a raw loop throttled to 48 in flight ran as fast as an unthrottled one (31.5 ms), but raw plus the timeline signal alone took 56.0 ms and raw plus the `MTLEvent` wait/signal chain alone 58.2 ms. Either GPU-side signal stops consecutive command buffers from overlapping, at about 13 µs of GPU time each. So round 2's deferred idea (signal the timeline only when needed and keep commit order with the `MTLEvent`) would not recover it. Fix-round-1's "`MTLEvent` waits cost the same as no wait" holds for host-side cost, not GPU throughput. Hand-off to H1c and the later optimisation item: batch launches into few command buffers (PLAN §3.5, E-W1-6) so the per-boundary cost is rare; dropping the chain needs another ordering mechanism.
 
 ## PARITY.md rows to add
 
@@ -247,9 +250,9 @@ It also holds the ignored probes `probe_real_gpu_faults` and `probe_long_gpu_wai
 | Host functions | `cudaLaunchHostFunc` (driver thread; blocks the stream) | per-stream callback thread on `waitUntilSignaledValue`; host gate event blocks the stream | none for semantics (mechanism differs from PLAN §3.1's listener, see the note). **Limit: a callback must return within ~5 s** (GPU watchdog on the gate wait); SP1's callbacks are wakers. |
 | Event timing | `cudaEventElapsedTime` (~0.5 µs resolution) | `GPUEndTime` difference of the record command buffers | none (profiling only) |
 | Error stickiness | context-wide sticky error after a device fault | process-wide sticky error (`device_error`) after any command-buffer failure; waiters stay blocked on the GPU, host waits return the error. A `query` alone (stream or event) reports a dependency's failure on its `NOT_READY` path within one 20 ms poll slice (fix round 2); before that it would have reported `NOT_READY` forever. | none (equivalent; detection latency up to ~20 ms) |
-| Enqueue far ahead | launches block when the launch queue is full; `cudaStreamQuery` never waits for another thread's enqueue | a stream keeps at most 48 command buffers in flight (Metal blocks at 64 per queue) and waits for the oldest **without its lock**; `commandBuffer` is called without the lock. `query`, `poll` and event queries never wait for a blocked enqueuer | none (equivalent) |
+| Enqueue far ahead | launches block when the launch queue is full; `cudaStreamQuery` never waits for another thread's enqueue | each stream has its own queue and holds at most 48 of its 64 command-buffer slots (in flight, open, or being created by racing threads); at that budget it waits for the oldest **without its lock**, and `commandBuffer` is called without the lock and never blocks. `query`, `poll` and event queries never wait for a blocked enqueuer. Callers must not enqueue (or call `pending_value`) while holding a lock one of the stream's host callbacks takes | none (equivalent) |
+| Many streams | no practical limit on streams with pending work | one queue per stream, so any number of streams can hold open work at once (160 tested; a shared queue hung at 64, so it was removed) | none (equivalent) |
 | Out-of-bounds device writes | usually `cudaErrorIllegalAddress` (sticky) | silent, and the write lands in other live allocations, also under shader validation | **parity item for H1c (fault word / bounds checks)** |
-| `SP1_METAL_STREAM_QUEUES` | — | Metal-only measurement knob, default `per-stream` | none |
 
 ## Fix round 1
 
@@ -295,3 +298,35 @@ Logs are in `/Users/user/zkminer/scratch/sp1/W1/H1b/r2/`.
 
 - Target dir: `/Users/user/zkminer/deps/sp1-wt-H1b/target`. Delete it at merge.
 - Rerun the measurements with `cargo test --release -p sp1-gpu-sys --test metal_stream -- --ignored --nocapture --test-threads=1 measure` under plain `gpu-run`, on a quiet machine. The long-wait probe: `cargo test --release -p sp1-gpu-sys --test metal_stream_fault -- --ignored --nocapture probe_long` (about 25 s, exclusive lock).
+
+## Fix round 4
+
+Answers review round 3 (`/Users/user/zkminer/scratch/sp1/W1/H1b-r3-issues.json`) and PLAN E-W1-1. Logs are in `/Users/user/zkminer/scratch/sp1/W1/H1b/r4/`.
+
+| Finding (severity) | Resolution |
+|---|---|
+| With `SP1_METAL_STREAM_QUEUES=shared`, open command buffers held the shared queue's 64 slots, so the 65th stream with open work hung in `commandBuffer` for good (major; reviewer probe `q4` hung at stream index 64; also raised as a minor by the tests reviewer) | **The shared mode is removed** (the safest of E-W1-1's options): `QueueMode`, `QUEUE_MODE_ENV`, `SHARED_QUEUE` and `StreamConfig::queue` are gone, and every stream creates its own queue. Its only use was the A/B measurement, whose result (per-stream) is recorded above; a budget across streams would have needed a stream to commit or refuse because of other streams' open work. `SP1_METAL_STREAM_QUEUES` is no longer read. **Regression test** `more_than_64_streams_with_open_command_buffers`: 160 streams (more than cudart's 128) each hold an open command buffer at once, from one thread and then from 8 threads behind a barrier, inside a 60 s watchdog so a hang fails instead of stalling. It passes in 363.5 ms / 14.4 ms (debug build, `tests-1.log`). **Mutation M8**: all streams on one queue (the removed mode) makes it fail with `one thread: no return within 60s (hung)` (`mutations.log`). Since only one mode exists, "every supported mode" is this one. |
+| `MAX_IN_FLIGHT`'s margin could be exceeded by threads racing on one stream: each created a spare after the check, so 48 in flight plus 16 or more racers passed 64 and blocked in `commandBuffer` (minor, raised twice: a stall, and the note's "never blocks" overstated it) | `State::creating` counts the command buffers threads are creating. `lock_open` creates one only while `in_flight + creating < MAX_IN_FLIGHT`, and a spare that lost the race is released before its count is decremented. The open command buffer comes from a counted spare, so in flight + open + creating ≤ 48 at all times, and `commandBuffer` on a stream's own queue never blocks, for any number of threads. **Regression test** `racing_threads_stay_within_the_command_buffer_budget`: 64 threads × 4 timing records pile up behind a host callback held by a lock; the test then takes the remaining 16 slots with raw `commandBuffer` calls, which must return within 1 s. **Mutation M7** (the round-3 check without `creating`): fails 3/3 (`the stream held more than 48 of its queue's 64 slots`). |
+| `pending_value`, `record`, `wait_for_event` and `encode_*` can wait at the budget; the rule for callers holding a lock a host callback takes was not stated (minor) | Stated in the module doc ("Rule for callers that hold locks"): do not enqueue on a stream or call `pending_value` while holding a lock one of its host callbacks takes (H1a's `cuda_free_async`, H1c's launches); `query`, `poll`, `completed_value` and event queries never wait. Also in the PARITY row. |
+| `poll_all`'s doc said a stream whose lock is held "is polled by the holder" (minor) | Reworded: such a stream is skipped, and its failure is found at that stream's next flush, poll, query or wait (later, never lost). |
+| `orphans_are_pruned_when_streams_drop` slept a fixed 200 ms and failed under GPU contention (minor) | It now waits (up to 30 s) for the orphans to drop below 50, dropping one more busy stream per round to trigger pruning, and drops 300 streams instead of 2,000. |
+| Dropping ~2,000 busy streams under contention pushed other tests' gated command buffers past the 5 s watchdog (minor, pre-existing) | Added to "Not covered, and known limits"; the test drops 300. Contention run below: 0 timeouts. |
+| Short command buffers reach about half of raw Metal's GPU throughput; the cause is the per-command-buffer GPU signal/wait chain, not the throttle (minor, from rounds 0-1) | Recorded in "Not covered, and known limits" with the reviewer's numbers, as a hand-off to H1c and the later optimisation item. Not changed here. |
+| Found in this round: `callback_thread_exits_when_idle_and_restarts` failed 3/30 in the contention run (an idle callback thread holds the stream for a moment while it checks for a last job) | The test now waits up to 10 s for the strong count to reach 0 instead of asserting it at once. Test-only timing; the thread still exits. |
+
+**Cost of the change**, measured (`measure.log`): release, exclusive `gpu-run`, load average 10-13 (not quiet). `measure_command_buffer_boundaries`: order on 15.43 µs per command buffer [15.18, 16.19], order off 15.21 µs; H2D pattern 38.4 µs per iteration [38.0, 38.6]. These match round 1-2 (15.3 µs, 39-40 µs). `measure_stream_patterns` (per-stream half of the old `measure_queue_modes`): TaskScope shape 51.7 ms per 1,000 iterations, two independent streams 43.6 ms, callback round trip 136.6 µs, tiny sync 136.7 µs, another stream behind a 20 ms callback 2.09 ms; one stream 80 slow dispatches 85.3 ms.
+
+**Gates in this round**
+
+| Gate | Result |
+|---|---|
+| `metal_stream` + `metal_stream_fault` under `gpu-run --light` | 30/30 (3 ignored) and 1/1 (2 ignored) (`tests-1.log`, and again after the last edit `tests-final.log`) |
+| G-DET | both binaries 15× in sequence: 15/15 and 15/15 (`det-*.log`). Contention: 10 `metal_stream` processes at once under one `gpu-run --light`, 3 rounds: 30/30 after the idle-thread test fix (before it 27/30, the 3 failures being that test), 0 GPU timeouts (`conc/`) |
+| Mutations | M7 fails 3/3, M8 fails (hang caught by the watchdog); source restored and compared with `cmp` (`mutations.log`) |
+| G-VAL (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`) | both binaries pass, banners present, no validation messages (`gval.log`) |
+| Clippy, `SP1_GPU_BACKEND=metal` and `none` (`--no-deps --all-targets --all-features -D warnings -A incomplete-features`) | pass, pass (`clippy-metal.log`, `clippy-none.log`); no allow attributes |
+| `cargo +1.97.1 fmt -p sp1-gpu-sys -- --check` | clean |
+| G-REG Linux (`cargo +1.97.1 check -p sp1-gpu-sys --tests --target x86_64-unknown-linux-gnu`, backend unset) | pass (`greg-linux.log`) |
+| H0 tests | 3/3 and 8/8 (`h0-tests.log`) |
+
+Files changed: `sys/src/metal/stream.rs`, `sys/src/metal/event.rs` (doc line), `sys/tests/metal_stream.rs`, `sys/tests/metal_stream_fault.rs`, this note. No shared file (build.rs, `metal/mod.rs`, kernel table, Cargo files, PARITY.md) was touched; the PARITY rows above replace the `SP1_METAL_STREAM_QUEUES` row and add "Many streams".

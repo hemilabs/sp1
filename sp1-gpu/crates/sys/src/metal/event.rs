@@ -3,8 +3,8 @@
 //! An event records a position on a stream: the stream and the value its timeline
 //! `MTLSharedEvent` reaches once the work submitted before the record is done (see
 //! `stream.rs`). Recording commits the stream's open command buffer, so a later
-//! `cuda_stream_wait_event` on any stream, whether it has its own queue or shares one, waits only
-//! for a command buffer that is already committed.
+//! `cuda_stream_wait_event` on any stream waits only for a command buffer that is already
+//! committed.
 //!
 //! As on CUDA:
 //! - an event that was never recorded is complete: query succeeds, synchronize returns at once

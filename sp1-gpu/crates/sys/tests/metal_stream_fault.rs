@@ -19,15 +19,15 @@ use metal_stream_common::*;
 use sp1_gpu_sys::metal::event::Event;
 use sp1_gpu_sys::metal::status;
 use sp1_gpu_sys::metal::stream::{
-    clear_device_error, device_error, synchronize_all, QueueMode, Stream, StreamConfig,
+    clear_device_error, device_error, synchronize_all, Stream, StreamConfig,
 };
 use sp1_gpu_sys::runtime::CudaRustError;
 
 const N: u32 = 1 << 16;
 const ITERS: u32 = 20_000;
 
-fn config(queue: QueueMode) -> StreamConfig {
-    StreamConfig { queue, order_command_buffers: true, fence_encoders: true }
+fn config() -> StreamConfig {
+    StreamConfig { order_command_buffers: true, fence_encoders: true }
 }
 
 #[track_caller]
@@ -52,10 +52,9 @@ unsafe extern "C" fn fail_callback(_: *mut c_void) {
 /// A failed command buffer on `sa` (injected: committed without its last commands, as one the
 /// GPU aborted) fails the stream, the stream waiting for it and an unrelated stream; nothing
 /// hangs, and the waiter's dependent work never runs on the missing input.
-fn failure_is_device_wide(mode: QueueMode) {
+fn failure_is_device_wide() {
     FAIL_CALLBACK_RAN.store(0, Ordering::SeqCst);
-    let (sa, sb, sc) =
-        (Stream::new(config(mode)), Stream::new(config(mode)), Stream::new(config(mode)));
+    let (sa, sb, sc) = (Stream::new(config()), Stream::new(config()), Stream::new(config()));
     let (a, b) = (buffer(N as usize, 0), buffer(N as usize, 0));
     launch(&sa, &kernels().slow_write, slow(&a, N, ITERS, 5), &[&a]);
     sa.fail_next_command_buffer();
@@ -68,12 +67,12 @@ fn failure_is_device_wide(mode: QueueMode) {
     let t = Instant::now();
     // The waiter reports the failure (it is found from its own host wait).
     let msg = expect_err(sb.synchronize(), "waiter");
-    assert!(msg.contains("failed") && msg.contains("injected"), "{mode:?}: {msg}");
+    assert!(msg.contains("failed") && msg.contains("injected"), "{msg}");
     let err = match sa.synchronize() {
         Err(err) => err,
-        Ok(()) => panic!("{mode:?}: the injected failure was not reported"),
+        Ok(()) => panic!("the injected failure was not reported"),
     };
-    assert!(t.elapsed() < Duration::from_secs(5), "{mode:?}: {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert_eq!(status::message(err).unwrap(), msg);
     // Sticky on every stream and event; later calls fail fast.
     assert!(sa.query() == err && sb.query() == err && sc.query() == err);
@@ -86,20 +85,19 @@ fn failure_is_device_wide(mode: QueueMode) {
     assert!(device_error() == Some(err));
     assert!(
         wait_until(Duration::from_secs(5), || FAIL_CALLBACK_RAN.load(Ordering::SeqCst) == 1),
-        "{mode:?}: callback on the failed stream did not run"
+        "callback on the failed stream did not run"
     );
     // The timeline is not released from the CPU: the failed value is not reported done, and the
     // waiter's copy never ran on the missing input.
-    assert!(sa.completed_value() < 1, "{mode:?}: {}", sa.completed_value());
-    assert_eq!(mismatches(&b, N as usize, 0), 0, "{mode:?}: the waiter's copy ran");
+    assert!(sa.completed_value() < 1, "{}", sa.completed_value());
+    assert_eq!(mismatches(&b, N as usize, 0), 0, "the waiter's copy ran");
 }
 
 /// cudart's H2D aux pattern (`cuda/src/task.rs:537-566`): the last copy of a shard runs on the
 /// aux stream, main waits for `copy_done` and computes. If that copy fails, main must fail too,
 /// whether the failed command buffer stops before its event signals or still signals them.
 fn aux_copy_failure_fails_main(after_signals: bool) {
-    let (main, aux) =
-        (Stream::new(config(QueueMode::PerStream)), Stream::new(config(QueueMode::PerStream)));
+    let (main, aux) = (Stream::new(config()), Stream::new(config()));
     let (src, staged, out) = (buffer(N as usize, 3), buffer(N as usize, 0), buffer(N as usize, 0));
     let copy_done = Event::new(false);
     aux.encode_blit(|enc| enc.copy_from_buffer(&src, 0, &staged, 0, src.length())).must();
@@ -121,10 +119,10 @@ fn aux_copy_failure_fails_main(after_signals: bool) {
 /// set: the encoder is ended (Metal's API validation asserts otherwise), and destroy reports the
 /// error.
 fn destroy_after_error_ends_the_open_encoder() {
-    let open = Stream::new(config(QueueMode::PerStream));
+    let open = Stream::new(config());
     let a = buffer(N as usize, 0);
     launch(&open, &kernels().slow_write, slow(&a, N, 10, 1), &[&a]);
-    let failing = Stream::new(config(QueueMode::PerStream));
+    let failing = Stream::new(config());
     launch(&failing, &kernels().slow_write, slow(&a, N, 10, 2), &[&a]);
     failing.fail_next_command_buffer();
     expect_err(failing.synchronize(), "failing stream");
@@ -137,7 +135,7 @@ fn destroy_after_error_ends_the_open_encoder() {
 /// A stream dropped while its failing command buffer is still running: the failure is still
 /// found, by `synchronize_all` (`cuda_device_synchronize`).
 fn failure_on_a_dropped_stream_is_found() {
-    let s = Stream::new(config(QueueMode::PerStream));
+    let s = Stream::new(config());
     let a = buffer(N as usize, 0);
     launch(&s, &kernels().slow_write, slow(&a, N, ITERS * 4, 1), &[&a]);
     s.fail_next_command_buffer_after_signals();
@@ -151,8 +149,7 @@ fn failure_on_a_dropped_stream_is_found() {
 /// stream waits for, on the stream and on an event recorded there (cudart's
 /// `OwnedTask::is_finished` and `Task::drop` only query).
 fn query_alone_reports_a_dependency_failure() {
-    let (sa, sb) =
-        (Stream::new(config(QueueMode::PerStream)), Stream::new(config(QueueMode::PerStream)));
+    let (sa, sb) = (Stream::new(config()), Stream::new(config()));
     let (a, b) = (buffer(N as usize, 0), buffer(N as usize, 0));
     let (ea, eb) = (Event::new(false), Event::new(false));
     launch(&sa, &kernels().slow_write, slow(&a, N, 10, 1), &[&a]);
@@ -190,8 +187,8 @@ unsafe extern "C" fn sleep_6s(_: *mut c_void) {
 /// for about 5 s (`probe_long_gpu_waits`). The failure is reported with Metal's own message, on
 /// the stream and on every other one.
 fn real_gpu_timeout_is_reported() {
-    let s = Stream::new(config(QueueMode::PerStream));
-    let other = Stream::new(config(QueueMode::PerStream));
+    let s = Stream::new(config());
+    let other = Stream::new(config());
     let a = buffer(N as usize, 0);
     launch(&s, &kernels().slow_write, slow(&a, N, 1, 1), &[&a]);
     s.launch_host_function(sleep_6s, std::ptr::null_mut()).must();
@@ -205,9 +202,7 @@ fn real_gpu_timeout_is_reported() {
 
 #[test]
 fn failures_are_sticky_for_the_device() {
-    // Per-stream queues first: a failure leaves the command buffers that wait for it blocked on
-    // the GPU, which in shared-queue mode blocks that queue for the rest of the process.
-    failure_is_device_wide(QueueMode::PerStream);
+    failure_is_device_wide();
     reset();
     aux_copy_failure_fails_main(false);
     reset();
@@ -220,8 +215,6 @@ fn failures_are_sticky_for_the_device() {
     query_alone_reports_a_dependency_failure();
     reset();
     real_gpu_timeout_is_reported();
-    reset();
-    failure_is_device_wide(QueueMode::Shared);
     reset();
 }
 
@@ -285,8 +278,7 @@ unsafe extern "C" fn sleep_7s(_: *mut c_void) {
 #[ignore = "takes about 20 s and may set the device error; run alone"]
 fn probe_long_gpu_waits() {
     // 1. Stream B waits for 7 s of work on stream A.
-    let (sa, sb) =
-        (Stream::new(config(QueueMode::PerStream)), Stream::new(config(QueueMode::PerStream)));
+    let (sa, sb) = (Stream::new(config()), Stream::new(config()));
     let (a, b) = (buffer(N as usize, 0), buffer(N as usize, 0));
     let t = Instant::now();
     for i in 0..1600 {
@@ -308,7 +300,7 @@ fn probe_long_gpu_waits() {
     let _ = sa.synchronize();
     reset();
     // 2. One command buffer with about 8 s of work, then one that waits for it on the same stream.
-    let s1 = Stream::new(config(QueueMode::PerStream));
+    let s1 = Stream::new(config());
     let t = Instant::now();
     for i in 0..1600 {
         launch(&s1, &kernels().slow_write, slow(&a, N, ITERS * 5, i), &[&a]);
@@ -323,7 +315,7 @@ fn probe_long_gpu_waits() {
     );
     reset();
     // 3. The next command buffer of a stream waits for a 7 s host callback.
-    let s = Stream::new(config(QueueMode::PerStream));
+    let s = Stream::new(config());
     let t = Instant::now();
     launch(&s, &kernels().slow_write, slow(&a, N, 1, 1), &[&a]);
     s.launch_host_function(sleep_7s, std::ptr::null_mut()).must();
@@ -332,7 +324,7 @@ fn probe_long_gpu_waits() {
     // Another stream waits for the command buffer that times out.
     let e = Event::new(false);
     e.record(&s).must();
-    let other = Stream::new(config(QueueMode::PerStream));
+    let other = Stream::new(config());
     e.make_wait(&other).must();
     launch(&other, &kernels().copy, copy(&a, &b, N), &[&a, &b]);
     let other_value = other.flush().must();
