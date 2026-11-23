@@ -8,3 +8,4 @@ Owners (`docs/metal-port/PLAN.md` section 6, wave 1):
 - `fields/{septic,bn254_fr}.h`: F2.
 - `compat.h`: F3.
 - `logup_gkr/gkr.h`: I2a (LogUp-GKR layer types, circuit helpers, block reduction; I2b includes it).
+- `zerocheck/zerocheck.h`: I3a (wave 2); I3b adds the interpreter kernels' helpers.

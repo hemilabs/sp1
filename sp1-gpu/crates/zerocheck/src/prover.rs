@@ -2015,8 +2015,14 @@ fn compute_padded_row_adjustment(
         // Cooperative path (one 32-thread block per chunk over its level
         // schedule) unless disabled; every Sequential chunk has a schedule and
         // the zero-instruction GKR carriers contribute zero either way.
-        let use_coop = std::env::var("SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY").is_err();
         let max_phys = tier.static_host.iter().map(|c| c.coop_n_phys).max().unwrap_or(0);
+        // Metal arm (docs/metal-port/PLAN.md H3, I3a): threadgroup memory is capped at 32 KiB, so
+        // a tier whose value slots do not fit takes the tiered kernel below, which gives the same
+        // result bit for bit (pad_adj.cu); CUDA and the other backends launch the cooperative
+        // kernel as before.
+        let coop_fits = sp1_gpu_cudart::sys::BACKEND != "metal"
+            || (max_phys as usize) * std::mem::size_of::<Felt>() <= 32 * 1024;
+        let use_coop = std::env::var("SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY").is_err() && coop_fits;
         if use_coop {
             unsafe {
                 let args = args!(
