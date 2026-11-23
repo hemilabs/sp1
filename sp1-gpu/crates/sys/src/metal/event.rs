@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use metal::CommandBuffer;
 
-use super::status;
 use super::stream::{gpu_end_time, poll_all_now_and_then, stream_from_handle, Stream};
+use super::{launch, status};
 use crate::runtime::{CudaEventHandle, CudaRustError, CudaStreamHandle};
 
 /// Where an event was last recorded.
@@ -85,15 +85,20 @@ impl Event {
             };
         }
         r.stream.settle(r.value);
+        // H1c: the fault words of the kernels that completed become the device error.
+        launch::check_faults();
         status::from_result(r.stream.poll())
     }
 
     /// `cuda_event_synchronize`.
     pub fn synchronize(&self) -> Result<(), CudaRustError> {
-        match self.last() {
-            None => Ok(()),
-            Some(r) => r.stream.wait_value(r.value),
-        }
+        let Some(r) = self.last() else { return Ok(()) };
+        // H1c: a host wait for the `SP1_METAL_PROFILE` counters, and the fault words checked
+        // once it is over.
+        let _wait = launch::profile::HostWait::start(launch::profile::WaitKind::EventSync);
+        r.stream.wait_value(r.value)?;
+        launch::check_faults();
+        r.stream.poll()
     }
 
     /// `cuda_stream_wait_event`: later work on `stream` waits for this event's last record.
