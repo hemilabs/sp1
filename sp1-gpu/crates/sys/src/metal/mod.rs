@@ -35,3 +35,6 @@ pub mod entry;
 pub mod info;
 pub mod pso;
 pub mod status;
+
+// H2: the getter -> pipeline table.
+pub mod kernels;
