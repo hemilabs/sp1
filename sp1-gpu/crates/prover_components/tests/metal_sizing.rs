@@ -29,6 +29,7 @@ const SIZING_ENV: &[&str] = &[
     "SP1_GPU_DROP_LDES",
     "SP1_GPU_RECOMPUTE_FIRST_LAYER",
     "SP1_GPU_RECURSION_STREAM",
+    "SP1_WORKER_RECORD_TURNS",
 ];
 
 fn metal() -> bool {
@@ -125,6 +126,37 @@ fn metal_host_memory_query() {
     }
     run_child("child_host_memory", &[]);
     run_child("child_host_memory", &[("SP1_METAL_MAX_WORKING_SET_BYTES", "16G")]);
+    // The phys_footprint term: with no reserve and the allocator's bytes only, the budget's free
+    // bytes are the whole budget, so the footprint term is the smaller one.
+    run_child(
+        "child_host_memory_footprint",
+        &[("SP1_METAL_BUDGET_SCOPE", "allocator"), ("SP1_METAL_HOST_RESERVE_BYTES", "0")],
+    );
+}
+
+/// E-W0-10: the record gate (sp1-prover's core shard records traced at once) takes its default
+/// from the tier on Metal, not from the falling host-memory figure.
+#[test]
+fn metal_record_turns() {
+    if !metal() || is_child() {
+        return;
+    }
+    // This Mac's tier, then the 24 GB tier.
+    run_child("child_record_turns", &[("V1P_EXPECT_CAP", "3")]);
+    // With the figure below 24 GiB, as after the worker's start-up buffers (a 6 GiB host reserve
+    // stands in for them here, allocating nothing): the memory term would give 2, the tier keeps 3.
+    run_child(
+        "child_record_turns",
+        &[
+            ("SP1_METAL_HOST_RESERVE_BYTES", "6G"),
+            ("V1P_EXPECT_CAP", "3"),
+            ("V1P_EXPECT_MEMORY_TERM", "2"),
+        ],
+    );
+    run_child(
+        "child_record_turns",
+        &[("SP1_METAL_MAX_WORKING_SET_BYTES", "16G"), ("V1P_EXPECT_CAP", "2")],
+    );
 }
 
 /// The parent of the allocation test, separate so that it can run under an exclusive gpu-run: it
@@ -299,4 +331,65 @@ fn child_host_memory() {
         if a0 < 18 * GIB { "yes" } else { "no" }
     );
     drop((held, heap));
+}
+
+/// The footprint half of the host-memory figure: heap this process touches lowers it, by what it
+/// touched, when the budget's free bytes do not already count it.
+#[test]
+fn child_host_memory_footprint() {
+    if !is_child() {
+        return;
+    }
+    use sp1_recursion_gnark_ffi::host_memory;
+    sp1_gpu_prover::register_metal_host_memory();
+    let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    assert_eq!(free, total, "allocator scope, no reserve, nothing allocated");
+    let a1 = host_memory::available().unwrap();
+    assert!(a1 < total as u64, "the footprint term applies: {a1} {total}");
+    let heap = vec![1u8; 1 << 29];
+    let a2 = host_memory::available().unwrap();
+    // 512 MiB touched lowers the figure by at least that, less a 16 MiB slack for what the
+    // allocator may give back meanwhile, and by no more than 64 MiB on top.
+    let fall = a1.saturating_sub(a2);
+    assert!(fall + (16 << 20) >= GIB / 2 && fall <= GIB / 2 + (64 << 20), "{a1} -> {a2}");
+    let (free_after, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    assert_eq!(free_after, total, "the heap is not in the budget's free bytes");
+    eprintln!(
+        "footprint term: {a1} bytes, {a2} with 512 MiB of heap touched (a drop of {fall} \
+         bytes); the budget's free bytes stayed {free_after}"
+    );
+    drop(std::hint::black_box(heap));
+}
+
+/// The record gate's default on Metal: the tier's cap and the core-count rule, whatever the
+/// host-memory figure says (it falls with the start-up buffers; 512 MiB held here).
+#[test]
+fn child_record_turns() {
+    if !is_child() {
+        return;
+    }
+    let cap = env_u64("V1P_EXPECT_CAP") as usize;
+    let tier = metal_sizing().unwrap();
+    assert_eq!(tier.max_record_turns, cap);
+    let cores = std::thread::available_parallelism().unwrap().get();
+    // Before anything registers: macOS's memory is unknown, the core-count rule alone.
+    let by_cores = (cores / 8).max((cores / 4).min(3)).max(2);
+    assert_eq!(sp1_prover::worker::default_worker_record_turns(), by_cores);
+    sp1_gpu_prover::register_metal_host_memory();
+    sp1_gpu_prover::register_metal_record_turns(&tier);
+    let held = trace_buffers::<u32>(1 << 27, 1, false);
+    let available = sp1_recursion_gnark_ffi::host_memory::available().unwrap();
+    let turns = sp1_prover::worker::default_worker_record_turns();
+    assert_eq!(turns, by_cores.min(cap).max(2));
+    let memory_term = by_cores.min((available / (8 * GIB)) as usize).max(2);
+    if let Ok(expect) = std::env::var("V1P_EXPECT_MEMORY_TERM") {
+        assert_eq!(memory_term, expect.parse::<usize>().unwrap(), "{available}");
+        assert_ne!(turns, memory_term, "the tier decides, not the figure");
+    }
+    eprintln!(
+        "record turns: {turns} ({cores} cores, tier cap {cap}); host-memory figure {available} \
+         bytes ({:.2} GiB) with 512 MiB held, which by 8 GiB a turn would give {memory_term}",
+        available as f64 / GIB as f64
+    );
+    drop(held);
 }

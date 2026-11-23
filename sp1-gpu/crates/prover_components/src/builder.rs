@@ -199,6 +199,21 @@ pub fn register_metal_host_memory() {
     }
 }
 
+/// On Metal, sets sp1-prover's record gate default (how many core shard records are traced at
+/// once) from `tier.max_record_turns` and the core count, in place of the gate's memory term: the
+/// host-memory figure registered by [`register_metal_host_memory`] falls with the prover's own
+/// start-up buffers, so that term would depend on what is allocated when the first core shard
+/// builds the gate (E-W0-10). `SP1_WORKER_RECORD_TURNS` still overrides it. Called by
+/// [`try_cuda_worker_builder_with_machine`]; does nothing on CUDA, HIP and SYCL.
+pub fn register_metal_record_turns(tier: &MetalTier) {
+    #[cfg(target_os = "macos")]
+    if is_metal() {
+        sp1_prover::worker::set_unified_memory_record_turns_cap(tier.max_record_turns);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = tier;
+}
+
 /// [`metal_sizing`] for the helpers that run after [`check_gpu_sizing`]: a caller that skipped the
 /// check gets the refusal's message as a panic.
 fn metal_tier_or_panic() -> MetalTier {
@@ -480,8 +495,12 @@ pub async fn try_cuda_worker_builder_with_machine(
 ) -> Result<SP1WorkerBuilder<SP1CudaProverComponents>, MetalSizingError> {
     check_gpu_sizing()?;
     let metal = if is_metal() { Some(metal_sizing()?) } else { None };
-    // Before anything reads `host_memory::available()` (the worker config below, the final wrap).
+    // Before anything reads `host_memory::available()` (the worker config below, the final wrap)
+    // or builds the record gate (the first core shard).
     register_metal_host_memory();
+    if let Some(tier) = &metal {
+        register_metal_record_turns(tier);
+    }
 
     // gnark's Groth16 prover runs its quotient polynomial and MSMs on this GPU where the build has
     // them (HIP and SYCL; SP1_GROTH16_GPU=0 keeps them on the CPU).

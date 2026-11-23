@@ -93,6 +93,11 @@ pub struct MetalTier {
     pub shrink_persistent_pk: bool,
     /// Whether the wrap prover keeps its proving key (CUDA: total of 24 GiB or more).
     pub wrap_persistent_pk: bool,
+    /// The most core shard records traced at once (sp1-prover's record gate, at least 2 there):
+    /// replaces the gate's memory term (8 GiB of available memory a turn) on Metal, whose
+    /// host-memory figure falls with the prover's own start-up buffers. The core-count rule still
+    /// applies (3 from 12 cores). `SP1_WORKER_RECORD_TURNS` overrides it.
+    pub max_record_turns: usize,
 }
 
 /// The Metal tier table, smallest first. Every tier has `trace_buffers <= 2`, single stream, no
@@ -119,6 +124,8 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         // CUDA's rule (`total < 24 GiB`), on the budget.
         shrink_persistent_pk: false,
         wrap_persistent_pk: false,
+        // CUDA's memory term on a 16-18 GiB budget (16 / 8 GiB a turn).
+        max_record_turns: 2,
     },
     MetalTier {
         name: "32-48 GB (first tuned tier)",
@@ -142,6 +149,9 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         normalize_program_cache_size: METAL_NORMALIZE_PROGRAM_CACHE_SIZE,
         shrink_persistent_pk: true,
         wrap_persistent_pk: true,
+        // What this Mac (18 cores) took before the host-memory figure existed, and what P1-EXEC
+        // measured (K=3: 70.5 M cycles/s CPU tracegen vs 41.4 at K=1). K=2 is not measured.
+        max_record_turns: 3,
     },
     MetalTier {
         name: "64 GB+ (high end)",
@@ -163,6 +173,9 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         normalize_program_cache_size: METAL_NORMALIZE_PROGRAM_CACHE_SIZE,
         shrink_persistent_pk: true,
         wrap_persistent_pk: true,
+        // The core-count rule's most below 32 cores; budgets of 40 GiB or more would allow 5 by
+        // CUDA's memory term. More turns are PAR8's.
+        max_record_turns: 3,
     },
 ];
 
@@ -288,6 +301,9 @@ mod tests {
             last_threshold = tier.element_threshold;
         }
         assert_eq!(METAL_TIERS[0].element_threshold, 1 << 27);
+        // The record gate: 2 on 24 GB Macs, 3 from the 32-48 GB tier up (this Mac's K=3).
+        let turns: Vec<_> = METAL_TIERS.iter().map(|t| t.max_record_turns).collect();
+        assert_eq!(turns, [2, 3, 3]);
         assert_eq!(METAL_TIERS[2].element_threshold, 285_212_672);
     }
 
