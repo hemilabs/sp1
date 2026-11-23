@@ -2,7 +2,9 @@
 //!
 //! On a Mac the GPU and the host share one memory pool, so the allocator works against a single
 //! budget: `SP1_METAL_MAX_WORKING_SET_BYTES` when it is set (capped at the device's
-//! `recommendedMaxWorkingSetSize`), else `recommendedMaxWorkingSetSize` itself. An allocation
+//! `recommendedMaxWorkingSetSize`), else its alias `RISC0_METAL_MAX_WORKING_SET_BYTES` (the name
+//! `~/zkminer/bin/gpu-run` exports for every run class; item T4), else
+//! `recommendedMaxWorkingSetSize` itself. An allocation
 //! that would take the process past it fails with an out-of-memory error, after the allocator has
 //! evicted its cached blocks, instead of running into the OS memory-pressure path.
 //! `cuda_mem_get_info` reports `(budget - in use - host reserve, budget)`.
@@ -17,6 +19,13 @@ use std::sync::{
 /// 28 GiB for 36 GB (PLAN section 3.7). A value above `recommendedMaxWorkingSetSize` is capped at
 /// it; a malformed or zero value is reported on stderr and ignored.
 pub const MAX_WORKING_SET_ENV: &str = "SP1_METAL_MAX_WORKING_SET_BYTES";
+
+/// An alias of [`MAX_WORKING_SET_ENV`], read only when that is unset or malformed (item T4,
+/// PLAN section 3.7). `~/zkminer/bin/gpu-run` exports this name (2 GiB for `--light`, 16 GiB
+/// for heavy and `--huge` runs, or `--budget SIZE`), so an SP1 process started under gpu-run
+/// gets its class's budget without a second variable, and a command that sets it inside a gpu-run
+/// (a per-arm budget, as risc0's `wrun.sh` does) is honoured too. Same syntax.
+pub const MAX_WORKING_SET_ALIAS_ENV: &str = "RISC0_METAL_MAX_WORKING_SET_BYTES";
 
 /// What `cuda_mem_get_info` keeps back from the free memory it reports, for the host side of the
 /// prover that shares the pool (CPU tracegen, the executor, bincode buffers). Bytes with the same
@@ -56,6 +65,9 @@ pub enum LimitSource {
     Device,
     /// [`MAX_WORKING_SET_ENV`] (possibly capped at the device's limit).
     Env,
+    /// [`MAX_WORKING_SET_ALIAS_ENV`], with [`MAX_WORKING_SET_ENV`] unset or malformed (possibly
+    /// capped at the device's limit).
+    AliasEnv,
     /// [`set_limit_override`].
     Override,
 }
@@ -131,7 +143,7 @@ fn device_limits() -> Option<DeviceLimits> {
 
 /// The environment's settings, read once.
 struct EnvSettings {
-    limit: Option<u64>,
+    limit: Option<(u64, LimitSource)>,
     host_reserve: Option<u64>,
     pool_cap: Option<u64>,
     scope: BudgetScope,
@@ -140,7 +152,9 @@ struct EnvSettings {
 fn env_settings() -> &'static EnvSettings {
     static ENV: OnceLock<EnvSettings> = OnceLock::new();
     ENV.get_or_init(|| EnvSettings {
-        limit: env_bytes(MAX_WORKING_SET_ENV),
+        limit: env_bytes(MAX_WORKING_SET_ENV)
+            .map(|b| (b, LimitSource::Env))
+            .or_else(|| env_bytes(MAX_WORKING_SET_ALIAS_ENV).map(|b| (b, LimitSource::AliasEnv))),
         host_reserve: match std::env::var(HOST_RESERVE_ENV) {
             // Zero is a valid reserve, which `parse_bytes` rejects.
             Ok(v) if v.trim() == "0" => Some(0),
@@ -196,8 +210,8 @@ pub fn budget() -> Option<Budget> {
     let over = LIMIT_OVERRIDE.load(Ordering::SeqCst);
     let (limit, source) = if over > 0 {
         (over.min(device.working_set), LimitSource::Override)
-    } else if let Some(limit) = env.limit {
-        (limit.min(device.working_set), LimitSource::Env)
+    } else if let Some((limit, source)) = env.limit {
+        (limit.min(device.working_set), source)
     } else {
         (device.working_set, LimitSource::Device)
     };
