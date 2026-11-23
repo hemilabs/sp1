@@ -90,6 +90,34 @@ pub fn r1cs_solver_entry_points() -> Option<(usize, usize, usize)> {
         None
     }
 }
+/// The most threads one threadgroup of kernel `ptr` (a getter's pointer) may have on this device,
+/// for callers that size their blocks to it (docs/metal-port/PLAN.md X4).
+///
+/// On Metal this is the pipeline's `maxTotalThreadsPerThreadgroup`, which can be below the
+/// kernel's declared `[[max_total_threads_per_threadgroup]]` for register-heavy kernels and
+/// differs between Apple GPU families. The first call builds the pipeline (or takes it from the
+/// PSO cache), as the kernel's first launch would.
+///
+/// `None` on CUDA, HIP and SYCL, whose callers keep their fixed block sizes. Also `None` on Metal
+/// for a pointer that no getter returned, an unported kernel, or a pipeline that cannot be built;
+/// the launch then reports the error and names the kernel.
+pub fn max_threads_per_block(ptr: &runtime::KernelPtr) -> Option<u32> {
+    #[cfg(metal_backend)]
+    {
+        let id = metal::kernels::kernel_id(ptr)?;
+        let desc = &metal::kernels::KERNELS[id];
+        if desc.status == metal::kernels::KernelStatus::Unported {
+            return None;
+        }
+        metal::launch::pipeline_for(id, desc).ok().map(|p| p.max_total_threads_per_threadgroup)
+    }
+    #[cfg(not(metal_backend))]
+    {
+        let _ = ptr;
+        None
+    }
+}
+
 pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;

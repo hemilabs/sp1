@@ -71,6 +71,150 @@ const SMALL_LAYER_MAX_LOG: usize = 14;
 const SMALL_BATCH_LAYERS: usize = 8;
 /// Block size of the one-thread-per-node fast compress kernel.
 const FAST_COMPRESS_BLOCK: u32 = 128;
+/// Generic path: layers with fewer than `2^GENERIC_BATCH_THRESHOLD` nodes are batched.
+const GENERIC_BATCH_THRESHOLD: usize = 7;
+/// Generic path: threads of the batched compress launch.
+const GENERIC_BATCHED_BLOCK: u32 = 128;
+/// Threads per block of the leaf hash, compute-paths and compute-openings launches, and the most
+/// threads per query of the bottom-path recompute launch.
+const ROW_BLOCK: u32 = 256;
+/// The smallest block a Metal launch is fitted to: one SIMD-group, which the quad kernels need.
+const MIN_FITTED_BLOCK: u32 = 32;
+
+/// Block sizes and batch depths of the Merkle launches.
+///
+/// CUDA, HIP and SYCL use fixed sizes ([`LaunchShape::CUDA`]). On Metal each size is fitted
+/// below its pipeline's `maxTotalThreadsPerThreadgroup` ([`LaunchShape::fitted`];
+/// docs/metal-port/PLAN.md X4). The leaf, layer, paths and openings kernels loop with a grid
+/// stride and the bottom-path kernel with a block stride, so their block size changes only
+/// timing. The two batched kernels cover a layer only if their block holds one thread (or quad)
+/// per node, so fewer layers are batched when their block is smaller. Digests do not depend on
+/// the shape (tested against the CPU tree with small limits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchShape {
+    /// Leaf hash: threads per block, one row per thread.
+    leaf_block: u32,
+    /// Fast path: the one-thread-per-node layer kernel.
+    fast_compress_block: u32,
+    /// Fast path: the quad small-layer kernel.
+    small_layer_block: u32,
+    /// Fast path: the top layers the batched small kernel covers in one block of
+    /// `max(4 * 2^(layers - 1), 32)` threads.
+    small_batch_layers: usize,
+    /// Generic path: the one-thread-per-node layer kernel.
+    compress_block: u32,
+    /// Generic path: layers with fewer than `2^batch_threshold` nodes are batched.
+    batch_threshold: usize,
+    /// Generic path: threads of the batched launch (at least `2^(batch_threshold - 1)`).
+    batched_block: u32,
+    /// Bottom-path recompute: the most threads per query.
+    bottom_block: u32,
+    /// Compute paths: threads per block.
+    paths_block: u32,
+    /// Compute openings: threads per block.
+    openings_block: u32,
+}
+
+/// Each Merkle kernel's `maxTotalThreadsPerThreadgroup` on this device (`None`: no limit known).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BlockLimits {
+    leaf: Option<u32>,
+    compress: Option<u32>,
+    batched: Option<u32>,
+    small_layer: Option<u32>,
+    batched_small: Option<u32>,
+    bottom: Option<u32>,
+    paths: Option<u32>,
+    openings: Option<u32>,
+}
+
+impl BlockLimits {
+    /// The limits of `K`'s kernels on this device (all `None` on CUDA, HIP and SYCL).
+    fn of<GC: IopCtx, K: MerkleTreeSingleLayerKernels<GC>>() -> Self {
+        let max = |ptr: KernelPtr| sp1_gpu_cudart::sys::max_threads_per_block(&ptr);
+        Self {
+            leaf: max(K::leaf_hash_kernel()),
+            compress: max(K::compress_layer_kernel()),
+            batched: max(K::compress_batched_kernel()),
+            small_layer: K::compress_small_layer_kernel().and_then(max),
+            batched_small: K::compress_batched_small_kernel().and_then(max),
+            bottom: max(K::recompute_bottom_paths_kernel()),
+            paths: max(K::compute_paths_kernel()),
+            openings: max(K::compute_openings_kernel()),
+        }
+    }
+}
+
+/// The largest power of two at most `wanted` (a power of two) and `limit`, and at least
+/// [`MIN_FITTED_BLOCK`]; `wanted` when there is no limit.
+fn fit_block(wanted: u32, limit: Option<u32>) -> u32 {
+    match limit {
+        None => wanted,
+        Some(limit) => {
+            let cap = wanted.min(limit).max(MIN_FITTED_BLOCK);
+            1 << cap.ilog2()
+        }
+    }
+}
+
+impl LaunchShape {
+    /// The CUDA sizes (upstream's tuning).
+    const CUDA: Self = Self {
+        leaf_block: ROW_BLOCK,
+        fast_compress_block: FAST_COMPRESS_BLOCK,
+        small_layer_block: FAST_COMPRESS_BLOCK,
+        small_batch_layers: SMALL_BATCH_LAYERS,
+        compress_block: 512,
+        batch_threshold: GENERIC_BATCH_THRESHOLD,
+        batched_block: GENERIC_BATCHED_BLOCK,
+        bottom_block: ROW_BLOCK,
+        paths_block: ROW_BLOCK,
+        openings_block: ROW_BLOCK,
+    };
+
+    /// The shape of this build's backend for the kernels `K`.
+    fn for_backend<GC: IopCtx, K: MerkleTreeSingleLayerKernels<GC>>() -> Self {
+        // Large layers get 512 threads per block on CUDA (upstream's tuning, #2893) and 128 on
+        // HIP, where `SP1_KERNEL` caps a block at 256.
+        // Metal arm (docs/metal-port/PLAN.md H3, X4): CUDA's sizes, each fitted below its
+        // pipeline's maxTotalThreadsPerThreadgroup, which is device-dependent and can be below the
+        // kernel's declared limit (P1-M14: M1-M4 unmeasured). On the M5 every limit is at least
+        // CUDA's size, so the shape is CUDA's.
+        match sp1_gpu_cudart::sys::BACKEND {
+            "hip" => Self { compress_block: 128, ..Self::CUDA },
+            "metal" => Self::fitted(Self::CUDA, &BlockLimits::of::<GC, K>()),
+            _ => Self::CUDA,
+        }
+    }
+
+    /// `base` with every block fitted below `limits`, and the batch depths reduced to what the
+    /// fitted batched blocks cover.
+    fn fitted(base: Self, limits: &BlockLimits) -> Self {
+        // The batched small kernel's block for `layers` top layers is 4 * 2^(layers - 1) threads.
+        let small_batch_threads = fit_block(
+            (SMALL_LAYER_THREADS_PER_NODE << (base.small_batch_layers - 1)).max(MIN_FITTED_BLOCK),
+            limits.batched_small,
+        );
+        let small_batch_layers = base
+            .small_batch_layers
+            .min((small_batch_threads / SMALL_LAYER_THREADS_PER_NODE).ilog2() as usize + 1);
+        // The generic batched kernel's top layer, 2^(threshold - 1) nodes, needs as many threads.
+        let batched_block = fit_block(base.batched_block, limits.batched);
+        let batch_threshold = base.batch_threshold.min(batched_block.ilog2() as usize + 1);
+        Self {
+            leaf_block: fit_block(base.leaf_block, limits.leaf),
+            fast_compress_block: fit_block(base.fast_compress_block, limits.compress),
+            small_layer_block: fit_block(base.small_layer_block, limits.small_layer),
+            small_batch_layers,
+            compress_block: fit_block(base.compress_block, limits.compress),
+            batch_threshold,
+            batched_block,
+            bottom_block: fit_block(base.bottom_block, limits.bottom),
+            paths_block: fit_block(base.paths_block, limits.paths),
+            openings_block: fit_block(base.openings_block, limits.openings),
+        }
+    }
+}
 
 pub trait Hasher<F: Field, const WIDTH: usize>: 'static + Send + Sync {
     fn hasher() -> MerkleTreeHasher<F, CpuBackend, WIDTH>;
@@ -78,6 +222,7 @@ pub trait Hasher<F: Field, const WIDTH: usize>: 'static + Send + Sync {
 
 pub struct MerkleTreeSingleLayerProver<GC, W: Field, K, H, const WIDTH: usize> {
     hasher_device: MerkleTreeHasher<W, TaskScope, WIDTH>,
+    shape: LaunchShape,
     _marker: PhantomData<(GC, K, H)>,
 }
 
@@ -138,6 +283,15 @@ where
     K: MerkleTreeSingleLayerKernels<GC>,
     H: Hasher<W, WIDTH>,
 {
+    /// A prover whose launches are fitted below `limits`, as on a Metal device whose pipelines
+    /// have those limits: tests the fitted shapes on any device.
+    #[cfg(test)]
+    fn with_block_limits(scope: &TaskScope, limits: &BlockLimits) -> Self {
+        let hasher_device = H::hasher().to_device_sync(scope).unwrap();
+        let shape = LaunchShape::fitted(LaunchShape::CUDA, limits);
+        Self { hasher_device, shape, _marker: PhantomData }
+    }
+
     /// The paths of the queried leaves. A truncated tree's bottom siblings are rehashed from
     /// `leaves`: the committed tensor (`window_rows` `None`), or a tensor of its columns holding
     /// query `q`'s subtree from row `window_rows[q]` on.
@@ -194,25 +348,37 @@ where
                     scope.launch_kernel(
                         K::recompute_bottom_paths_kernel(),
                         indices.len(),
-                        subtree.min(256),
+                        subtree.min(self.shape.bottom_block as usize),
                         &args,
                         shared_mem,
                     )?;
                 }
 
-                let block_dim = 256;
-                let grid_dim = indices.len().div_ceil(block_dim);
-                let args = args!(
-                    paths.as_mut_ptr(),
-                    height,
-                    bottom,
-                    indices.as_ptr(),
-                    bottom,
-                    indices.len(),
-                    tree.digests.as_ptr(),
-                    tree.stored_height
-                );
-                scope.launch_kernel(K::compute_paths_kernel(), grid_dim, block_dim, &args, 0)?;
+                // A tree of height 0 (one row) has empty paths, so the launch writes nothing.
+                // Metal arm (docs/metal-port/PLAN.md H3, X4): skip it. Its `paths` pointer is the
+                // empty tensor's dangling one, which SP1_METAL_DEBUG's pointer check refuses (X2
+                // hand-off). CUDA, HIP and SYCL keep their launch.
+                if height > 0 || sp1_gpu_cudart::sys::BACKEND != "metal" {
+                    let block_dim = self.shape.paths_block as usize;
+                    let grid_dim = indices.len().div_ceil(block_dim);
+                    let args = args!(
+                        paths.as_mut_ptr(),
+                        height,
+                        bottom,
+                        indices.as_ptr(),
+                        bottom,
+                        indices.len(),
+                        tree.digests.as_ptr(),
+                        tree.stored_height
+                    );
+                    scope.launch_kernel(
+                        K::compute_paths_kernel(),
+                        grid_dim,
+                        block_dim,
+                        &args,
+                        0,
+                    )?;
+                }
             }
             paths
         };
@@ -237,7 +403,7 @@ where
     fn new(scope: &TaskScope) -> Self {
         let hasher = H::hasher();
         let hasher_device = hasher.to_device_sync(scope).unwrap();
-        Self { hasher_device, _marker: PhantomData }
+        Self { hasher_device, shape: LaunchShape::for_backend::<GC, K>(), _marker: PhantomData }
     }
 
     fn commit_tensors(
@@ -257,7 +423,7 @@ where
         unsafe {
             tree.assume_init();
             // Compute the leaf hashes.
-            let block_dim = 256;
+            let block_dim = self.shape.leaf_block as usize;
             let grid_dim = (1usize << height).div_ceil(block_dim);
             let args = args!(
                 hasher_device.as_raw(),
@@ -270,21 +436,22 @@ where
         }
 
         // Iterate over the layers and compute the compressions.
+        let shape = &self.shape;
         if let (Some(_), Some(batched_small)) =
             (K::compress_small_layer_kernel(), K::compress_batched_small_kernel())
         {
             // Fast path: one thread per node for large layers, a quad of lanes per node for the
             // latency-bound small layers, and the top layers in a single block.
-            let batch_start = height.min(SMALL_BATCH_LAYERS);
+            let batch_start = height.min(shape.small_batch_layers);
             for k in (batch_start..height).rev() {
-                let (kernel, threads) = match K::compress_small_layer_kernel() {
+                let (kernel, threads, block) = match K::compress_small_layer_kernel() {
                     Some(small_layer) if k <= SMALL_LAYER_MAX_LOG => {
-                        (small_layer, SMALL_LAYER_THREADS_PER_NODE << k)
+                        (small_layer, SMALL_LAYER_THREADS_PER_NODE << k, shape.small_layer_block)
                     }
-                    _ => (K::compress_layer_kernel(), 1u32 << k),
+                    _ => (K::compress_layer_kernel(), 1u32 << k, shape.fast_compress_block),
                 };
-                let block_dim: Dim3 = (FAST_COMPRESS_BLOCK, 1, 1).into();
-                let grid_dim: Dim3 = (threads.div_ceil(FAST_COMPRESS_BLOCK), 1, 1).into();
+                let block_dim: Dim3 = (block, 1, 1).into();
+                let grid_dim: Dim3 = (threads.div_ceil(block), 1, 1).into();
                 let args = args!(hasher_device.as_raw(), tree.digests.as_mut_ptr(), k);
                 unsafe {
                     scope.launch_kernel(kernel, grid_dim, block_dim, &args, 0)?;
@@ -308,19 +475,10 @@ where
             }
         } else {
             // Large layers (>= 128 nodes) get a launch each; the small top layers are batched into a
-            // single launch below, since they all fit in one block. 512 threads per block on CUDA
-            // (upstream's tuning, #2893); 128 on HIP, where `SP1_KERNEL` caps a block at 256.
-            // Metal arm (docs/metal-port/PLAN.md H3): CUDA's 512. The X1 compress kernel declares
-            // `[[max_total_threads_per_threadgroup(512)]]`; H1c's launch check rejects the launch,
-            // naming the kernel, if its pipeline allows fewer. One node per thread, so the block
-            // size changes only timing.
-            let batch_threshold: usize = 7; // layers with < 2^7 = 128 nodes are batched
-            let batch_start = height.min(batch_threshold);
-            let compress_block: u32 = match sp1_gpu_cudart::sys::BACKEND {
-                "hip" => 128,
-                "metal" => 512,
-                _ => 512,
-            };
+            // single launch below, since they all fit in one block. The block sizes are the
+            // backend's ([`LaunchShape::for_backend`]).
+            let batch_start = height.min(shape.batch_threshold);
+            let compress_block = shape.compress_block;
             for k in (batch_start..height).rev() {
                 let block_dim: Dim3 = (compress_block, 1, 1).into();
                 let grid_dim: Dim3 = ((1u32 << k).div_ceil(block_dim.x), 1, 1).into();
@@ -338,16 +496,24 @@ where
 
             // Small layers: single batched launch (all fit in one block)
             if batch_start > 0 {
-                let block_dim: Dim3 = (128u32, 1, 1).into();
+                let block_dim: Dim3 = (shape.batched_block, 1, 1).into();
                 let grid_dim: Dim3 = (1u32, 1, 1).into();
                 let start_layer = batch_start - 1; // highest small layer (inclusive)
                 let end_layer = 0u32; // lowest layer (inclusive)
-                let args = args!(
+                let mut args = args!(
                     hasher_device.as_raw(),
                     tree.digests.as_mut_ptr(),
                     start_layer,
                     end_layer
                 );
+                // The kernel's `end_layer` is a `size_t`, and the launch copies 8 bytes from the
+                // argument; the kernel uses only the low 32 bits.
+                // Metal arm (docs/metal-port/PLAN.md H3, X4): pass a `usize`, so that no byte is
+                // read from past the `u32` (X1/X2 hand-off). CUDA, HIP and SYCL keep the `u32`.
+                let end_layer_wide = 0usize;
+                if sp1_gpu_cudart::sys::BACKEND == "metal" {
+                    args[3] = &end_layer_wide as *const usize as *mut std::ffi::c_void;
+                }
                 unsafe {
                     scope.launch_kernel(
                         K::compress_batched_kernel(),
@@ -460,7 +626,7 @@ where
             unsafe {
                 openings.assume_init();
 
-                let block_dim = 256;
+                let block_dim = self.shape.openings_block as usize;
                 let grid_dim = indices.len().div_ceil(block_dim);
                 let args = args!(
                     tensor_ptrs.as_ptr(),
@@ -667,7 +833,7 @@ mod tests {
                 }
             }
             let perms = (n / 8 + (1 << log_height)) as f64;
-            println!(
+            eprintln!(
                 "commit best: {:.2} ms, {:.2} G perms/s, {:.1} GB/s of trace",
                 best * 1e3,
                 perms / best / 1e9,
@@ -703,7 +869,7 @@ mod tests {
                     best = best.min(t.elapsed().as_secs_f64());
                 }
             }
-            println!("bn254 commit best: {:.2} ms", best * 1e3);
+            eprintln!("bn254 commit best: {:.2} ms", best * 1e3);
         })
         .await;
     }
@@ -1045,6 +1211,493 @@ mod tests {
                     "width {width}"
                 );
             }
+        })
+        .await;
+    }
+
+    /// X4 (docs/metal-port/PLAN.md): the fitted shapes. No device needed.
+    #[test]
+    fn test_launch_shape_fitting() {
+        let uniform = |n: u32| BlockLimits {
+            leaf: Some(n),
+            compress: Some(n),
+            batched: Some(n),
+            small_layer: Some(n),
+            batched_small: Some(n),
+            bottom: Some(n),
+            paths: Some(n),
+            openings: Some(n),
+        };
+        let cuda = LaunchShape::CUDA;
+        // No limit, or limits at least CUDA's sizes: CUDA's shape.
+        assert_eq!(LaunchShape::fitted(cuda, &BlockLimits::default()), cuda);
+        assert_eq!(LaunchShape::fitted(cuda, &uniform(1024)), cuda);
+        assert_eq!(LaunchShape::fitted(cuda, &uniform(512)), cuda);
+
+        let s = LaunchShape::fitted(cuda, &uniform(256));
+        assert_eq!((s.compress_block, s.leaf_block, s.fast_compress_block), (256, 256, 128));
+        // 256 threads cover the top 7 layers in quads (4 * 2^6), the generic batch is unchanged.
+        assert_eq!((s.small_batch_layers, s.batch_threshold, s.batched_block), (7, 7, 128));
+
+        let s = LaunchShape::fitted(cuda, &uniform(64));
+        assert_eq!((s.compress_block, s.leaf_block, s.small_layer_block), (64, 64, 64));
+        assert_eq!((s.bottom_block, s.paths_block, s.openings_block), (64, 64, 64));
+        assert_eq!((s.small_batch_layers, s.batch_threshold, s.batched_block), (5, 7, 64));
+
+        let s = LaunchShape::fitted(cuda, &uniform(32));
+        assert_eq!((s.small_batch_layers, s.batch_threshold, s.batched_block), (4, 6, 32));
+
+        // Limits that are not powers of two round down; a limit below one SIMD-group gives one
+        // SIMD-group (the launch check then names the kernel).
+        assert_eq!(fit_block(512, Some(448)), 256);
+        assert_eq!(fit_block(128, Some(96)), 64);
+        assert_eq!(fit_block(256, Some(1000)), 256);
+        assert_eq!(fit_block(256, Some(16)), 32);
+        assert_eq!(fit_block(256, None), 256);
+
+        // Every fitted block is at most its limit and the batches fit their blocks.
+        for n in [32u32, 33, 64, 96, 100, 128, 160, 192, 200, 256, 320, 448, 512, 640, 1024] {
+            let s = LaunchShape::fitted(cuda, &uniform(n));
+            for block in [
+                s.leaf_block,
+                s.fast_compress_block,
+                s.small_layer_block,
+                s.compress_block,
+                s.batched_block,
+                s.bottom_block,
+                s.paths_block,
+                s.openings_block,
+            ] {
+                assert!(block <= n && block.is_power_of_two() && block >= 32, "limit {n}");
+            }
+            let small_batch_threads =
+                (SMALL_LAYER_THREADS_PER_NODE << (s.small_batch_layers - 1)).max(32);
+            assert!(small_batch_threads <= n, "limit {n}");
+            assert!(1u32 << (s.batch_threshold - 1) <= s.batched_block, "limit {n}");
+        }
+    }
+
+    /// X4: the shape this build uses. On Metal it is CUDA's sizes fitted to this device's pipeline
+    /// limits (printed for the item note); elsewhere the fixed sizes.
+    #[tokio::test]
+    async fn test_backend_launch_shape() {
+        fn check<GC: IopCtx, K: MerkleTreeSingleLayerKernels<GC>>(name: &str) {
+            let shape = LaunchShape::for_backend::<GC, K>();
+            // Metal arm (docs/metal-port/PLAN.md H3, X4): the fitted shape.
+            match sp1_gpu_cudart::sys::BACKEND {
+                "metal" => {
+                    let limits = BlockLimits::of::<GC, K>();
+                    eprintln!("{name}: pipeline limits {limits:?}");
+                    eprintln!("{name}: launch shape {shape:?}");
+                    assert!(limits.leaf.is_some() && limits.compress.is_some());
+                    assert!(limits.paths.is_some() && limits.openings.is_some());
+                    assert_eq!(shape, LaunchShape::fitted(LaunchShape::CUDA, &limits));
+                    // A pointer that no getter returned has no limit.
+                    let stray = KernelPtr(std::ptr::null());
+                    assert_eq!(sp1_gpu_cudart::sys::max_threads_per_block(&stray), None);
+                }
+                "hip" => {
+                    assert_eq!(shape, LaunchShape { compress_block: 128, ..LaunchShape::CUDA })
+                }
+                _ => assert_eq!(shape, LaunchShape::CUDA),
+            }
+        }
+        run_in_place(|_scope| async move {
+            check::<SP1GlobalContext, Poseidon2SP1Field16Kernels>("koala_bear_16");
+            check::<BNGC<SP1Field, SP1ExtensionField>, Poseidon2Bn254Kernels>("bn254");
+        })
+        .await;
+    }
+
+    /// X4: a commitment, its opening paths (from the whole tensor and from per-query windows) and
+    /// openings against the CPU prover's (p3 `first_digest_layer`/`compress_and_inject`, the
+    /// `MerkleTreeMmcs` construction), and the GPU proof against the CPU verifier, which must
+    /// reject a changed value, path element or index.
+    fn check_against_cpu<GC, P, C>(
+        gpu: &P,
+        cpu: &C,
+        scope: &TaskScope,
+        width: usize,
+        log_height: usize,
+        label: &str,
+    ) where
+        GC: IopCtx<F = SP1Field>,
+        P: CudaTcsProver<GC>,
+        C: ComputeTcsOpenings<GC, CpuBackend>,
+    {
+        const P31: u32 = 0x7f00_0001;
+        let height = 1usize << log_height;
+        // Full 31-bit values, with p - 1 and 0 at some positions.
+        let value = |row: usize, col: usize| {
+            let x = ((row * width + col) as u32).wrapping_mul(2654435761);
+            SP1Field::from_canonical_u32(match (row + 3 * col) % 11 {
+                0 => P31 - 1,
+                1 => 0,
+                _ => x % P31,
+            })
+        };
+        let rows: Vec<SP1Field> =
+            (0..height).flat_map(|row| (0..width).map(move |col| value(row, col))).collect();
+        let columns: Vec<SP1Field> =
+            (0..width).flat_map(|col| (0..height).map(move |row| value(row, col))).collect();
+        let gpu_tensor = sp1_gpu_cudart::DeviceTensor::from_host(
+            &Tensor::from(columns.clone()).reshape([width, height]),
+            scope,
+        )
+        .unwrap()
+        .into_inner();
+        let message: Message<Tensor<SP1Field>> =
+            vec![Tensor::from(rows).reshape([height, width])].into();
+
+        let (cpu_commit, cpu_data) = cpu.commit_tensors(message.clone()).unwrap();
+        let (gpu_commit, gpu_data) = gpu.commit_tensors(&gpu_tensor).unwrap();
+        assert_eq!(gpu_commit, cpu_commit, "{label}: commitment");
+
+        let mut indices = vec![0, 42 % height, 7 % height, height - 1, ((height / 2) | 1) % height];
+        indices.extend((0..8).map(|k| (k * 2654435761usize + 12345) % height));
+        let cpu_proof = cpu.prove_openings_at_indices(cpu_data, &indices).unwrap();
+        let gpu_proof = gpu.prove_openings_at_indices(&gpu_data, &gpu_tensor, &indices).unwrap();
+        assert_eq!(gpu_proof.merkle_root, cpu_proof.merkle_root, "{label}: root");
+        assert_eq!(gpu_proof.paths, cpu_proof.paths, "{label}: paths");
+        assert_eq!(gpu_proof.log_tensor_height, log_height, "{label}");
+        assert_eq!(gpu_proof.width, width, "{label}");
+        let openings = gpu.compute_openings_at_indices(&gpu_tensor, &indices);
+        assert_eq!(
+            openings,
+            cpu.compute_openings_at_indices(message, &indices),
+            "{label}: openings"
+        );
+
+        // The same paths from per-query windows of the leaves (basefold's host codewords).
+        let window_log = gpu_data.0.truncated_levels();
+        let window = 1usize << window_log;
+        let window_height = indices.len() * window;
+        let mut leaves = vec![SP1Field::zero(); width * window_height];
+        for (q, &index) in indices.iter().enumerate() {
+            let start = (index >> window_log) << window_log;
+            for c in 0..width {
+                for t in 0..window {
+                    leaves[c * window_height + q * window + t] = columns[c * height + start + t];
+                }
+            }
+        }
+        let leaves = sp1_gpu_cudart::DeviceTensor::from_host(
+            &Tensor::from(leaves).reshape([width, window_height]),
+            scope,
+        )
+        .unwrap()
+        .into_inner();
+        let window_rows = (0..indices.len()).map(|q| q * window).collect::<Vec<_>>();
+        let windowed =
+            gpu.prove_openings_at_windows(&gpu_data, &leaves, &window_rows, &indices).unwrap();
+        assert_eq!(windowed.paths, cpu_proof.paths, "{label}: window paths");
+
+        // The CPU verifier accepts the GPU proof and rejects a changed one.
+        let tcs = slop_merkle_tree::MerkleTreeTcs::<GC>::default();
+        let verify = |indices: &[usize],
+                      openings: &Tensor<SP1Field>,
+                      proof: &MerkleTreeTcsProof<GC::Digest>| {
+            tcs.verify_tensor_openings(&gpu_commit, indices, openings, width, log_height, proof)
+        };
+        verify(&indices, &openings, &gpu_proof).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let mut bad_openings = openings.clone();
+        bad_openings.as_mut_slice()[width / 2] += SP1Field::one();
+        assert!(verify(&indices, &bad_openings, &gpu_proof).is_err(), "{label}: changed value");
+        if height > 1 {
+            let mut bad_indices = indices.clone();
+            bad_indices[1] ^= 1;
+            assert!(verify(&bad_indices, &openings, &gpu_proof).is_err(), "{label}: index");
+            let mut bad_proof = gpu_proof.clone();
+            bad_proof.paths.as_mut_slice()[0] = gpu_proof.merkle_root;
+            assert!(verify(&indices, &openings, &bad_proof).is_err(), "{label}: path");
+        }
+    }
+
+    /// Small-tree heights cover each batch depth's boundary (fast path: 8 batched top layers,
+    /// fewer when fitted; generic path: layers below 2^7 nodes), large ones a truncated tree.
+    const KB_HEIGHTS: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16];
+    const BN_HEIGHTS: [usize; 9] = [0, 1, 4, 5, 6, 7, 8, 10, 15];
+
+    /// X4: the production shape of both trees against the CPU tree and the CPU verifier.
+    #[tokio::test]
+    async fn test_x4_trees_match_the_cpu_and_verify() {
+        run_in_place(|scope| async move {
+            let kb_cpu = slop_merkle_tree::Poseidon2KoalaBear16Prover::default();
+            let kb_gpu = Poseidon2SP1Field16CudaProver::new(&scope);
+            for log_height in KB_HEIGHTS {
+                for width in [1usize, 9, 45] {
+                    let label = format!("koala_bear width {width}, log height {log_height}");
+                    check_against_cpu(&kb_gpu, &kb_cpu, &scope, width, log_height, &label);
+                }
+            }
+            let bn_cpu = slop_merkle_tree::BnProver::<SP1Field, SP1ExtensionField>::default();
+            let bn_gpu = Poseidon2Bn254CudaProver::new(&scope);
+            for log_height in BN_HEIGHTS.into_iter().chain([16]) {
+                for width in [1usize, 9, 17] {
+                    let label = format!("bn254 width {width}, log height {log_height}");
+                    check_against_cpu(&bn_gpu, &bn_cpu, &scope, width, log_height, &label);
+                }
+            }
+        })
+        .await;
+    }
+
+    /// X4: launch shapes fitted to smaller pipeline limits (as a Metal device whose pipelines
+    /// allow fewer threads would get) give the same trees, paths and openings as the CPU.
+    #[tokio::test]
+    async fn test_x4_fitted_shapes_match_the_cpu() {
+        let uniform = |n: u32| BlockLimits {
+            leaf: Some(n),
+            compress: Some(n),
+            batched: Some(n),
+            small_layer: Some(n),
+            batched_small: Some(n),
+            bottom: Some(n),
+            paths: Some(n),
+            openings: Some(n),
+        };
+        let mixed = BlockLimits {
+            leaf: Some(192),
+            compress: Some(448),
+            batched: Some(96),
+            small_layer: Some(64),
+            batched_small: Some(160),
+            bottom: Some(32),
+            paths: Some(1000),
+            openings: Some(33),
+        };
+        run_in_place(|scope| async move {
+            let kb_cpu = slop_merkle_tree::Poseidon2KoalaBear16Prover::default();
+            let bn_cpu = slop_merkle_tree::BnProver::<SP1Field, SP1ExtensionField>::default();
+            for (name, limits) in
+                [("32", uniform(32)), ("64", uniform(64)), ("256", uniform(256)), ("mixed", mixed)]
+            {
+                let kb = Poseidon2SP1Field16CudaProver::with_block_limits(&scope, &limits);
+                assert_ne!(kb.shape, LaunchShape::CUDA, "limits {name}");
+                for log_height in KB_HEIGHTS {
+                    let label = format!("koala_bear limits {name}, log height {log_height}");
+                    check_against_cpu(&kb, &kb_cpu, &scope, 9, log_height, &label);
+                }
+                let bn = Poseidon2Bn254CudaProver::with_block_limits(&scope, &limits);
+                for log_height in BN_HEIGHTS {
+                    let label = format!("bn254 limits {name}, log height {log_height}");
+                    check_against_cpu(&bn, &bn_cpu, &scope, 9, log_height, &label);
+                }
+            }
+        })
+        .await;
+    }
+
+    /// X4 measurement (G-MEM, G-PERF): commit and opening times of the largest KoalaBear tier
+    /// tested by X1 (64 x 2^22) and the wrap's BN254 tree (64 x 2^20), with the device memory
+    /// in use (`cuda_mem_get_info`: allocated minus cached) after each step.
+    /// `gpu-run cargo test --release -p sp1-gpu-merkle-tree measure_x4 -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn measure_x4_commit_and_openings() {
+        async fn measure<GC: IopCtx<F = SP1Field>, P: CudaTcsProver<GC>>(
+            name: &str,
+            scope: &TaskScope,
+            log_height: usize,
+        ) {
+            let used = || {
+                let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+                (total - free) as f64 / (1u64 << 20) as f64
+            };
+            let width = 64usize;
+            let n = width << log_height;
+            let before = used();
+            let host: Vec<SP1Field> = (0..n)
+                .map(|i| SP1Field::from_canonical_u32((i as u32).wrapping_mul(2654435761) >> 2))
+                .collect();
+            let tensor = sp1_gpu_cudart::DeviceTensor::from_host(
+                &Tensor::from(host).reshape([width, 1 << log_height]),
+                scope,
+            )
+            .unwrap()
+            .into_inner();
+            let uploaded = used();
+            let prover = P::new(scope);
+            let indices =
+                (0..124).map(|k| (k * 2654435761usize) % (1 << log_height)).collect::<Vec<_>>();
+            let (mut commit_best, mut open_best) = (f64::MAX, f64::MAX);
+            let mut after_commit = 0.0;
+            for i in 0..20 {
+                scope.synchronize().await.unwrap();
+                let t = std::time::Instant::now();
+                let (_, data) = prover.commit_tensors(&tensor).unwrap();
+                scope.synchronize().await.unwrap();
+                let commit = t.elapsed().as_secs_f64();
+                after_commit = used();
+                let t = std::time::Instant::now();
+                let proof = prover.prove_openings_at_indices(&data, &tensor, &indices).unwrap();
+                let openings = prover.compute_openings_at_indices(&tensor, &indices);
+                let open = t.elapsed().as_secs_f64();
+                assert_eq!(proof.paths.sizes()[0], openings.sizes()[0]);
+                if i >= 10 {
+                    commit_best = commit_best.min(commit);
+                    open_best = open_best.min(open);
+                }
+            }
+            eprintln!(
+                "{name} 64 x 2^{log_height}: commit best {:.2} ms, 124 openings best {:.2} ms; \
+                 device memory in use {before:.0} MiB before, {uploaded:.0} MiB with the trace, \
+                 {after_commit:.0} MiB with the stored tree",
+                commit_best * 1e3,
+                open_best * 1e3,
+            );
+        }
+        run_in_place(|scope| async move {
+            measure::<SP1GlobalContext, Poseidon2SP1Field16CudaProver>("koala_bear", &scope, 22)
+                .await;
+            measure::<BNGC<SP1Field, SP1ExtensionField>, Poseidon2Bn254CudaProver>(
+                "bn254", &scope, 20,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    /// X4: the GPU tree against p3's `FieldMerkleTreeMmcs` (the plan's `MerkleTreeMmcs`) directly,
+    /// not through slop's prover: the uncompressed root equals the Mmcs commitment, every opening
+    /// equals `open_batch`'s values and siblings, and `verify_batch` accepts the GPU's openings
+    /// and paths.
+    fn check_against_p3_mmcs<GC, P, M, W, const N: usize>(
+        gpu: &P,
+        mmcs: &M,
+        scope: &TaskScope,
+        width: usize,
+        log_height: usize,
+        label: &str,
+    ) where
+        GC: IopCtx<F = SP1Field>,
+        GC::Digest: Into<[W; N]>,
+        P: CudaTcsProver<GC>,
+        M: slop_commit::Mmcs<SP1Field, Commitment = slop_symmetric::Hash<SP1Field, W, N>>,
+        M::Proof: Into<Vec<[W; N]>> + From<Vec<[W; N]>>,
+        W: Copy + PartialEq + std::fmt::Debug,
+    {
+        use slop_matrix::{dense::RowMajorMatrix, Dimensions};
+        let height = 1usize << log_height;
+        let value = |row: usize, col: usize| {
+            SP1Field::from_canonical_u32(((row * width + col) as u32).wrapping_mul(2246822519) >> 1)
+        };
+        let rows: Vec<SP1Field> =
+            (0..height).flat_map(|row| (0..width).map(move |col| value(row, col))).collect();
+        let columns: Vec<SP1Field> =
+            (0..width).flat_map(|col| (0..height).map(move |row| value(row, col))).collect();
+        let gpu_tensor = sp1_gpu_cudart::DeviceTensor::from_host(
+            &Tensor::from(columns).reshape([width, height]),
+            scope,
+        )
+        .unwrap()
+        .into_inner();
+
+        let (commitment, tree) = mmcs.commit(vec![RowMajorMatrix::new(rows, width)]);
+        let (_, data) = gpu.commit_tensors(&gpu_tensor).unwrap();
+        let root: [W; N] = commitment.into();
+        let gpu_root: [W; N] = data.1.into();
+        assert_eq!(gpu_root, root, "{label}: root");
+
+        let mut indices = vec![0, height - 1, height / 2];
+        indices.extend((1..6).map(|k| (k * 2654435761usize) % height));
+        let proof = gpu.prove_openings_at_indices(&data, &gpu_tensor, &indices).unwrap();
+        let openings = gpu.compute_openings_at_indices(&gpu_tensor, &indices);
+        let dimensions = [Dimensions { width, height }];
+        for (q, &index) in indices.iter().enumerate() {
+            let (values, siblings) = mmcs.open_batch(index, &tree);
+            let siblings: Vec<[W; N]> = siblings.into();
+            let row = openings.get(q).unwrap().as_slice().to_vec();
+            assert_eq!(values, vec![row.clone()], "{label}: opening of row {index}");
+            let path: Vec<[W; N]> =
+                proof.paths.get(q).unwrap().as_slice().iter().map(|&d| d.into()).collect();
+            assert_eq!(path, siblings, "{label}: path of row {index}");
+            mmcs.verify_batch(&commitment, &dimensions, index, &[row], &path.into())
+                .unwrap_or_else(|_| panic!("{label}: p3 rejects the path of row {index}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_x4_roots_equal_the_p3_mmcs() {
+        type KbPacking = <SP1Field as Field>::Packing;
+        type Bn = BNGC<SP1Field, SP1ExtensionField>;
+        run_in_place(|scope| async move {
+            let (hash, compress) = SP1GlobalContext::default_hasher_and_compressor();
+            let kb_mmcs =
+                slop_merkle_tree::FieldMerkleTreeMmcs::<KbPacking, KbPacking, _, _, 8>::new(
+                    hash, compress,
+                );
+            let (hash, compress) = Bn::default_hasher_and_compressor();
+            let bn_mmcs = slop_merkle_tree::FieldMerkleTreeMmcs::<SP1Field, Bn254Fr, _, _, 1>::new(
+                hash, compress,
+            );
+            let kb_gpu = Poseidon2SP1Field16CudaProver::new(&scope);
+            let bn_gpu = Poseidon2Bn254CudaProver::new(&scope);
+            for (width, log_height) in [(1usize, 0usize), (9, 1), (8, 7), (45, 10), (17, 16)] {
+                let label = format!("koala_bear width {width}, log height {log_height}");
+                check_against_p3_mmcs::<SP1GlobalContext, _, _, _, 8>(
+                    &kb_gpu, &kb_mmcs, &scope, width, log_height, &label,
+                );
+                let label = format!("bn254 width {width}, log height {log_height}");
+                check_against_p3_mmcs::<Bn, _, _, _, 1>(
+                    &bn_gpu, &bn_mmcs, &scope, width, log_height, &label,
+                );
+            }
+        })
+        .await;
+    }
+
+    /// X4 (G-DET): 20 commits and openings of the same tensors, with both hashes, the production
+    /// shape and a fitted one, give the same commitment, paths and openings.
+    #[tokio::test]
+    async fn test_x4_repeated_commits_are_identical() {
+        async fn repeat<GC: IopCtx<F = SP1Field>, P: CudaTcsProver<GC>>(
+            provers: &[P],
+            scope: &TaskScope,
+            width: usize,
+            log_height: usize,
+        ) {
+            let height = 1usize << log_height;
+            let host: Vec<SP1Field> = (0..width * height)
+                .map(|i| SP1Field::from_canonical_u32((i as u32).wrapping_mul(2654435761) >> 2))
+                .collect();
+            let tensor = sp1_gpu_cudart::DeviceTensor::from_host(
+                &Tensor::from(host).reshape([width, height]),
+                scope,
+            )
+            .unwrap()
+            .into_inner();
+            let indices = vec![0, 1, 255 % height, 4097 % height, height - 1];
+            let (commit, data) = provers[0].commit_tensors(&tensor).unwrap();
+            let proof = provers[0].prove_openings_at_indices(&data, &tensor, &indices).unwrap();
+            let openings = provers[0].compute_openings_at_indices(&tensor, &indices);
+            for i in 0..20 {
+                let prover = &provers[i % provers.len()];
+                let (c, d) = prover.commit_tensors(&tensor).unwrap();
+                let p = prover.prove_openings_at_indices(&d, &tensor, &indices).unwrap();
+                assert_eq!(c, commit, "run {i}");
+                assert_eq!(p.paths, proof.paths, "run {i}");
+                assert_eq!(prover.compute_openings_at_indices(&tensor, &indices), openings);
+            }
+        }
+        run_in_place(|scope| async move {
+            let small = BlockLimits {
+                compress: Some(64),
+                batched: Some(64),
+                small_layer: Some(64),
+                batched_small: Some(64),
+                ..BlockLimits::default()
+            };
+            let kb = [
+                Poseidon2SP1Field16CudaProver::new(&scope),
+                Poseidon2SP1Field16CudaProver::with_block_limits(&scope, &small),
+            ];
+            repeat(&kb, &scope, 37, 16).await;
+            let bn = [
+                Poseidon2Bn254CudaProver::new(&scope),
+                Poseidon2Bn254CudaProver::with_block_limits(&scope, &small),
+            ];
+            repeat(&bn, &scope, 37, 15).await;
         })
         .await;
     }
