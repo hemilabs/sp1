@@ -83,6 +83,8 @@ SP1_FN void block_scan(threadgroup uint* aux, uint tid) {
 
 using namespace i4b_fold;
 
+// Static threadgroup memory: aux (2048 B) plus two one-word arrays; the pipeline reports 2064 B
+// (each small array padded to 16 B), the annotation's tg.
 // The getter's parameters, CUDA's order: (const uint32_t* column_heights, uint32_t n_columns,
 // uint32_t* new_column_heights, uint32_t* new_start_indices, uint32_t* block_counter,
 // uint32_t* flags, uint32_t* scan_values). The multi-pass kernels take the same struct (the host
@@ -97,7 +99,7 @@ struct FoldMetadataParams {
     device atomic_uint* scan_values;
 };
 
-// @sp1-kernel jagged_fold_metadata_kernel args=ptr,u32,ptr,ptr,ptr,ptr,ptr max_tg=256 tg=2056
+// @sp1-kernel jagged_fold_metadata_kernel args=ptr,u32,ptr,ptr,ptr,ptr,ptr max_tg=256 tg=2064
 SP1_LAUNCH_BOUNDS(256)
 kernel void jagged_fold_metadata_kernel(constant FoldMetadataParams& p [[buffer(0)]],
                                         SP1_GRID_INDEX_ARGS) {

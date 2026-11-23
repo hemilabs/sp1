@@ -800,7 +800,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::U32, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr],
         max_tg: 256,
-        static_tg_bytes: 2056,
+        static_tg_bytes: 2064,
         simd32: false,
     },
     KernelDesc {

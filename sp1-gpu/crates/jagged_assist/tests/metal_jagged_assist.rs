@@ -238,7 +238,7 @@ fn stage_suite(path: &str) {
             assert_same(&what, &got, &want);
             assert_eq!(got_next, want_next, "{what}: challenger state after the stage");
             check_verifies::<Mf32GC>(case, &got);
-            println!("{what}: {} rounds equal", got.partial_sumcheck_proof.univariate_polys.len());
+            eprintln!("{what}: {} rounds equal", got.partial_sumcheck_proof.univariate_polys.len());
         }
     })
     .unwrap();
@@ -296,7 +296,7 @@ fn child_stage_suite() {
         std::env::var("SP1_GPU_BP_ROUND2").unwrap_or_default()
     );
     stage_suite(&path);
-    println!("I4B CHILD DONE");
+    eprintln!("I4B CHILD DONE");
 }
 
 /// G-DET: 20 runs of the largest shard-like case on the default path give the same proof and
@@ -340,7 +340,7 @@ fn stage_at_fixture_scale() {
         }
     }
     let case = Case::new(&mut rng, "fixture scale", counts);
-    println!(
+    eprintln!(
         "columns {}, total {}, rounds {}",
         case.row_counts.len(),
         case.row_counts.iter().sum::<usize>(),
@@ -359,7 +359,7 @@ fn stage_at_fixture_scale() {
         let footprint_after = phys_footprint();
         assert_same("fixture scale", &got, &want);
         assert_eq!(next, want_next, "fixture scale: challenger");
-        println!(
+        eprintln!(
             "I4b fixture-scale jagged eval: {:.3} ms wall; live-byte peak {peak_mib} MiB, \
              current {cur_mib} MiB; phys_footprint {footprint_before} B before, {footprint_after} B after",
             elapsed.as_secs_f64() * 1e3,
