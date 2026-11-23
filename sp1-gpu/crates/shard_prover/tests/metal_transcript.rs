@@ -3,7 +3,7 @@
 //! The CPU prover (`sp1-hypercube`'s `CpuShardProver`) and the Metal prover (`CudaShardProver`
 //! on the Metal backend) prove the **same** core shard, taken from a fixture on disk. For each
 //! proof the harness records every observe and sample of its Fiat-Shamir transcript and reports
-//! the first divergence between two transcripts with its stage and round.
+//! the first divergence between two transcripts with its stage and transcript run.
 //!
 //! How a transcript is recorded. The CPU prover is built for `SP1GlobalContext` only, and the
 //! Metal prover runs parts of the transcript on the device (LogUp-GKR rounds, the jagged-assist
@@ -14,16 +14,18 @@
 //! ([`RecordingChallenger`]) wraps the prover's `DuplexChallenger` and logs every base-field
 //! observe, every sampled base-field element, every `sample_bits` and every grind check. Stages
 //! come from driving the verifier's public steps one at a time (`vk`, `header`, `logup_gkr`,
-//! `zerocheck`, `pcs`); each replay is checked against one call of the full `verify_shard` (same
-//! operations, same verdict), and the recording challenger against the plain one (same final
-//! state).
+//! `zerocheck`, `pcs`); each replay is checked against one call of the full `verify_shard`, which
+//! runs first and is the reference (same operations and verdict on an accepted proof; on a proof
+//! it rejects, for example for its shape, the operations both recorded agree and the transcript
+//! ends where `verify_shard` stopped), and the recording challenger against the plain one (same
+//! final state).
 //!
-//! A round is a run of observes followed by a run of samples inside a stage (one sumcheck round,
-//! one FRI round, ...). Grinding witnesses are marked, so a comparison outside the
+//! A transcript run is a run of observes followed by a run of samples inside a stage (close to one
+//! sumcheck, GKR or FRI round, but not counted the same way: see [`transcript_runs`]). Grinding witnesses are marked, so a comparison outside the
 //! deterministic-grind mode can tell "equal up to the grind" from a real divergence.
 //!
 //! Tests:
-//! - `recording_*` and `divergence_*`: unit tests, no GPU, no fixture.
+//! - `recording_*`, `divergence_*` and `merge_replays_*`: unit tests, no GPU, no fixture.
 //! - `t2p_capture` (ignored): executes a fixture guest (`T2P_FIXTURE`, `fib` or `zkop`), picks
 //!   one shard and writes its manifest to `$T2P_FIXTURE_ROOT/<name>` (default
 //!   `~/zkminer/fixtures/sp1/t2p`): ELF hash, input, options, shard index, chip heights and a
@@ -397,19 +399,22 @@ impl Transcript {
     }
 }
 
-/// The round of every event: inside a stage, round r is the r-th run of observes (and other
-/// non-sample operations) followed by its run of samples.
-pub fn rounds(events: &[Event]) -> Vec<u32> {
+/// The transcript run of every event: inside a stage, run r is the r-th run of observes (and
+/// other non-sample operations) followed by its run of samples. A run is close to one protocol
+/// round (a sumcheck, GKR or FRI round) but not equal to it: a protocol round can span several
+/// runs (the LogUp-GKR stage counts its PoW, its per-layer messages and its openings as runs too),
+/// so reports say "transcript run", never "round".
+pub fn transcript_runs(events: &[Event]) -> Vec<u32> {
     let mut out = Vec::with_capacity(events.len());
-    let mut round = 0u32;
+    let mut run = 0u32;
     let mut prev: Option<&Event> = None;
     for e in events {
         match prev {
-            Some(p) if p.stage != e.stage => round = 0,
-            Some(p) if p.op.is_sample() && !e.op.is_sample() => round += 1,
+            Some(p) if p.stage != e.stage => run = 0,
+            Some(p) if p.op.is_sample() && !e.op.is_sample() => run += 1,
             _ => {}
         }
-        out.push(round);
+        out.push(run);
         prev = Some(e);
     }
     out
@@ -425,6 +430,10 @@ pub enum DivergenceKind {
     Mismatch,
     /// One transcript ends here (its verifier stopped, or the proofs have different shapes).
     Length,
+    /// Every operation is equal but the verdicts differ: a check that observes nothing failed on
+    /// one side (for example `verify_shard`'s row-count and column-count check after the PCS
+    /// step). The index is the end of the transcripts.
+    Verdict,
 }
 
 #[derive(Clone, Debug)]
@@ -432,25 +441,43 @@ pub struct Divergence {
     pub index: usize,
     pub kind: DivergenceKind,
     pub stage: String,
-    pub round: u32,
+    /// The transcript run inside `stage` ([`transcript_runs`]), not a protocol round.
+    pub run: u32,
     /// Grind checks before this event.
     pub grinds_before: usize,
     pub a: Option<Event>,
     pub b: Option<Event>,
 }
 
-/// The first event at which `a` and `b` differ, or `None` if they are equal.
+/// The first event at which `a` and `b` differ, or the end if only their verdicts differ, or
+/// `None` if they are equal.
 pub fn first_divergence(a: &Transcript, b: &Transcript) -> Option<Divergence> {
     let n = a.events.len().min(b.events.len());
-    let index = (0..n)
+    let grinds =
+        |events: &[Event]| events.iter().filter(|e| matches!(e.op, Op::Grind { .. })).count();
+    let Some(index) = (0..n)
         .find(|&i| a.events[i] != b.events[i])
-        .or_else(|| (a.events.len() != b.events.len()).then_some(n))?;
+        .or_else(|| (a.events.len() != b.events.len()).then_some(n))
+    else {
+        if a.error == b.error {
+            return None;
+        }
+        return Some(Divergence {
+            index: n,
+            kind: DivergenceKind::Verdict,
+            stage: a.events.last().map_or_else(|| "vk".to_string(), |e| e.stage.clone()),
+            run: transcript_runs(&a.events).last().copied().unwrap_or(0),
+            grinds_before: grinds(&a.events),
+            a: None,
+            b: None,
+        });
+    };
     let ea = a.events.get(index).cloned();
     let eb = b.events.get(index).cloned();
     let longer = if a.events.len() > index { &a.events } else { &b.events };
-    let round = rounds(longer)[index];
+    let run = transcript_runs(longer)[index];
     let stage = longer[index].stage.clone();
-    let grinds_before = longer[..index].iter().filter(|e| matches!(e.op, Op::Grind { .. })).count();
+    let grinds_before = grinds(&longer[..index]);
     let kind = match (&ea, &eb) {
         (Some(x), Some(y)) => {
             let after_grind = index > 0
@@ -465,7 +492,7 @@ pub fn first_divergence(a: &Transcript, b: &Transcript) -> Option<Divergence> {
         }
         _ => DivergenceKind::Length,
     };
-    Some(Divergence { index, kind, stage, round, grinds_before, a: ea, b: eb })
+    Some(Divergence { index, kind, stage, run, grinds_before, a: ea, b: eb })
 }
 
 /// A human-readable report of the first divergence, with a few events of context.
@@ -483,13 +510,14 @@ pub fn divergence_report(a_name: &str, a: &Transcript, b_name: &str, b: &Transcr
     writeln!(s, "{a_name} stages: {:?}", a.stage_counts()).unwrap();
     writeln!(s, "{b_name} stages: {:?}", b.stage_counts()).unwrap();
     let Some(d) = first_divergence(a, b) else {
-        writeln!(s, "transcripts are equal").unwrap();
+        writeln!(s, "transcripts and verdicts are equal").unwrap();
         return s;
     };
     writeln!(
         s,
-        "FIRST DIVERGENCE at event {} ({:?}): stage {}, round {}, after {} grind check(s)",
-        d.index, d.kind, d.stage, d.round, d.grinds_before
+        "FIRST DIVERGENCE at event {} ({:?}): stage {}, transcript run {} (an observe-then-sample \
+         run inside the stage, not a protocol round), after {} grind check(s)",
+        d.index, d.kind, d.stage, d.run, d.grinds_before
     )
     .unwrap();
     let show = |e: &Option<Event>| match e {
@@ -500,10 +528,10 @@ pub fn divergence_report(a_name: &str, a: &Transcript, b_name: &str, b: &Transcr
     writeln!(s, "  {b_name}: {}", show(&d.b)).unwrap();
     let start = d.index.saturating_sub(4);
     writeln!(s, "  context (equal in both):").unwrap();
-    let ra = rounds(&a.events);
+    let runs = transcript_runs(&a.events);
     for i in start..d.index {
         let e = &a.events[i];
-        writeln!(s, "    {i}\t{}\tround {}\t{}", e.stage, ra[i], e.op.text()).unwrap();
+        writeln!(s, "    {i}\t{}\trun {}\t{}", e.stage, runs[i], e.op.text()).unwrap();
     }
     s
 }
@@ -514,6 +542,15 @@ pub fn divergence_report(a_name: &str, a: &Transcript, b_name: &str, b: &Transcr
 
 /// Records the transcript of `proof` stage by stage and checks it against one full
 /// `verify_shard` call and against the plain challenger.
+///
+/// The full call runs first and is the reference: its operations and its verdict are the
+/// transcript's. The staged replay only labels them with stages. It leaves out `verify_shard`'s
+/// shape checks (public-values length and zero tail, degree lengths, the two opening rounds, chip
+/// set and order, GKR opening shapes, row and column counts after the PCS step), so on a proof
+/// `verify_shard` rejects it may observe more than the full call, or panic in verifier code that
+/// assumes a valid shape. Then (guard 1 for a rejected proof) the two must agree on every
+/// operation both recorded, the transcript is the full call's operations, and the verdict names
+/// where `verify_shard` stopped and what the staged replay did.
 pub fn record_transcript(
     vk: &MachineVerifyingKey<PlainGC>,
     proof: &CoreProof<PlainGC>,
@@ -522,12 +559,7 @@ pub fn record_transcript(
     let rvk: MachineVerifyingKey<RecordingGC> = retype(vk);
     let rproof: CoreProof<RecordingGC> = retype(proof);
 
-    // The staged replay.
-    let log = Log::default();
-    let mut challenger = RecordingChallenger::recording(&log);
-    let staged = staged_verify(&verifier, &rvk, &rproof, &mut challenger, &log);
-
-    // Guard 1: one full `verify_shard` call records the same operations with the same verdict.
+    // The full `verify_shard` call.
     let full_log = Log::default();
     let mut full_challenger = RecordingChallenger::recording(&full_log);
     full_log.set_stage("vk");
@@ -535,15 +567,20 @@ pub fn record_transcript(
     full_log.set_stage("shard");
     let full =
         verifier.verify_shard(&rvk, &rproof, &mut full_challenger).map_err(|e| e.to_string());
-    let ops = |events: &[Event]| events.iter().map(|e| (e.chal, e.op)).collect::<Vec<_>>();
-    let staged_events = log.events();
     let full_events = full_log.events();
-    assert_eq!(
-        ops(&staged_events),
-        ops(&full_events),
-        "the staged replay drifted from verify_shard"
-    );
-    assert_eq!(staged.is_ok(), full.is_ok(), "staged {staged:?} vs full {full:?}");
+
+    // The staged replay. A panic inside it is caught only so that a proof `verify_shard` rejects
+    // still gets a report; on an accepted proof it fails guard 1 below.
+    let log = Log::default();
+    let mut challenger = RecordingChallenger::recording(&log);
+    let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        staged_verify(&verifier, &rvk, &rproof, &mut challenger, &log)
+    }))
+    .map_err(|payload| panic_text(payload.as_ref()));
+    let staged_events = log.events();
+
+    // Guard 1.
+    let transcript = merge_replays(&full, &full_events, staged, staged_events);
 
     // Guard 2: the recording challenger is transparent. The plain verifier ends in the same
     // challenger state and gives the same verdict.
@@ -558,11 +595,80 @@ pub fn record_transcript(
         assert_eq!(plain.output_buffer, full_challenger.inner().output_buffer);
     }
 
-    Transcript { events: staged_events, error: staged.err() }
+    transcript
+}
+
+/// Guard 1 of [`record_transcript`]: the staged replay records the full `verify_shard` call's
+/// operations (and, on an accepted proof, accepts it too). On a rejected proof only the operations
+/// both recorded must agree; the transcript is the full call's operations, labelled with the
+/// staged replay's stages where it has them. `staged` is `Err` if the replay panicked.
+fn merge_replays(
+    full: &Result<(), String>,
+    full_events: &[Event],
+    staged: Result<Result<(), String>, String>,
+    staged_events: Vec<Event>,
+) -> Transcript {
+    let ops = |events: &[Event]| events.iter().map(|e| (e.chal, e.op)).collect::<Vec<_>>();
+    match full {
+        Ok(()) => {
+            assert_eq!(
+                ops(&staged_events),
+                ops(full_events),
+                "the staged replay drifted from verify_shard"
+            );
+            if let Ok(Err(e)) | Err(e) = staged {
+                panic!("verify_shard accepts the proof, the staged replay does not: {e}");
+            }
+            Transcript { events: staged_events, error: None }
+        }
+        Err(full_error) => {
+            let common = staged_events.len().min(full_events.len());
+            assert_eq!(
+                ops(&staged_events[..common]),
+                ops(&full_events[..common]),
+                "the staged replay drifted from verify_shard (on a rejected proof)"
+            );
+            match staged {
+                // Both stopped at the same operation: the staged verdict names the stage.
+                Ok(Err(e)) if staged_events.len() == full_events.len() => {
+                    Transcript { events: staged_events, error: Some(e) }
+                }
+                // A shape check stopped `verify_shard` where the staged replay went on (or the
+                // replay stopped first, which a shape check would explain too).
+                staged => {
+                    let mut events = staged_events[..common].to_vec();
+                    events.extend_from_slice(&full_events[common..]);
+                    let stopped_in = events.last().map_or("vk", |e| e.stage.as_str()).to_string();
+                    let replay = match staged {
+                        Ok(Ok(())) => "accepted the proof".to_string(),
+                        Ok(Err(e)) => format!("rejected it: {e}"),
+                        Err(p) => format!("panicked: {p}"),
+                    };
+                    let error = format!(
+                        "shape: {full_error} (verify_shard stopped after event {} in stage \
+                         {stopped_in}; the staged replay recorded {} events and {replay})",
+                        full_events.len(),
+                        staged_events.len(),
+                    );
+                    Transcript { events, error: Some(error) }
+                }
+            }
+        }
+    }
+}
+
+/// The message of a caught panic.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "(non-string panic payload)".to_string())
 }
 
 /// `ShardVerifier::verify_shard`, one public step at a time so that every recorded operation
-/// carries its stage. The shape checks are left to the full call in `record_transcript`.
+/// carries its stage. The shape checks are left out: `record_transcript` runs the full call first
+/// and uses this replay only for the stage labels of the operations both recorded.
 fn staged_verify(
     verifier: &ShardVerifier<RecordingGC, CoreSC<RecordingGC>>,
     vk: &MachineVerifyingKey<RecordingGC>,
@@ -676,8 +782,10 @@ struct Spec {
     elf: &'static str,
     /// The guest's input (`u32` LE via `write_slice`, as the zk-miner worker writes it).
     input: u32,
-    /// `sharding_threshold.element_threshold` (`ELEMENT_THRESHOLD` on the CPU path,
-    /// `SP1_GPU_ELEMENT_THRESHOLD` on the GPU path; one record is executed with it for both).
+    /// `sharding_threshold.element_threshold`. One record is executed with it for both provers;
+    /// `ELEMENT_THRESHOLD` (CPU path) and `SP1_GPU_ELEMENT_THRESHOLD` (GPU path, the Metal
+    /// prover's trace-buffer sizing) must be unset or equal to it ([`check_threshold_env`];
+    /// `t2p.sh` exports both, E-W1-5), and the Metal run requires the GPU one.
     element_threshold: u64,
     /// Which record of the run.
     shard: usize,
@@ -714,6 +822,21 @@ fn spec(name: &str) -> Spec {
         s.shard = v as usize;
     }
     s
+}
+
+/// E-W1-5: the threshold variables of both paths, where set, pin the fixture's threshold.
+fn check_threshold_env(spec: &Spec) {
+    for var in ["ELEMENT_THRESHOLD", "SP1_GPU_ELEMENT_THRESHOLD"] {
+        if let Ok(v) = std::env::var(var) {
+            assert_eq!(
+                v.trim().parse::<u64>().ok(),
+                Some(spec.element_threshold),
+                "{var}={v} differs from fixture {}'s element threshold {} (t2p.sh exports both)",
+                spec.name,
+                spec.element_threshold
+            );
+        }
+    }
 }
 
 fn home() -> PathBuf {
@@ -755,29 +878,165 @@ fn fixture_opts(spec: &Spec, global_dependencies_opt: bool) -> SP1CoreOpts {
     }
 }
 
-/// What must be equal between the CPU and the GPU record of a fixture: everything the execution
-/// produced, except the Global-chip byte lookups the GPU tracegen counts itself.
-fn record_summary(r: &ExecutionRecord) -> serde_json::Value {
-    let h = |bytes: Vec<u8>| {
-        // FNV-1a, enough to tell two event lists apart.
-        let mut x: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in bytes {
-            x = (x ^ b as u64).wrapping_mul(0x100_0000_01b3);
+/// FNV-1a over everything written to it: enough to tell two event lists apart.
+struct Fnv(u64);
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &b in buf {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100_0000_01b3);
         }
-        format!("{x:016x}")
-    };
-    serde_json::json!({
-        "cpu_event_count": r.cpu_event_count,
-        "public_values": h(serde_json::to_vec(&r.public_values).unwrap()),
-        "global_interaction_events": h(serde_json::to_vec(&r.global_interaction_events).unwrap()),
-        "add_events": h(serde_json::to_vec(&r.add_events).unwrap()),
-        "memory_init": h(serde_json::to_vec(&r.global_memory_initialize_events).unwrap()),
-        "memory_finalize": h(serde_json::to_vec(&r.global_memory_finalize_events).unwrap()),
-        "local_memory": h(serde_json::to_vec(&r.cpu_local_memory_access).unwrap()),
-        "instruction_fetch": h(serde_json::to_vec(&r.instruction_fetch_events).unwrap()),
-        "precompile_events": h(serde_json::to_vec(&r.precompile_events).unwrap()),
-        "global_interaction_event_count": r.global_interaction_event_count,
-    })
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fnv_json<T: Serialize + ?Sized>(value: &T) -> String {
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    serde_json::to_writer(&mut h, value).unwrap();
+    format!("{:016x}", h.0)
+}
+
+/// What must be equal between the CPU and the GPU record of a fixture: a hash of every field of
+/// the record (every event list, the public values, the counters and timestamps), except the ones
+/// that differ by construction or are checked elsewhere. The destructuring names every field, so
+/// a field added to `ExecutionRecord` fails to compile here until it is placed.
+fn record_summary(r: &ExecutionRecord) -> serde_json::Value {
+    let ExecutionRecord {
+        // Checked through the ELF's sha256.
+        program: _,
+        cpu_event_count,
+        alu_x0_events,
+        add_events,
+        addw_events,
+        addi_events,
+        mul_events,
+        sub_events,
+        subw_events,
+        bitwise_events,
+        shift_left_events,
+        shift_right_events,
+        divrem_events,
+        lt_events,
+        memory_load_byte_events,
+        memory_load_half_events,
+        memory_load_word_events,
+        memory_load_x0_events,
+        memory_load_double_events,
+        memory_store_byte_events,
+        memory_store_half_events,
+        memory_store_word_events,
+        memory_store_double_events,
+        utype_events,
+        branch_events,
+        jal_events,
+        jalr_events,
+        // The byte lookups differ by construction: the GPU tracegen counts the Global chip's
+        // itself (`global_dependencies_opt`), and the counts are filled by dependency generation.
+        byte_lookups: _,
+        byte_lookup_counts: _,
+        dependencies_in_trace,
+        precompile_events,
+        global_memory_initialize_events,
+        global_memory_finalize_events,
+        global_page_prot_initialize_events,
+        global_page_prot_finalize_events,
+        cpu_local_memory_access,
+        cpu_local_page_prot_access,
+        syscall_events,
+        global_interaction_events,
+        instruction_fetch_events,
+        instruction_decode_events,
+        trap_exec_events,
+        trap_load_store_events,
+        global_cumulative_sum,
+        global_interaction_event_count,
+        bump_memory_events,
+        bump_state_events,
+        public_values,
+        next_nonce,
+        shape,
+        estimated_trace_area,
+        initial_timestamp,
+        last_timestamp,
+        pc_start,
+        next_pc,
+        exit_code,
+        // Off for the CPU record, on for the GPU record (see `execute_fixture`).
+        global_dependencies_opt: _,
+    } = r;
+    // The hash maps in deterministic order.
+    let precompiles = precompile_events
+        .events
+        .iter()
+        .map(|(code, events)| (*code as u32, events))
+        .collect::<BTreeMap<_, _>>();
+    let shape = shape.as_ref().map(|shape| {
+        shape.inner.iter().map(|(id, h)| (format!("{id:?}"), *h)).collect::<BTreeMap<_, _>>()
+    });
+    let global_cumulative_sum = *global_cumulative_sum.lock().unwrap();
+    let fields: Vec<(&str, serde_json::Value)> = vec![
+        ("cpu_event_count", serde_json::json!(cpu_event_count)),
+        ("alu_x0_events", serde_json::json!(fnv_json(alu_x0_events))),
+        ("add_events", serde_json::json!(fnv_json(add_events))),
+        ("addw_events", serde_json::json!(fnv_json(addw_events))),
+        ("addi_events", serde_json::json!(fnv_json(addi_events))),
+        ("mul_events", serde_json::json!(fnv_json(mul_events))),
+        ("sub_events", serde_json::json!(fnv_json(sub_events))),
+        ("subw_events", serde_json::json!(fnv_json(subw_events))),
+        ("bitwise_events", serde_json::json!(fnv_json(bitwise_events))),
+        ("shift_left_events", serde_json::json!(fnv_json(shift_left_events))),
+        ("shift_right_events", serde_json::json!(fnv_json(shift_right_events))),
+        ("divrem_events", serde_json::json!(fnv_json(divrem_events))),
+        ("lt_events", serde_json::json!(fnv_json(lt_events))),
+        ("memory_load_byte_events", serde_json::json!(fnv_json(memory_load_byte_events))),
+        ("memory_load_half_events", serde_json::json!(fnv_json(memory_load_half_events))),
+        ("memory_load_word_events", serde_json::json!(fnv_json(memory_load_word_events))),
+        ("memory_load_x0_events", serde_json::json!(fnv_json(memory_load_x0_events))),
+        ("memory_load_double_events", serde_json::json!(fnv_json(memory_load_double_events))),
+        ("memory_store_byte_events", serde_json::json!(fnv_json(memory_store_byte_events))),
+        ("memory_store_half_events", serde_json::json!(fnv_json(memory_store_half_events))),
+        ("memory_store_word_events", serde_json::json!(fnv_json(memory_store_word_events))),
+        ("memory_store_double_events", serde_json::json!(fnv_json(memory_store_double_events))),
+        ("utype_events", serde_json::json!(fnv_json(utype_events))),
+        ("branch_events", serde_json::json!(fnv_json(branch_events))),
+        ("jal_events", serde_json::json!(fnv_json(jal_events))),
+        ("jalr_events", serde_json::json!(fnv_json(jalr_events))),
+        ("dependencies_in_trace", serde_json::json!(dependencies_in_trace)),
+        ("precompile_events", serde_json::json!(fnv_json(&precompiles))),
+        (
+            "precompile_event_count",
+            serde_json::json!(precompiles.values().map(|v| v.len()).sum::<usize>()),
+        ),
+        ("memory_init", serde_json::json!(fnv_json(global_memory_initialize_events))),
+        ("memory_finalize", serde_json::json!(fnv_json(global_memory_finalize_events))),
+        ("page_prot_init", serde_json::json!(fnv_json(global_page_prot_initialize_events))),
+        ("page_prot_finalize", serde_json::json!(fnv_json(global_page_prot_finalize_events))),
+        ("local_memory", serde_json::json!(fnv_json(cpu_local_memory_access))),
+        ("local_page_prot", serde_json::json!(fnv_json(cpu_local_page_prot_access))),
+        ("syscall_events", serde_json::json!(fnv_json(syscall_events))),
+        ("global_interaction_events", serde_json::json!(fnv_json(global_interaction_events))),
+        ("instruction_fetch", serde_json::json!(fnv_json(instruction_fetch_events))),
+        ("instruction_decode", serde_json::json!(fnv_json(instruction_decode_events))),
+        ("trap_exec_events", serde_json::json!(fnv_json(trap_exec_events))),
+        ("trap_load_store_events", serde_json::json!(fnv_json(trap_load_store_events))),
+        ("global_cumulative_sum", serde_json::json!(fnv_json(&global_cumulative_sum))),
+        ("global_interaction_event_count", serde_json::json!(global_interaction_event_count)),
+        ("bump_memory_events", serde_json::json!(fnv_json(bump_memory_events))),
+        ("bump_state_events", serde_json::json!(fnv_json(bump_state_events))),
+        ("public_values", serde_json::json!(fnv_json(public_values))),
+        ("next_nonce", serde_json::json!(next_nonce)),
+        ("shape", serde_json::json!(fnv_json(&shape))),
+        ("estimated_trace_area", serde_json::json!(estimated_trace_area)),
+        ("initial_timestamp", serde_json::json!(initial_timestamp)),
+        ("last_timestamp", serde_json::json!(last_timestamp)),
+        ("pc_start", serde_json::json!(pc_start)),
+        ("next_pc", serde_json::json!(next_pc)),
+        ("exit_code", serde_json::json!(exit_code)),
+    ];
+    serde_json::Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
 fn sha256_hex(path: &Path) -> String {
@@ -792,24 +1051,23 @@ fn sha256_hex(path: &Path) -> String {
 fn peak_rss_bytes() -> u64 {
     // SAFETY: getrusage fills the struct; ru_maxrss is in bytes on macOS.
     unsafe {
-        let mut usage: libc_rusage::rusage = std::mem::zeroed();
-        libc_rusage::getrusage(0, &mut usage);
+        let mut usage: rusage::Rusage = std::mem::zeroed();
+        rusage::getrusage(0, &mut usage);
         usage.ru_maxrss as u64
     }
 }
 
-/// `getrusage` without a libc dependency (macOS layout).
-#[allow(non_camel_case_types)]
-mod libc_rusage {
+/// `getrusage` without a libc dependency (macOS layout of `struct rusage`).
+mod rusage {
     #[repr(C)]
-    pub struct timeval {
+    pub struct Timeval {
         pub tv_sec: i64,
         pub tv_usec: i32,
     }
     #[repr(C)]
-    pub struct rusage {
-        pub ru_utime: timeval,
-        pub ru_stime: timeval,
+    pub struct Rusage {
+        pub ru_utime: Timeval,
+        pub ru_stime: Timeval,
         pub ru_maxrss: i64,
         pub ru_ixrss: i64,
         pub ru_idrss: i64,
@@ -826,7 +1084,7 @@ mod libc_rusage {
         pub ru_nivcsw: i64,
     }
     extern "C" {
-        pub fn getrusage(who: i32, usage: *mut rusage) -> i32;
+        pub fn getrusage(who: i32, usage: *mut Rusage) -> i32;
     }
 }
 
@@ -839,6 +1097,7 @@ fn env_echo() -> String {
                 || k.starts_with("SP1_")
                 || k.starts_with("T2P_")
                 || k.starts_with("RISC0_METAL")
+                || k.starts_with("MTL_")
                 || k.starts_with("GPU_RUN")
         })
         .collect();
@@ -900,10 +1159,20 @@ async fn prove_cpu(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
     out
 }
 
-async fn prove_metal(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
+async fn prove_metal(
+    record: ExecutionRecord,
+    runs: usize,
+    element_threshold: u64,
+) -> Vec<ProofRun> {
     sp1_gpu_cudart::run_in_place(move |scope| async move {
         let (cuda_prover, verifier) =
             sp1_gpu_prover::core_prover_and_verifier(scope, RiscvAir::machine()).await;
+        // E-W1-5: the Metal prover sized its trace buffers for the fixture's threshold.
+        assert_eq!(
+            sp1_gpu_prover::local_gpu_opts().sharding_threshold.element_threshold,
+            element_threshold,
+            "the Metal prover's element threshold is not the fixture's"
+        );
         assert_eq!(verifier.log_stacking_height(), CORE_LOG_STACKING_HEIGHT);
         assert_eq!(verifier.max_log_row_count(), CORE_MAX_LOG_ROW_COUNT);
         assert_eq!(*verifier.fri_config(), core_fri_config());
@@ -937,50 +1206,103 @@ async fn prove_metal(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
 // Positive controls.
 // ------------------------------------------------------------------------------------------------
 
-/// Proofs with one value changed in a known stage. The harness must report the first
-/// divergence in that stage.
-fn mutated_proofs(
-    proof: &CoreProof<PlainGC>,
-) -> Vec<(&'static str, &'static str, CoreProof<PlainGC>)> {
+/// A positive control: a proof with one field changed, the stage the harness must name, and, for
+/// a shape change, the kind of divergence.
+struct Control {
+    what: &'static str,
+    stage: &'static str,
+    kind: Option<DivergenceKind>,
+    proof: CoreProof<PlainGC>,
+}
+
+/// Proofs with one value or one shape changed in a known stage. The harness must report the
+/// first divergence in that stage. The shape changes are the failures a wrong Metal tracegen or
+/// jagged commit would produce (W2): `verify_shard` rejects them in a shape check, where the
+/// staged replay (which has no shape checks) would go on or panic.
+fn mutated_proofs(proof: &CoreProof<PlainGC>) -> Vec<Control> {
     let bump = |x: &mut Ext| *x += Ext::one();
     let mut out = Vec::new();
+    let mut push = |what, stage, kind, proof| out.push(Control { what, stage, kind, proof });
 
     let mut p = proof.clone();
     p.main_commitment[3] += Felt::one();
-    out.push(("main_commitment[3]", "header", p));
+    push("main_commitment[3]", "header", None, p);
 
     let rounds = proof.logup_gkr_proof.round_proofs.len();
     for k in [0, rounds / 2] {
         let mut p = proof.clone();
         bump(&mut p.logup_gkr_proof.round_proofs[k].numerator_1);
-        out.push((
-            if k == 0 {
-                "logup round_proofs[0].numerator_1"
-            } else {
-                "logup round_proofs[mid].numerator_1"
-            },
-            "logup_gkr",
-            p,
-        ));
+        let what = if k == 0 {
+            "logup round_proofs[0].numerator_1"
+        } else {
+            "logup round_proofs[mid].numerator_1"
+        };
+        push(what, "logup_gkr", None, p);
     }
 
     for r in [0, 3] {
         let mut p = proof.clone();
         bump(&mut p.zerocheck_proof.univariate_polys[r].coefficients[1]);
-        out.push((
-            if r == 0 { "zerocheck univariate_polys[0]" } else { "zerocheck univariate_polys[3]" },
-            "zerocheck",
-            p,
-        ));
+        let what =
+            if r == 0 { "zerocheck univariate_polys[0]" } else { "zerocheck univariate_polys[3]" };
+        push(what, "zerocheck", None, p);
     }
 
     let mut p = proof.clone();
     bump(&mut p.evaluation_proof.sumcheck_proof.univariate_polys[2].coefficients[1]);
-    out.push(("jagged sumcheck univariate_polys[2]", "pcs", p));
+    push("jagged sumcheck univariate_polys[2]", "pcs", None, p);
 
     let mut p = proof.clone();
     p.evaluation_proof.merkle_tree_commitments.rounds[1][0] += Felt::one();
-    out.push(("jagged merkle_tree_commitments[1]", "pcs", p));
+    push("jagged merkle_tree_commitments[1]", "pcs", None, p);
+
+    // Shape changes. A nonzero public value past `num_pv_elts`: rejected before the header.
+    let mut p = proof.clone();
+    *p.public_values.last_mut().unwrap() += Felt::one();
+    push(
+        "shape: public_values[last] (past num_pv_elts)",
+        "header",
+        Some(DivergenceKind::Length),
+        p,
+    );
+
+    // The first chip's degree one coordinate longer (a leading zero, so the height it encodes and
+    // the value observed are unchanged): rejected inside the header, at that chip.
+    let mut p = proof.clone();
+    p.opened_values.chips.values_mut().next().unwrap().degree.add_dimension(Felt::zero());
+    push(
+        "shape: first chip's degree one coordinate longer",
+        "header",
+        Some(DivergenceKind::Length),
+        p,
+    );
+
+    // The opening rounds one short: rejected after the header, before LogUp-GKR.
+    let mut p = proof.clone();
+    p.evaluation_proof.row_counts_and_column_counts.rounds.pop();
+    push(
+        "shape: row_counts_and_column_counts one round short",
+        "logup_gkr",
+        Some(DivergenceKind::Length),
+        p,
+    );
+
+    // One main-trace row count changed: the jagged PCS verifier rejects it.
+    let mut p = proof.clone();
+    p.evaluation_proof.row_counts_and_column_counts.rounds[1][0].0 += 1;
+    push("shape: main row count of the first table + 1", "pcs", None, p);
+
+    // The GKR openings one chip short (a chip set that disagrees with the header): rejected after
+    // the header; the staged replay goes into the GKR verifier with mismatched chip sets.
+    let mut p = proof.clone();
+    p.logup_gkr_proof.logup_evaluations.chip_openings.pop_last();
+    push("shape: GKR chip_openings one chip short", "logup_gkr", Some(DivergenceKind::Length), p);
+
+    // The opened values one chip short: the header observes a different chip count, then
+    // `verify_shard` rejects the chip set.
+    let mut p = proof.clone();
+    p.opened_values.chips.pop_last();
+    push("shape: opened_values one chip short", "header", Some(DivergenceKind::Mismatch), p);
     out
 }
 
@@ -991,30 +1313,34 @@ fn positive_controls(
     base: &Transcript,
 ) -> String {
     let mut report = String::new();
-    let mut zerocheck_rounds = Vec::new();
-    for (what, stage, p) in mutated_proofs(proof) {
+    let mut zerocheck_runs = Vec::new();
+    for Control { what, stage, kind, proof: p } in mutated_proofs(proof) {
         let t = record_transcript(vk, &p);
         let d = first_divergence(base, &t)
             .unwrap_or_else(|| panic!("positive control {what}: no divergence reported"));
         writeln!(
             report,
-            "control {what}: first divergence at event {} ({:?}), stage {}, round {}; verdict {}",
+            "control {what}: first divergence at event {} ({:?}), stage {}, transcript run {}; \
+             verdict {}",
             d.index,
             d.kind,
             d.stage,
-            d.round,
+            d.run,
             t.error.as_deref().unwrap_or("ok")
         )
         .unwrap();
         assert_eq!(d.stage, stage, "positive control {what}: wrong stage\n{report}");
         assert_ne!(d.kind, DivergenceKind::GrindWitness, "{what}");
+        if let Some(kind) = kind {
+            assert_eq!(d.kind, kind, "positive control {what}: wrong kind\n{report}");
+        }
         assert!(t.error.is_some(), "positive control {what}: the mutated proof verified");
         if stage == "zerocheck" {
-            zerocheck_rounds.push((d.index, d.round));
+            zerocheck_runs.push((d.index, d.run));
         }
     }
     // The later sumcheck round diverges later.
-    assert!(zerocheck_rounds[0] < zerocheck_rounds[1], "{zerocheck_rounds:?}\n{report}");
+    assert!(zerocheck_runs[0] < zerocheck_runs[1], "{zerocheck_runs:?}\n{report}");
     report
 }
 
@@ -1134,15 +1460,15 @@ fn ev(stage: &str, op: Op) -> Event {
 }
 
 #[test]
-fn divergence_reports_stage_round_and_kind() {
+fn divergence_reports_stage_run_and_kind() {
     let base = Transcript {
         events: vec![
             ev("header", Op::Observe(1)),
             ev("header", Op::Observe(2)),
             ev("zerocheck", Op::Sample(5)),
-            ev("zerocheck", Op::Observe(3)), // round 1
+            ev("zerocheck", Op::Observe(3)), // run 1
             ev("zerocheck", Op::Sample(6)),
-            ev("zerocheck", Op::Observe(4)), // round 2
+            ev("zerocheck", Op::Observe(4)), // run 2
             ev("zerocheck", Op::Sample(7)),
             ev("pcs", Op::Grind { bits: 4 }),
             ev("pcs", Op::Observe(9)),
@@ -1151,13 +1477,13 @@ fn divergence_reports_stage_round_and_kind() {
         error: None,
     };
     assert!(first_divergence(&base, &base).is_none());
-    assert_eq!(rounds(&base.events), vec![0, 0, 0, 1, 1, 2, 2, 0, 0, 0]);
+    assert_eq!(transcript_runs(&base.events), vec![0, 0, 0, 1, 1, 2, 2, 0, 0, 0]);
 
     let mut b = base.clone();
     b.events[5].op = Op::Observe(40);
     let d = first_divergence(&base, &b).unwrap();
     assert_eq!(
-        (d.index, d.kind, d.stage.as_str(), d.round),
+        (d.index, d.kind, d.stage.as_str(), d.run),
         (5, DivergenceKind::Mismatch, "zerocheck", 2)
     );
 
@@ -1172,14 +1498,89 @@ fn divergence_reports_stage_round_and_kind() {
     b.error = Some("zerocheck: bad".into());
     let d = first_divergence(&base, &b).unwrap();
     assert_eq!(
-        (d.index, d.kind, d.stage.as_str(), d.round),
+        (d.index, d.kind, d.stage.as_str(), d.run),
         (4, DivergenceKind::Length, "zerocheck", 1)
     );
     assert!(divergence_report("a", &base, "b", &b).contains("FIRST DIVERGENCE at event 4"));
 
+    // Equal operations, different verdicts (a shape check after the last operation).
+    let mut b = base.clone();
+    b.error = Some("shape: row counts".into());
+    let d = first_divergence(&base, &b).unwrap();
+    assert_eq!(
+        (d.index, d.kind, d.stage.as_str(), d.grinds_before),
+        (10, DivergenceKind::Verdict, "pcs", 1)
+    );
+    assert!(divergence_report("a", &base, "b", &b).contains("(Verdict)"));
+
     let text = base.to_text();
     assert_eq!(Transcript::from_text(&text), base);
     assert_eq!(Transcript::from_text(&b.to_text()), b);
+}
+
+#[test]
+fn merge_replays_reports_shape_rejections() {
+    let staged = vec![
+        ev("vk", Op::Observe(1)),
+        ev("header", Op::Observe(2)),
+        ev("header", Op::Observe(3)),
+        ev("logup_gkr", Op::Sample(4)),
+    ];
+    let as_full = |events: &[Event]| {
+        events.iter().map(|e| Event { stage: "shard".into(), ..e.clone() }).collect::<Vec<_>>()
+    };
+
+    // Accepted by both: the staged transcript.
+    let t = merge_replays(&Ok(()), &as_full(&staged), Ok(Ok(())), staged.clone());
+    assert_eq!(t, Transcript { events: staged.clone(), error: None });
+
+    // (a)/(b): `verify_shard` stopped inside the header for shape, the staged replay went on and
+    // panicked in verifier code. The transcript is the full call's prefix, with stages.
+    let full_err = Err("invalid shape of proof".to_string());
+    let t = merge_replays(&full_err, &as_full(&staged[..2]), Err("boom".into()), staged.clone());
+    assert_eq!(t.events, staged[..2].to_vec());
+    let e = t.error.unwrap();
+    assert!(e.starts_with("shape: invalid shape of proof"), "{e}");
+    assert!(e.contains("stopped after event 2 in stage header") && e.contains("panicked: boom"));
+
+    // The staged replay stopped first: the rest of the full call's operations, unstaged.
+    let t = merge_replays(&full_err, &as_full(&staged), Err("boom".into()), staged[..3].to_vec());
+    assert_eq!(&t.events[..3], &staged[..3]);
+    assert_eq!(t.events[3].stage, "shard");
+
+    // (c): every operation equal, the staged replay accepts, `verify_shard` rejects after the
+    // PCS step.
+    let t = merge_replays(&full_err, &as_full(&staged), Ok(Ok(())), staged.clone());
+    assert_eq!(t.events, staged);
+    assert!(t.error.unwrap().contains("accepted the proof"));
+    let base = Transcript { events: staged.clone(), error: None };
+    let rejected = merge_replays(&full_err, &as_full(&staged), Ok(Ok(())), staged.clone());
+    assert_eq!(first_divergence(&base, &rejected).unwrap().kind, DivergenceKind::Verdict);
+
+    // Both stopped at the same operation: the staged verdict, which names the stage.
+    let t = merge_replays(
+        &Err("x".into()),
+        &as_full(&staged),
+        Ok(Err("logup_gkr: bad".into())),
+        staged.clone(),
+    );
+    assert_eq!(t.error.as_deref(), Some("logup_gkr: bad"));
+}
+
+#[test]
+#[should_panic(expected = "the staged replay drifted from verify_shard (on a rejected proof)")]
+fn merge_replays_catches_drift_on_rejected_proofs() {
+    let staged = vec![ev("header", Op::Observe(2)), ev("header", Op::Observe(3))];
+    let full = vec![ev("shard", Op::Observe(2)), ev("shard", Op::Observe(9))];
+    merge_replays(&Err("x".into()), &full, Ok(Ok(())), staged);
+}
+
+#[test]
+#[should_panic(expected = "the staged replay does not")]
+fn merge_replays_catches_a_staged_panic_on_accepted_proofs() {
+    let staged = vec![ev("header", Op::Observe(2))];
+    let full = vec![ev("shard", Op::Observe(2))];
+    merge_replays(&Ok(()), &full, Err("boom".into()), staged);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1277,6 +1678,7 @@ fn fixture_record(global_dependencies_opt: bool) -> ExecutionRecord {
     )
     .unwrap();
     let spec = spec(&fixture_name());
+    check_threshold_env(&spec);
     assert_eq!(manifest["input_u32_le"], spec.input, "T2P_INPUT differs from the fixture");
     assert_eq!(manifest["element_threshold"], spec.element_threshold);
     assert_eq!(manifest["shard"], spec.shard);
@@ -1294,6 +1696,7 @@ fn fixture_record(global_dependencies_opt: bool) -> ExecutionRecord {
 #[ignore = "T2′ fixture capture; run via sp1-gpu/tools/metal/t2p/t2p.sh"]
 async fn t2p_capture() {
     let spec = spec(&fixture_name());
+    check_threshold_env(&spec);
     let dir = fixture_dir();
     fs::create_dir_all(&dir).unwrap();
     let elf_path = elf_dir().join(spec.elf);
@@ -1424,6 +1827,13 @@ async fn t2p_cpu() {
 #[ignore = "T2′ Metal prover runs; run via sp1-gpu/tools/metal/t2p/t2p.sh"]
 async fn t2p_metal() {
     let dir = fixture_dir();
+    let spec = spec(&fixture_name());
+    assert!(
+        std::env::var("SP1_GPU_ELEMENT_THRESHOLD").is_ok(),
+        "set SP1_GPU_ELEMENT_THRESHOLD={} (t2p.sh does): the Metal prover's trace buffers must be \
+         sized for the fixture's threshold (E-W1-5)",
+        spec.element_threshold
+    );
     let record = fixture_record(true);
     let runs = repeat_count(1);
     let det = deterministic_grind();
@@ -1440,7 +1850,7 @@ async fn t2p_metal() {
         env_echo()
     );
 
-    let proofs = prove_metal(record, runs).await;
+    let proofs = prove_metal(record, runs, spec.element_threshold).await;
     let mut transcripts = Vec::new();
     let mut bytes = Vec::new();
     for (i, run) in proofs.iter().enumerate() {
@@ -1455,12 +1865,15 @@ async fn t2p_metal() {
     compare_repeats("metal", &transcripts, &bytes, &mut report);
     write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
     eprintln!("{report}");
-    for t in &transcripts {
+    for (i, t) in transcripts.iter().enumerate() {
         let d = first_divergence(&golden, t);
         if det {
-            assert!(d.is_none(), "Metal differs from the CPU golden\n{report}");
+            assert!(d.is_none(), "Metal run {i} differs from the CPU golden\n{report}");
             let cpu_bytes = fs::read(dir.join("cpu-det/proof.bin")).unwrap();
-            assert!(bytes[0] == cpu_bytes, "proof bytes differ from the CPU golden\n{report}");
+            assert!(
+                bytes[i] == cpu_bytes,
+                "Metal run {i}: proof bytes differ from the CPU golden\n{report}"
+            );
         } else if let Some(d) = d {
             assert_eq!(d.kind, DivergenceKind::GrindWitness, "{report}");
         }
