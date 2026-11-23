@@ -3,7 +3,7 @@
 //
 // 273 getters declared in sys/src, 177 reached by non-test code; 124 ported to
 // MSL, 75 live getters still unported.
-// Library kernels that are not getters: kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, sp1_h0_smoke, zerocheck_layout_probe.
+// Library kernels that are not getters: kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, logup_gkr_fix_and_sum_circuit_layer_device_round, logup_gkr_fix_and_sum_interactions_layer_device_round, logup_gkr_fix_and_sum_last_circuit_layer_device_round, sp1_h0_smoke, zerocheck_layout_probe.
 
 use super::{ArgKind, KernelDesc, KernelStatus, KernelUsage};
 use crate::runtime::KernelPtr;
@@ -990,7 +990,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::Bytes { size: 32, align: 8, ptrs: false }, ArgKind::Bytes { size: 32, align: 8, ptrs: false }, ArgKind::Ext, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ext, ArgKind::Bytes { size: 64, align: 8, ptrs: true }],
         max_tg: 1024,
-        static_tg_bytes: 224,
+        static_tg_bytes: 0,
         simd32: true,
     },
     KernelDesc {
@@ -1010,7 +1010,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ext, ArgKind::Ptr, ArgKind::U64, ArgKind::U64, ArgKind::Ptr, ArgKind::Ext, ArgKind::Bytes { size: 64, align: 8, ptrs: true }],
         max_tg: 1024,
-        static_tg_bytes: 224,
+        static_tg_bytes: 0,
         simd32: true,
     },
     KernelDesc {
@@ -1020,7 +1020,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::Bytes { size: 16, align: 8, ptrs: false }, ArgKind::Ext, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ext, ArgKind::Bytes { size: 64, align: 8, ptrs: true }],
         max_tg: 1024,
-        static_tg_bytes: 224,
+        static_tg_bytes: 0,
         simd32: true,
     },
     KernelDesc {

@@ -33,10 +33,19 @@
 // with the KoalaBear duplex challenger driven by its first SIMD-group (X5's WarpDuplex, one
 // `observe_exts_sample_ext(c0, c1, c2, c3)` call: the 4-argument overload, E-W1b-7).
 //
+// Each fix-and-sum kernel is one body (a device function templated on `kDeviceRound`) and two
+// kernels: the getter's name is the host-round variant (I2b's kernel: no finalize code, no static
+// threadgroup memory), `<name>_device_round` the device-round one, which alone declares the
+// finalize's threadgroup memory. The launch path
+// (`sys/src/metal/gkr_device_rounds.rs`) runs the device-round variant for every launch whose
+// counter is non-null, so the Rust callers keep CUDA's one getter per kernel, and host rounds do
+// not pay for the finalize (it made the host-round launch 3-10 % slower at 2^18-2^20 pairs when
+// both lived in one kernel, review-perf-r1).
+//
 // Threadgroup memory: the reductions use one extension element per SIMD-group of dynamic memory
-// (128 B at the callers' 256-thread blocks); the three fix-and-sum kernels add 224 B of static
-// memory for the device finalize (GKR_FINALIZE_SHARED), so there is nothing to re-tile for the
-// 32 KB limit. The launch check enforces it on every launch.
+// (128 B at the callers' 256-thread blocks); the device-round variants add 224 B of static memory
+// for the finalize (GKR_FINALIZE_SHARED; the host-round variants 0), so there is nothing to
+// re-tile for the 32 KB limit. The launch check enforces it on every launch.
 //
 // Determinism (PLAN 4.13): every output element is computed by one thread in CUDA's order; the
 // per-block sums are fixed trees of exact field additions (gkr.h); no atomics on field values (the
@@ -75,8 +84,9 @@ static_assert(sizeof(RoundFinalize) == 64, "GkrRoundFinalize");
 
 /// The threadgroup memory of the finalize (round.cu:351-353): the staged challenger (48 words, 2
 /// sizes) and the "last threadgroup" flag: 212 bytes, which the pipelines report as 224 (each
-/// threadgroup variable rounded up to 16 bytes), the kernels' `tg=`. Declared at kernel scope (MSL
-/// allows threadgroup variables only there).
+/// threadgroup variable rounded up to 16 bytes), the device-round variants' static memory.
+/// Declared at kernel scope (MSL allows threadgroup variables only there), in the device-round
+/// kernels only (an unused declaration stays in the IR at -O0).
 #define GKR_FINALIZE_SHARED                                                                       \
     SP1_SHARED_ARRAY(uint, gkr_fin_words, [sp1chal::DUPLEX_STAGE_WORDS]);                         \
     SP1_SHARED_ARRAY(ulong, gkr_fin_sizes, [2]);                                                  \
@@ -84,6 +94,10 @@ static_assert(sizeof(RoundFinalize) == 64, "GkrRoundFinalize");
 
 /// 1/8 in KoalaBear (canonical): 8 * 1864368129 = 7p + 1.
 constant uint INV_EIGHT = 1864368129u;
+
+/// The fault code of a host-round fix-and-sum variant launched with a non-null
+/// `GkrRoundFinalize::counter` (I2b's; see finalize_on_host).
+constant uint FAULT_DEVICE_ROUNDS = sp1::FAULT_KERNEL_BASE << 0;
 
 /// gkrRoundFinalizeWarp (round.cu:268-342), by the first SIMD-group of the last threadgroup, from
 /// the launch's per-threadgroup partial sums (3 x numPartials: the evaluation at 0, at 1/2, the
@@ -159,13 +173,16 @@ SP1_FN void finalize_round_warp(const device ext* partials, uint numPartials, de
     }
 }
 
-/// gkrRoundFinalizeIfLast (round.cu:346-364): called by every thread of a fix-and-sum kernel after
-/// its threadgroup stored its partial sums. With a null counter (host rounds) it does nothing.
-/// Otherwise the last threadgroup to count itself finalizes the round: device-scope fence, count
-/// (relaxed atomic add), threadgroup barrier, and in the last threadgroup a second fence before
-/// it reads the other threadgroups' partials (the pattern probed 2,000/2,000 on M5, PLAN E7; no
-/// threadgroup waits for another). The last threadgroup resets the counter for the next round.
-/// A device round without a device challenge (`alpha` null) traps.
+/// gkrRoundFinalizeIfLast (round.cu:346-364), the device-round half: called by every thread of a
+/// fix-and-sum kernel's device-round variant after its threadgroup stored its partial sums. The
+/// last threadgroup to count itself finalizes the round: device-scope fence, count (relaxed atomic
+/// add), threadgroup barrier, and in the last threadgroup a second fence before it reads the other
+/// threadgroups' partials (the pattern probed 2,000/2,000 on M5, PLAN E7; no threadgroup waits for
+/// another). Both barriers order device memory as well as threadgroup memory: CUDA's
+/// __syncthreads is a full block fence (PLAN 4.8). The last threadgroup resets the counter for the
+/// next round first (every threadgroup has counted, and the next round's launch runs after this
+/// one), so a trap or a SIMD-width fault leaves it at 0 too. A device round without a device
+/// challenge (`alpha` null) traps. A null counter does nothing.
 SP1_FN void finalize_round_if_last(const device ext* partials, device ext* alpha, RoundFinalize f,
                                    threadgroup uint* words, threadgroup ulong* sizes,
                                    threadgroup uint* last, uint rank, uint lane, uint simd_width,
@@ -179,11 +196,14 @@ SP1_FN void finalize_round_if_last(const device ext* partials, device ext* alpha
     if (rank == 0) {
         last[0] = atomicAdd(f.counter, 1u) == grid - 1u ? 1u : 0u;
     }
-    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    metal::threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup);
     if (last[0] == 0u) {
         return;
     }
     __threadfence();
+    if (rank == 0) {
+        atomicExch(f.counter, 0u);
+    }
     if (alpha == nullptr) {
         if (rank == 0) {
             SP1_TRAP(fault);
@@ -193,11 +213,37 @@ SP1_FN void finalize_round_if_last(const device ext* partials, device ext* alpha
     if (!sp1::require_simd32(fault, simd_width)) {
         return;
     }
+    // The first SIMD-group: SIMD-groups are consecutive linear thread indices, so with 32-wide
+    // SIMD-groups (checked above) ranks 0..31 are SIMD-group 0 and lane == rank there.
     if (rank < 32u) {
         finalize_round_warp(partials, grid, alpha, f, words, sizes, lane);
     }
-    if (rank == 0) {
-        atomicExch(f.counter, 0u);
+}
+
+/// gkrRoundFinalizeIfLast on the host-round path (round.cu:346-364 with SP1_SYCL defined: an empty
+/// body), I2b's. The host-round variant of a fix-and-sum kernel never finalizes a round: the
+/// launch path (`sys/src/metal/gkr_device_rounds.rs`) sends every launch with a non-null counter
+/// to the device-round variant, so a non-null counter here is a dispatch that bypassed it, which
+/// raises FAULT_DEVICE_ROUNDS instead of leaving the round unfinalized.
+SP1_FN void finalize_on_host(RoundFinalize f, sp1::fault fault, uint rank) {
+    if (f.counter != nullptr && rank == 0) {
+        fault.raise(FAULT_DEVICE_ROUNDS);
+    }
+}
+
+/// The end of a fix-and-sum kernel. The host-round variant (`kDeviceRound` false, the getter's
+/// pipeline) is I2b's kernel: no finalize code and no static threadgroup memory (compiled into the
+/// one kernel, the finalize made the host-round launch 3-10 % slower at 2^18-2^20 pairs,
+/// review-perf-r1). The device-round variant finalizes the round in the last threadgroup.
+template <bool kDeviceRound>
+SP1_FN void finish_round(const device ext* partials, device ext* alpha, RoundFinalize f,
+                         threadgroup uint* words, threadgroup ulong* sizes, threadgroup uint* last,
+                         uint rank, uint lane, uint simd_width, uint grid, sp1::fault fault) {
+    if (kDeviceRound) {
+        finalize_round_if_last(partials, alpha, f, words, sizes, last, rank, lane, simd_width,
+                               grid, fault);
+    } else {
+        finalize_on_host(f, fault, rank);
     }
 }
 
@@ -528,12 +574,14 @@ struct GkrRoundFixAndSumCircuitLayerParams {
     RoundFinalize finalize;
 };
 
-// @sp1-kernel logup_gkr_fix_and_sum_circuit_layer args=ptr,bytes:32:8,bytes:32:8,ext,ptr,ptr,ptr,ext,bytes:64:8:ptrs tg=224 simd32
-SP1_LAUNCH_BOUNDS(1024)
-kernel void logup_gkr_fix_and_sum_circuit_layer(
-    constant GkrRoundFixAndSumCircuitLayerParams& p [[buffer(0)]], SP1_FAULT_ARG, SP1_SMEM_ARG,
-    SP1_KERNEL_INDEX_ARGS) {
-    GKR_FINALIZE_SHARED;
+template <bool kDeviceRound>
+SP1_FN void fix_and_sum_circuit_layer(constant GkrRoundFixAndSumCircuitLayerParams& p,
+    threadgroup ext* shared, sp1::launch_ctx ctx, threadgroup uint* gkr_fin_words,
+    threadgroup ulong* gkr_fin_sizes, threadgroup uint* gkr_fin_last, sp1::fault fault) {
+    const uint3 threadIdx = ctx.threadIdx;
+    const uint3 blockIdx = ctx.blockIdx;
+    const uint3 blockDim = ctx.blockDim;
+    const uint3 gridDim = ctx.gridDim;
     const GkrJaggedLayer in = p.input;
     const GkrJaggedLayer out = p.output;
     const ext alpha = p.alphaDev != nullptr ? p.alphaDev[0] : p.alpha;
@@ -560,12 +608,32 @@ kernel void logup_gkr_fix_and_sum_circuit_layer(
                                                               p.eqInteraction, lambda));
     }
 
-    SP1_EXTERN_SHARED(ext, shared);
-    store_block_sums(p.univariate_result, sp1_thread_rank, blockDim.x * blockDim.y * blockDim.z,
+    store_block_sums(p.univariate_result, ctx.rank, blockDim.x * blockDim.y * blockDim.z,
                      blockIdx.x, gridDim.x, acc, shared);
-    finalize_round_if_last(p.univariate_result, p.alphaDev, p.finalize, gkr_fin_words,
-                           gkr_fin_sizes, gkr_fin_last, sp1_thread_rank, sp1_lane, sp1_simd_width,
-                           gridDim.x, SP1_FAULT);
+    finish_round<kDeviceRound>(p.univariate_result, p.alphaDev, p.finalize, gkr_fin_words,
+                               gkr_fin_sizes, gkr_fin_last, ctx.rank, ctx.lane, ctx.simd_width,
+                               gridDim.x, fault);
+}
+
+// @sp1-kernel logup_gkr_fix_and_sum_circuit_layer args=ptr,bytes:32:8,bytes:32:8,ext,ptr,ptr,ptr,ext,bytes:64:8:ptrs simd32
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_fix_and_sum_circuit_layer(
+    constant GkrRoundFixAndSumCircuitLayerParams& p [[buffer(0)]], SP1_FAULT_ARG, SP1_SMEM_ARG,
+    SP1_KERNEL_INDEX_ARGS) {
+    SP1_EXTERN_SHARED(ext, shared);
+    fix_and_sum_circuit_layer<false>(p, shared, SP1_LAUNCH_CTX, nullptr, nullptr, nullptr,
+                                     SP1_FAULT);
+}
+
+// The device-round variant (not a getter: sys/src/metal/gkr_device_rounds.rs launches it).
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_fix_and_sum_circuit_layer_device_round(
+    constant GkrRoundFixAndSumCircuitLayerParams& p [[buffer(0)]], SP1_FAULT_ARG, SP1_SMEM_ARG,
+    SP1_KERNEL_INDEX_ARGS) {
+    GKR_FINALIZE_SHARED;
+    SP1_EXTERN_SHARED(ext, shared);
+    fix_and_sum_circuit_layer<true>(p, shared, SP1_LAUNCH_CTX, gkr_fin_words, gkr_fin_sizes,
+                                    gkr_fin_last, SP1_FAULT);
 }
 
 // fixAndSumLastCircuitLayer(ext_t* univariate_result, const JaggedGkrLayer inputJaggedMle,
@@ -584,12 +652,14 @@ struct GkrRoundFixAndSumLastCircuitLayerParams {
     RoundFinalize finalize;
 };
 
-// @sp1-kernel logup_gkr_fix_and_sum_last_circuit_layer args=ptr,bytes:16:8,ext,ptr,ptr,ptr,ext,bytes:64:8:ptrs tg=224 simd32
-SP1_LAUNCH_BOUNDS(1024)
-kernel void logup_gkr_fix_and_sum_last_circuit_layer(
-    constant GkrRoundFixAndSumLastCircuitLayerParams& p [[buffer(0)]], SP1_FAULT_ARG,
-    SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
-    GKR_FINALIZE_SHARED;
+template <bool kDeviceRound>
+SP1_FN void fix_and_sum_last_circuit_layer(constant GkrRoundFixAndSumLastCircuitLayerParams& p,
+    threadgroup ext* shared, sp1::launch_ctx ctx, threadgroup uint* gkr_fin_words,
+    threadgroup ulong* gkr_fin_sizes, threadgroup uint* gkr_fin_last, sp1::fault fault) {
+    const uint3 threadIdx = ctx.threadIdx;
+    const uint3 blockIdx = ctx.blockIdx;
+    const uint3 blockDim = ctx.blockDim;
+    const uint3 gridDim = ctx.gridDim;
     const ext alpha = p.alphaDev != nullptr ? p.alphaDev[0] : p.alpha;
     const ext lambda = p.lambda;
     const ulong height = p.input.height >> 1;
@@ -630,12 +700,32 @@ kernel void logup_gkr_fix_and_sum_last_circuit_layer(
                                                             height, i));
     }
 
-    SP1_EXTERN_SHARED(ext, shared);
-    store_block_sums(p.univariate_result, sp1_thread_rank, blockDim.x * blockDim.y * blockDim.z,
+    store_block_sums(p.univariate_result, ctx.rank, blockDim.x * blockDim.y * blockDim.z,
                      blockIdx.x, gridDim.x, acc, shared);
-    finalize_round_if_last(p.univariate_result, p.alphaDev, p.finalize, gkr_fin_words,
-                           gkr_fin_sizes, gkr_fin_last, sp1_thread_rank, sp1_lane, sp1_simd_width,
-                           gridDim.x, SP1_FAULT);
+    finish_round<kDeviceRound>(p.univariate_result, p.alphaDev, p.finalize, gkr_fin_words,
+                               gkr_fin_sizes, gkr_fin_last, ctx.rank, ctx.lane, ctx.simd_width,
+                               gridDim.x, fault);
+}
+
+// @sp1-kernel logup_gkr_fix_and_sum_last_circuit_layer args=ptr,bytes:16:8,ext,ptr,ptr,ptr,ext,bytes:64:8:ptrs simd32
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_fix_and_sum_last_circuit_layer(
+    constant GkrRoundFixAndSumLastCircuitLayerParams& p [[buffer(0)]], SP1_FAULT_ARG,
+    SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
+    SP1_EXTERN_SHARED(ext, shared);
+    fix_and_sum_last_circuit_layer<false>(p, shared, SP1_LAUNCH_CTX, nullptr, nullptr, nullptr,
+                                          SP1_FAULT);
+}
+
+// The device-round variant (not a getter: sys/src/metal/gkr_device_rounds.rs launches it).
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_fix_and_sum_last_circuit_layer_device_round(
+    constant GkrRoundFixAndSumLastCircuitLayerParams& p [[buffer(0)]], SP1_FAULT_ARG,
+    SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
+    GKR_FINALIZE_SHARED;
+    SP1_EXTERN_SHARED(ext, shared);
+    fix_and_sum_last_circuit_layer<true>(p, shared, SP1_LAUNCH_CTX, gkr_fin_words, gkr_fin_sizes,
+                                         gkr_fin_last, SP1_FAULT);
 }
 
 // fixAndSumInteractionsLayer(ext_t* univariate_result, const ext_t* input, ext_t* output,
@@ -654,12 +744,14 @@ struct GkrRoundFixAndSumInteractionsLayerParams {
     RoundFinalize finalize;
 };
 
-// @sp1-kernel logup_gkr_fix_and_sum_interactions_layer args=ptr,ptr,ptr,ext,ptr,u64,u64,ptr,ext,bytes:64:8:ptrs tg=224 simd32
-SP1_LAUNCH_BOUNDS(1024)
-kernel void logup_gkr_fix_and_sum_interactions_layer(
-    constant GkrRoundFixAndSumInteractionsLayerParams& p [[buffer(0)]], SP1_FAULT_ARG,
-    SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
-    GKR_FINALIZE_SHARED;
+template <bool kDeviceRound>
+SP1_FN void fix_and_sum_interactions_layer(constant GkrRoundFixAndSumInteractionsLayerParams& p,
+    threadgroup ext* shared, sp1::launch_ctx ctx, threadgroup uint* gkr_fin_words,
+    threadgroup ulong* gkr_fin_sizes, threadgroup uint* gkr_fin_last, sp1::fault fault) {
+    const uint3 threadIdx = ctx.threadIdx;
+    const uint3 blockIdx = ctx.blockIdx;
+    const uint3 blockDim = ctx.blockDim;
+    const uint3 gridDim = ctx.gridDim;
     const ext alpha = p.alphaDev != nullptr ? p.alphaDev[0] : p.alpha;
     const ext lambda = p.lambda;
     const ulong height = p.height;
@@ -686,12 +778,32 @@ kernel void logup_gkr_fix_and_sum_interactions_layer(
                                                                   lambda, i));
     }
 
-    SP1_EXTERN_SHARED(ext, shared);
-    store_block_sums(p.univariate_result, sp1_thread_rank, blockDim.x * blockDim.y * blockDim.z,
+    store_block_sums(p.univariate_result, ctx.rank, blockDim.x * blockDim.y * blockDim.z,
                      blockIdx.x, gridDim.x, acc, shared);
-    finalize_round_if_last(p.univariate_result, p.alphaDev, p.finalize, gkr_fin_words,
-                           gkr_fin_sizes, gkr_fin_last, sp1_thread_rank, sp1_lane, sp1_simd_width,
-                           gridDim.x, SP1_FAULT);
+    finish_round<kDeviceRound>(p.univariate_result, p.alphaDev, p.finalize, gkr_fin_words,
+                               gkr_fin_sizes, gkr_fin_last, ctx.rank, ctx.lane, ctx.simd_width,
+                               gridDim.x, fault);
+}
+
+// @sp1-kernel logup_gkr_fix_and_sum_interactions_layer args=ptr,ptr,ptr,ext,ptr,u64,u64,ptr,ext,bytes:64:8:ptrs simd32
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_fix_and_sum_interactions_layer(
+    constant GkrRoundFixAndSumInteractionsLayerParams& p [[buffer(0)]], SP1_FAULT_ARG,
+    SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
+    SP1_EXTERN_SHARED(ext, shared);
+    fix_and_sum_interactions_layer<false>(p, shared, SP1_LAUNCH_CTX, nullptr, nullptr, nullptr,
+                                          SP1_FAULT);
+}
+
+// The device-round variant (not a getter: sys/src/metal/gkr_device_rounds.rs launches it).
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_fix_and_sum_interactions_layer_device_round(
+    constant GkrRoundFixAndSumInteractionsLayerParams& p [[buffer(0)]], SP1_FAULT_ARG,
+    SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
+    GKR_FINALIZE_SHARED;
+    SP1_EXTERN_SHARED(ext, shared);
+    fix_and_sum_interactions_layer<true>(p, shared, SP1_LAUNCH_CTX, gkr_fin_words, gkr_fin_sizes,
+                                         gkr_fin_last, SP1_FAULT);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1941,6 +1941,141 @@ fn child_device_round_without_challenge() {
     std::mem::forget((din, dout, deq, counter, partials));
 }
 
+/// I2c fix round 1: each fix-and-sum kernel is two pipelines. The getter's (host rounds) is I2b's
+/// kernel without static threadgroup memory; `<name>_device_round` carries the finalize (224 B);
+/// the launch path picks the device-round one exactly when the finalize's counter is non-null.
+#[test]
+fn device_round_variants_are_separate_pipelines() {
+    use sp1_gpu_sys::metal::gkr_device_rounds::{
+        device_round_variant, variants, DEVICE_ROUND_STATIC_TG_BYTES, KERNEL_NAMES,
+    };
+    use sp1_gpu_sys::metal::kernels::KERNELS;
+    let cache = sp1_gpu_sys::metal::pso::global().unwrap();
+    for (v, name) in variants().iter().zip(KERNEL_NAMES) {
+        let host = &KERNELS[v.host_id];
+        assert_eq!(host.name, name);
+        assert_eq!(v.desc.name, format!("{name}_device_round"));
+        assert_eq!(v.desc.args, host.args, "{name}: same arguments");
+        assert_eq!(v.finalize_arg, host.args.len() - 1);
+        assert_eq!((v.desc.max_tg, v.desc.simd32), (host.max_tg, host.simd32));
+        let hp = cache.get(name).unwrap();
+        let dp = v.pipeline().ok().expect("the device-round pipeline");
+        println!(
+            "I2c pipelines {name}: host static_tg {} max_threads {} | device static_tg {} \
+             max_threads {}",
+            hp.static_threadgroup_memory_length,
+            hp.max_total_threads_per_threadgroup,
+            dp.static_threadgroup_memory_length,
+            dp.max_total_threads_per_threadgroup
+        );
+        assert_eq!(hp.static_threadgroup_memory_length, 0, "{name}: host variant has no finalize");
+        assert_eq!(host.static_tg_bytes, 0);
+        // 224 (each variable rounded up to 16 bytes); with MTL_SHADER_VALIDATION=1 the pipeline
+        // reports the unrounded 212.
+        let dp_tg = dp.static_threadgroup_memory_length;
+        assert!((212..=DEVICE_ROUND_STATIC_TG_BYTES).contains(&dp_tg), "{name}: {dp_tg}");
+        assert_eq!(v.desc.static_tg_bytes, DEVICE_ROUND_STATIC_TG_BYTES);
+        assert_eq!(hp.max_total_threads_per_threadgroup, 1024);
+        assert_eq!(dp.max_total_threads_per_threadgroup, 1024);
+
+        // The selection: only the counter word (the 8th) of the last argument matters.
+        let mut fin = Finalize([1, 2, 3, 4, 5, 6, 7, 0]);
+        let mut args = vec![std::ptr::null_mut::<c_void>(); host.args.len()];
+        args[v.finalize_arg] = arg(&fin);
+        // SAFETY: the finalize argument points at a live 64-byte Finalize.
+        assert!(unsafe { device_round_variant(v.host_id, args.as_ptr()) }.is_none());
+        fin.0[7] = 0x1000;
+        args[v.finalize_arg] = arg(&fin);
+        // SAFETY: as above.
+        let (desc, _) = unsafe { device_round_variant(v.host_id, args.as_ptr()) }
+            .unwrap()
+            .ok()
+            .expect("pipeline");
+        assert!(std::ptr::eq(desc, &v.desc));
+    }
+    // Any other kernel: never redirected (its arguments are not read).
+    let other =
+        KERNELS.iter().position(|d| d.name == "logup_gkr_two_round_fix_and_sum_circuit_layer");
+    // SAFETY: the arguments are not read for a kernel without a device-round variant.
+    assert!(unsafe { device_round_variant(other.unwrap(), std::ptr::null()) }.is_none());
+}
+
+/// The host-round pipeline dispatched directly (bypassing the launch path's redirect) with a
+/// non-null counter raises I2b's FAULT_DEVICE_ROUNDS (0x100) instead of leaving the round
+/// unfinalized: positive control of the host variant's guard. In a child process (sticky fault).
+#[test]
+fn host_round_variant_with_a_counter_faults() {
+    let (okay, out) = run_child("child_host_round_variant_with_a_counter");
+    assert!(okay, "child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of host_round_variant_with_a_counter_faults"]
+fn child_host_round_variant_with_a_counter() {
+    use sp1_gpu_sys::metal::kernels::KERNELS;
+    assert!(is_child());
+    let s = Stream::new();
+    let input: Vec<EF> = (0..16).map(EF::from_canonical_u32).collect();
+    let (din, dout, deq) =
+        (Dev::upload(&input, &s), Dev::filled(8, sentinel(), &s), Dev::upload(&input, &s));
+    let counter = Dev::upload(&[0u32; 4], &s);
+    let alpha_dev = Dev::upload(&[EF::two(), EF::zero()], &s);
+    let partials = Dev::filled(3, sentinel(), &s);
+    let mut fin = ON_HOST;
+    fin.0[7] = counter.addr();
+    let (u, i, o, alpha, adev, h, oh, e, lambda) = (
+        partials.addr(),
+        din.addr(),
+        dout.addr(),
+        EF::two(),
+        alpha_dev.addr(),
+        4u64,
+        2u64,
+        deq.at::<EF>(0),
+        EF::one(),
+    );
+    let args = [
+        arg(&u),
+        arg(&i),
+        arg(&o),
+        arg(&alpha),
+        arg(&adev),
+        arg(&h),
+        arg(&oh),
+        arg(&e),
+        arg(&lambda),
+        arg(&fin),
+    ];
+    let name = "logup_gkr_fix_and_sum_interactions_layer";
+    let desc = KERNELS.iter().find(|d| d.name == name).unwrap();
+    let pipeline = sp1_gpu_sys::metal::pso::global().unwrap().get(name).unwrap();
+    // SAFETY: a live stream handle.
+    let stream = unsafe { sp1_gpu_sys::metal::stream::stream_from_handle(s.0) };
+    // SAFETY: the arguments are locals that outlive the call; the pointers are device memory.
+    let launched = unsafe {
+        sp1_gpu_sys::metal::launch::launch_pipeline(
+            desc,
+            &pipeline,
+            Dim3::new(1, 1, 1),
+            Dim3::new(BLOCK as u32, 1, 1),
+            args.as_ptr(),
+            SHMEM,
+            &stream,
+        )
+    };
+    let e = match launched {
+        Ok(()) => message_of(unsafe { cuda_stream_synchronize(s.0) }),
+        Err(err) => message_of(err),
+    }
+    .expect("the request must fail");
+    println!("I2c host-variant guard: {e}");
+    assert!(e.contains(name) && !e.contains("_device_round"), "{e}");
+    assert!(e.contains("0x100"), "{e}");
+    sp1_gpu_sys::metal::stream::clear_device_error();
+    std::mem::forget(s);
+    std::mem::forget((din, dout, deq, counter, alpha_dev, partials));
+}
+
 // ---- device rounds (I2c) ----------------------------------------------------------------------------
 
 /// Runs the sumcheck with the duplex challenger on host rounds and on device rounds; both must
@@ -2213,4 +2348,220 @@ fn zz_memory_report() {
          phys_footprint {now} B (lifetime max {peak} B)",
         stats.peak_resident_bytes, stats.peak_device_allocated_bytes
     );
+}
+
+// ---- kernel times (I2c fix round 1; from the review-perf-r1 reviewer's measurement) -----------------
+
+/// GPU time per launch (timing events around back-to-back launches) of the circuit and
+/// interactions fix-and-sum kernels, host rounds and (`SP1_I2C_KERNEL_DEVICE=1`) device rounds, at
+/// production grids: the host-round cost of the device-round code and the device finalize's tail.
+mod kernel_times {
+    use super::*;
+    use sp1_gpu_sys::runtime::{
+        cuda_event_create_timing, cuda_event_destroy, cuda_event_elapsed_time, cuda_event_record,
+        cuda_event_synchronize, CudaEventHandle,
+    };
+
+    fn event() -> CudaEventHandle {
+        let mut e = std::mem::MaybeUninit::<CudaEventHandle>::uninit();
+        ok(unsafe { cuda_event_create_timing(e.as_mut_ptr()) });
+        unsafe { e.assume_init() }
+    }
+
+    fn gpu_ms(s: &Stream, n: usize, mut f: impl FnMut()) -> f64 {
+        let (a, b) = (event(), event());
+        ok(unsafe { cuda_event_record(a, s.0) });
+        for _ in 0..n {
+            f();
+        }
+        ok(unsafe { cuda_event_record(b, s.0) });
+        ok(unsafe { cuda_event_synchronize(b) });
+        let mut ms = 0f32;
+        ok(unsafe { cuda_event_elapsed_time(&mut ms, a, b) });
+        ok(unsafe { cuda_event_destroy(a) });
+        ok(unsafe { cuda_event_destroy(b) });
+        f64::from(ms) / n as f64
+    }
+
+    /// Finalize buffers for device-mode launches: consts(7) state(3) coefficients(4) alpha(2)
+    /// as ext, the challenger (16+16+16 words + 2 u64) and the counter.
+    struct Fin {
+        consts: Dev,
+        state: Dev,
+        coeffs: Dev,
+        alpha: Dev,
+        chal: Dev,
+        counter: Dev,
+    }
+
+    impl Fin {
+        fn new(rng: &mut Rng, s: &Stream) -> Self {
+            let consts: Vec<EF> = (0..7).map(|_| rng.ext()).collect();
+            let state: Vec<EF> = (0..3).map(|_| rng.ext()).collect();
+            let alpha: Vec<EF> = (0..2).map(|_| rng.ext()).collect();
+            let mut consts = consts;
+            consts[2] = EF::zero();
+            Self {
+                consts: Dev::upload(&consts, s),
+                state: Dev::upload(&state, s),
+                coeffs: Dev::filled(4, EF::zero(), s),
+                alpha: Dev::upload(&alpha, s),
+                chal: Dev::filled(64, 0u32, s),
+                counter: Dev::filled(4, 0u32, s),
+            }
+        }
+        fn raw(&self) -> Finalize {
+            let c = self.chal.addr();
+            Finalize([
+                self.consts.addr(),
+                self.state.addr(),
+                self.coeffs.addr(),
+                c,
+                c + 64,
+                c + 192,
+                c + 128,
+                self.counter.addr(),
+            ])
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: run with --ignored --nocapture"]
+    fn fix_and_sum_kernel_times() {
+        let reps: usize =
+            std::env::var("SP1_I2C_KERNEL_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        let s = Stream::new();
+        let cache = sp1_gpu_sys::metal::pso::global().unwrap();
+        for name in [
+            "logup_gkr_fix_and_sum_circuit_layer",
+            "logup_gkr_fix_and_sum_last_circuit_layer",
+            "logup_gkr_fix_and_sum_interactions_layer",
+        ] {
+            let p = cache.get(name).unwrap();
+            println!(
+                "I2c PSO {name}: maxTotalThreads {} width {} static_tg {} create {:?} {:?}",
+                p.max_total_threads_per_threadgroup,
+                p.thread_execution_width,
+                p.static_threadgroup_memory_length,
+                p.create_time,
+                p.source
+            );
+        }
+        let device_too = std::env::var("SP1_I2C_KERNEL_DEVICE").is_ok_and(|v| v == "1");
+        for log_pairs in [12u32, 16, 18, 20] {
+            let mut rng = Rng(77 + u64::from(log_pairs));
+            let heights = vec![1u32 << (log_pairs - 3); 8];
+            let l = HostLayer::random_circuit(&mut rng, &heights, None);
+            let iv = l.num_interaction_variables as usize;
+            let nv = (l.num_row_variables + l.num_interaction_variables) as usize;
+            let point: Vec<EF> = (0..nv).map(|_| rng.ext()).collect();
+            let (ip, rp) = point.split_at(iv);
+            let eq_i = partial_lagrange(ip);
+            let eq_r = partial_lagrange(rp);
+            let er = Dev::upload(&eq_r, &s);
+            let ei = Dev::upload(&eq_i, &s);
+            let lambda = rng.ext();
+            let alpha = rng.ext();
+            let dl = DevLayer::upload(&l, &s);
+            let out = DevLayer::output(next_heights(&l.heights), &s, false);
+            let height = dl.height;
+            let grid = Grid::Production.pick(height >> 1, height.div_ceil(BLOCK).div_ceil(STRIDE));
+            let partials = HostRounds::partials(3, grid, &s);
+            let fin_dev = Fin::new(&mut rng, &s);
+            // Interactions layer of the same number of pairs: [4, height] with height = pairs.
+            let ih = 1usize << log_pairs;
+            let guts: Vec<EF> = (0..4 * ih).map(|_| rng.ext()).collect();
+            let guts = Dev::upload(&guts, &s);
+            let ioh = ih.div_ceil(2);
+            let iout = Dev::alloc(4 * ioh * 16, &s);
+            let igrid = Grid::Production.pick(ioh.div_ceil(2), ih.div_ceil(BLOCK).div_ceil(STRIDE));
+            let ipartials = HostRounds::partials(3, igrid, &s);
+            s.sync();
+            let circuit = |fin: &Finalize, adev: u64| {
+                let (u, raw, outraw, erp, eip) =
+                    (partials.addr(), dl.raw(), out.raw(), er.addr(), ei.addr());
+                launch(
+                    kernels::logup_gkr_fix_and_sum_circuit_layer,
+                    (grid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&raw),
+                        arg(&outraw),
+                        arg(&alpha),
+                        arg(&adev),
+                        arg(&erp),
+                        arg(&eip),
+                        arg(&lambda),
+                        arg(fin),
+                    ],
+                    SHMEM,
+                    &s,
+                );
+            };
+            let inter = |fin: &Finalize, adev: u64| {
+                let (u, g, o, h, oh, eip) =
+                    (ipartials.addr(), guts.addr(), iout.addr(), ih as u64, ioh as u64, ei.addr());
+                launch(
+                    kernels::logup_gkr_fix_and_sum_interactions_layer,
+                    (igrid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&g),
+                        arg(&o),
+                        arg(&alpha),
+                        arg(&adev),
+                        arg(&h),
+                        arg(&oh),
+                        arg(&eip),
+                        arg(&lambda),
+                        arg(fin),
+                    ],
+                    SHMEM,
+                    &s,
+                );
+            };
+            // warm-up
+            gpu_ms(&s, 5, || circuit(&ON_HOST, 0));
+            gpu_ms(&s, 5, || inter(&ON_HOST, 0));
+            let fd = fin_dev.raw();
+            let adev = fin_dev.alpha.addr();
+            if device_too {
+                gpu_ms(&s, 5, || circuit(&fd, adev));
+                gpu_ms(&s, 5, || inter(&fd, adev));
+            }
+            let mut ch = Vec::new();
+            let mut ihs = Vec::new();
+            let mut cd = Vec::new();
+            let mut idv = Vec::new();
+            for _ in 0..7 {
+                ch.push(gpu_ms(&s, reps, || circuit(&ON_HOST, 0)));
+                ihs.push(gpu_ms(&s, reps, || inter(&ON_HOST, 0)));
+                if device_too {
+                    cd.push(gpu_ms(&s, reps, || circuit(&fd, adev)));
+                    idv.push(gpu_ms(&s, reps, || inter(&fd, adev)));
+                }
+            }
+            let med = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                if v.is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    (v[v.len() / 2], v[0])
+                }
+            };
+            let (a, b, c, d) = (med(&mut ch), med(&mut ihs), med(&mut cd), med(&mut idv));
+            println!(
+                "I2c kernel 2^{log_pairs} grid {grid}/{igrid}: circuit host med {:.4} min {:.4} | \
+                 circuit device med {:.4} min {:.4} | inter host med {:.4} min {:.4} | \
+                 inter device med {:.4} min {:.4} ms/launch",
+                a.0, a.1, c.0, c.1, b.0, b.1, d.0, d.1
+            );
+            if device_too {
+                let cnt = fin_dev.counter.download(1, 7u32);
+                assert_eq!(cnt[0], 0, "counter reset");
+            }
+        }
+    }
 }

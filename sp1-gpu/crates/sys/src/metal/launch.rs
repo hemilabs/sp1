@@ -729,9 +729,17 @@ pub unsafe extern "C" fn cuda_launch_kernel(
 ) -> CudaRustError {
     let desc = launchable_kernel(&kernel);
     let id = super::kernels::kernel_id(&kernel).expect("launchable_kernel checked the pointer");
-    let pipeline = match pipeline_for(id, desc) {
-        Ok(p) => p,
-        Err(e) => return e,
+    // I2c: a LogUp-GKR fix-and-sum launch that finalizes its round on the device (non-null
+    // counter) runs the kernel's device-round variant.
+    // SAFETY: the caller's contract (`args` is the kernel's argument array).
+    let (desc, pipeline) = match unsafe { super::gkr_device_rounds::device_round_variant(id, args) }
+    {
+        Some(Ok(variant)) => variant,
+        Some(Err(e)) => return e,
+        None => match pipeline_for(id, desc) {
+            Ok(p) => (desc, p),
+            Err(e) => return e,
+        },
     };
     // SAFETY: the caller passes a live stream handle.
     let stream = unsafe { stream::stream_from_handle(stream) };
