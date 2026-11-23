@@ -60,11 +60,19 @@ pub fn hip_wrapper() -> u32 {
     unsafe { hip_init() };
     0
 }
+pub fn debug_wrapper() -> u32 {
+    #[cfg(debug_assertions)]
+    unsafe { debug_probe() };
+    0
+}
 extern "C" {
     #[link_name = "dft_init_twiddles"]
     fn init_sys(x: u32) -> u32;
     pub fn hip_init() -> u32;
     pub fn snark_ntt() -> u32;
+    pub fn debug_probe() -> u32;
+    #[cfg(feature = "nvidia-ntt")]
+    pub fn ntt_only() -> u32;
 }
 """
 
@@ -77,6 +85,8 @@ fn f() {
     unsafe { sys::algebra::add_kernel(); sys::algebra::mul_kernel(); sys::runtime::cuda_malloc(); }
     sys::dft::dft_init();
     sys::dft::hip_wrapper();
+    sys::dft::debug_wrapper();
+    sys::dft::ntt_only();
     sys::groth16::groth16_thing();
 }
 #[cfg(test)]
@@ -89,43 +99,89 @@ KERNEL_METAL = """
 #include <metal_stdlib>
 using namespace metal;
 
+struct AddParams {
+    device uint* a;
+    const device uint* b;
+    uint n;
+};
+
 // @sp1-kernel add_kernel args=ptr,ptr,u32 max_tg=256 tg=1024 simd32
 [[max_total_threads_per_threadgroup(256)]]
-kernel void add_kernel(device uint* a [[buffer(0)]]) {}
+kernel void add_kernel(constant AddParams& p [[buffer(0)]],
+                       uint i [[thread_position_in_grid]]) {}
+
+struct Big { ulong x[3]; };
 
 template <typename T>
-kernel void mul_impl(device T* a [[buffer(0)]]) {}
+struct MulParams {
+    device T* a;
+    Ext e;
+    Big big;
+    T scale() const { return 0; }
+};
 
-// @sp1-kernel mul_kernel args=ptr,ext,bytes:24:8
-template [[host_name("mul_kernel")]] kernel void mul_impl<uint>(device uint* a [[buffer(0)]]);
+template <typename T>
+[[max_total_threads_per_threadgroup(512)]]
+kernel void mul_impl(constant MulParams<T>& p [[buffer(0)]]) {}
+
+// @sp1-kernel mul_kernel args=ptr,ext,bytes:24:8:ptrs
+template [[host_name("mul_kernel")]] kernel void mul_impl<uint>(
+    constant MulParams<uint>& p [[buffer(0)]]);
 
 kernel void internal_helper(device uint* a [[buffer(0)]]) {}
 """
 
 
-def manifest(name, deps=()):
-    lines = ["[package]", f'name = "{name}"', "", "[dependencies]"]
-    lines += [f"{d} = {{ workspace = true }}" for d in deps]
-    lines += ["", "[dev-dependencies]", 'sp1-gpu-snark = { workspace = true }']
+def manifest(name, deps=(), features=None, dev=()):
+    """A package manifest: `deps` are (name, path, extra) path dependencies."""
+    lines = ["[package]", f'name = "{name}"', 'version = "0.1.0"', 'edition = "2021"', "",
+             "[dependencies]"]
+    lines += [f'{d} = {{ path = "{path}"{extra} }}' for d, path, extra in deps]
+    lines += ["", "[dev-dependencies]"]
+    lines += [f'{d} = {{ path = "{path}"{extra} }}' for d, path, extra in dev]
+    if features:
+        lines += ["", "[features]"] + [f"{k} = {v}" for k, v in features.items()]
     return "\n".join(lines) + "\n"
 
 
 class Fixture:
+    """A Cargo workspace: sp1-gpu/crates/{sys,user,server,snark} and other/ffi.
+
+    The server depends on `user` (which depends on sys) and, through `other/ffi` outside
+    sp1-gpu/crates, on `snark`, whose sys dependency is optional behind its `cuda` feature (the
+    shape of sp1-recursion-gnark-ffi -> sp1-gpu-groth16). The server also has `snark` as a
+    dev-dependency with `cuda` on, which a server build does not see."""
+
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp(prefix="h2-gen-"))
         self.root = self.dir / "sp1-gpu"
+        sys_dep = ("sp1-gpu-sys", "../sys", "")
+        (self.dir / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ["sp1-gpu/crates/*", "other/ffi"]\n')
         self.write("crates/sys/src/lib.rs", LIB_RS)
         self.write("crates/sys/src/runtime.rs", RUNTIME_RS)
         self.write("crates/sys/src/algebra.rs", ALGEBRA_RS)
         self.write("crates/sys/src/dft.rs", DFT_RS)
         self.write("crates/sys/src/groth16.rs", GROTH16_RS)
         self.write("crates/sys/src/metal/mod.rs", "pub mod kernels;\n")
-        self.write("crates/sys/Cargo.toml", manifest("sp1-gpu-sys"))
-        self.write("crates/server/Cargo.toml", manifest("sp1-gpu-server", ["sp1-gpu-user"]))
-        self.write("crates/user/Cargo.toml", manifest("sp1-gpu-user", ["sp1-gpu-sys"]))
+        self.write("crates/sys/Cargo.toml",
+                   manifest("sp1-gpu-sys", features={"nvidia-ntt": "[]"}))
+        self.write("crates/server/Cargo.toml", manifest(
+            "sp1-gpu-server",
+            [("sp1-gpu-user", "../user", ""), ("fixture-ffi", "../../../other/ffi", "")],
+            dev=[("sp1-gpu-snark", "../snark", ', features = ["cuda"]')]))
+        self.write("crates/server/src/main.rs", "fn main() {}\n")
+        self.write("crates/user/Cargo.toml", manifest(
+            "sp1-gpu-user", [sys_dep], features={"ntt": '["sp1-gpu-sys/nvidia-ntt"]'}))
         self.write("crates/user/src/lib.rs", USER_RS)
-        self.write("crates/snark/Cargo.toml", manifest("sp1-gpu-snark", ["sp1-gpu-sys"]))
+        self.write("crates/snark/Cargo.toml", manifest(
+            "sp1-gpu-snark", [("sp1-gpu-sys", "../sys", ", optional = true")],
+            features={"cuda": '["dep:sp1-gpu-sys"]'}))
         self.write("crates/snark/src/lib.rs", SNARK_RS)
+        self.write("../other/ffi/Cargo.toml", manifest(
+            "fixture-ffi", [("sp1-gpu-snark", "../../sp1-gpu/crates/snark", "")],
+            features={"cuda": '["sp1-gpu-snark/cuda"]'}))
+        self.write("../other/ffi/src/lib.rs", "pub fn ffi() {}\n")
         self.write("crates/sys/metal/kernels/k.metal", KERNEL_METAL)
 
     def write(self, rel, text):
@@ -159,6 +215,8 @@ class GeneratorTests(unittest.TestCase):
         self.assertFalse(it["hip_only_kernel"].enabled)
         self.assertFalse(it["groth16_thing"].enabled)
         self.assertTrue(it["add_kernel"].enabled)
+        # A feature the server build does not enable on sp1-gpu-sys.
+        self.assertFalse(it["ntt_only"].enabled)
 
     def test_usage(self):
         it = self.items
@@ -170,8 +228,47 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(it["dft_init_twiddles"].category, "entry_point")
         # The wrapper's only call is cfg'd out on Metal.
         self.assertEqual(it["hip_init"].usage, "none")
-        # Reached only from a crate outside the server's dependency closure.
-        self.assertEqual(it["snark_ntt"].category, "snark_entry_point")
+        # Compiled in debug builds only: still a user (the C ABI must cover both profiles).
+        self.assertEqual(it["debug_probe"].category, "entry_point")
+
+    def test_server_path(self):
+        # `snark` is in the server's graph (server -> other/ffi -> snark, a path outside
+        # sp1-gpu/crates), but its sys dependency is optional and off: off the path.
+        build = g.resolve_server_build(self.fx.root)
+        self.assertEqual(set(build.reachers), {"sp1-gpu-sys", "sp1-gpu-user", "sp1-gpu-server"})
+        self.assertEqual(build.sys_features, frozenset())
+        snark = self.items["snark_ntt"]
+        self.assertEqual(snark.category, "off_path_entry_point")
+        self.assertEqual(snark.user_crates, ("sp1-gpu-snark",))
+        # Turning the feature on through the crate outside sp1-gpu/crates puts it on the path.
+        on = g.resolve_server_build(self.fx.root, ("fixture-ffi/cuda",))
+        self.assertIn("sp1-gpu-snark", on.reachers)
+        self.assertIn("fixture-ffi", on.reachers)
+        items = {it.symbol: it for it in g.load_rust(self.fx.root, on)}
+        self.assertEqual(items["snark_ntt"].category, "entry_point")
+        # A sys feature enabled by the build enables the extern it gates.
+        ntt = g.resolve_server_build(self.fx.root, ("sp1-gpu-user/ntt",))
+        self.assertEqual(ntt.sys_features, frozenset({"nvidia-ntt"}))
+        items = {it.symbol: it for it in g.load_rust(self.fx.root, ntt)}
+        self.assertTrue(items["ntt_only"].enabled)
+        self.assertEqual(items["ntt_only"].category, "entry_point")
+
+    def test_server_path_in_coverage(self):
+        # With the SNARK crate's feature on, its entry point is required: strict mode fails.
+        code, out = self.fx.run("--coverage", "--server-features", "fixture-ffi/cuda")
+        self.assertEqual(code, 1, out)
+        self.assertIn("crates reach sp1-gpu-sys", out)
+        self.assertIn("snark_ntt (entry_point", out)
+
+    def test_profile_dependent_extern_is_an_error(self):
+        self.fx.write("crates/sys/src/dft.rs", """
+            extern "C" {
+                #[cfg(debug_assertions)]
+                pub fn debug_only() -> u32;
+            }
+            """)
+        with self.assertRaisesRegex(g.GenError, "debug_assertions"):
+            g.load_rust(self.fx.root)
 
     def test_msl_parsing(self):
         msl = g.load_msl(self.fx.root / "crates/sys/metal/kernels")
@@ -179,7 +276,17 @@ class GeneratorTests(unittest.TestCase):
         a = msl.annotations["add_kernel"]
         self.assertEqual((a.args, a.max_tg, a.tg, a.simd32), (("ptr", "ptr", "u32"), 256, 1024,
                                                               True))
-        self.assertEqual(msl.annotations["mul_kernel"].args, ("ptr", "ext", "bytes:24:8"))
+        self.assertEqual(msl.annotations["mul_kernel"].args, ("ptr", "ext", "bytes:24:8:ptrs"))
+        self.assertIsNone(msl.annotations["mul_kernel"].max_tg)
+        # The instantiation inherits the template's launch bound.
+        self.assertEqual(msl.kernels["mul_kernel"].max_tg_attr, 512)
+        self.assertEqual(msl.kernels["add_kernel"].max_tg_attr, 256)
+        fields = g.struct_fields(msl.structs["MulParams"][0][1])
+        self.assertEqual([k for _, k in fields], ["ptr", "other", "other"])
+        fields = g.struct_fields("device uint* a; const device float* b; ulong n, m; "
+                                 "uint x[4]; unsigned short s; bool f; int2 v;")
+        self.assertEqual([k for _, k in fields],
+                         ["ptr", "ptr", "u64", "u64", "array", "u16", "bool", "other"])
 
     def test_table(self):
         code, out = self.fx.run()
@@ -187,8 +294,9 @@ class GeneratorTests(unittest.TestCase):
         table = (self.fx.root / g.TABLE_REL).read_text()
         self.assertIn('name: "add_kernel"', table)
         self.assertIn("args: &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::U32],", table)
-        self.assertIn("ArgKind::Bytes { size: 24, align: 8 }", table)
+        self.assertIn("ArgKind::Bytes { size: 24, align: 8, ptrs: true }", table)
         self.assertIn("static_tg_bytes: 1024,", table)
+        self.assertIn("max_tg: 512,", table)  # mul_kernel: from the template's attribute
         self.assertNotIn("hip_only_kernel", table)
         self.assertIn("Library kernels that are not getters: internal_helper.", table)
         # Sorted: add, dead, mul, test_only; dead and test_only unported.
@@ -217,25 +325,70 @@ class GeneratorTests(unittest.TestCase):
         self.assert_gen_error("// @sp1-kernel add_kernel args=ptr max_tg=48 simd32\n",
                               "not a multiple of 32")
         self.assert_gen_error("// @sp1-kernel add_kernel args=float4\n", "unknown argument kind")
+        self.assert_gen_error("// @sp1-kernel add_kernel args=bytes:20:4:ptrs\n",
+                              "not a multiple of 8")
         self.assert_gen_error("// @sp1-kernel add_kernel max_tg=64\n", "has no args=")
         self.assert_gen_error("kernel void add_kernel() {}\nkernel void add_kernel() {}\n",
                               "also defined")
 
-    def coverage(self, defs, strict=False, include_snark=False):
-        old = dict(g.EXPECTED), dict(g.OWNERS)
+    def kernel(self, annotation, params, attr="", struct="struct P { device uint* a; uint n; };"):
+        return (f"{struct}\n// @sp1-kernel add_kernel {annotation}\n{attr}\n"
+                f"kernel void add_kernel({params}) {{}}\n")
+
+    def test_signature_errors(self):
+        good = "constant P& p [[buffer(0)]], uint i [[thread_position_in_grid]]"
+        self.fx.write("crates/sys/metal/kernels/k.metal", self.kernel("args=ptr,u32", good))
+        self.assertEqual(self.fx.run()[0], 0)
+        # The reviewer's probe: four kinds on a kernel with loose buffer parameters.
+        self.assert_gen_error(self.kernel("args=ptr,ptr,ptr,u32 max_tg=256 tg=64 simd32",
+                                          "device uint* a, uint i"),
+                              "must take its 4 parameters as one struct")
+        self.assert_gen_error(self.kernel("args=ptr,u32,u32", good),
+                              "args= lists 3 parameters but struct P")
+        self.assert_gen_error(self.kernel("args=u32,u32", good),
+                              "parameter 0 of add_kernel is `u32` in args= but field")
+        self.assert_gen_error(self.kernel("args=ptr,f32", good), "is u32")
+        self.assert_gen_error(self.kernel("args=ptr,u32", good, struct=""), "is not defined")
+        self.assert_gen_error(self.kernel("args=", good), "args= is empty")
+        self.assert_gen_error(self.kernel("args=ptr,u32", "constant P& p [[buffer(1)]]"),
+                              "one struct")
+        self.assert_gen_error(self.kernel("args=ptr,u32", "device P* p [[buffer(0)]]"),
+                              "one struct")
+
+    def test_max_tg_comes_from_the_kernel(self):
+        good = "constant P& p [[buffer(0)]]"
+        attr = "[[max_total_threads_per_threadgroup(256)]]"
+        self.fx.write("crates/sys/metal/kernels/k.metal", self.kernel("args=ptr,u32", good, attr))
+        self.assertEqual(self.fx.run()[0], 0)
+        self.assertIn("max_tg: 256,", (self.fx.root / g.TABLE_REL).read_text())
+        self.fx.write("crates/sys/metal/kernels/k.metal", self.kernel("args=ptr,u32", good))
+        self.assertEqual(self.fx.run()[0], 0)
+        self.assertIn("max_tg: 1024,", (self.fx.root / g.TABLE_REL).read_text())
+        self.assert_gen_error(self.kernel("args=ptr,u32 max_tg=128", good, attr),
+                              "max_tg=128 but kernel add_kernel has "
+                              "[[max_total_threads_per_threadgroup(256)]]")
+        self.assert_gen_error(self.kernel("args=ptr,u32 max_tg=256", good),
+                              "none given: the device limit")
+        self.assert_gen_error(self.kernel("args=ptr,u32 simd32", good,
+                                          "[[max_total_threads_per_threadgroup(48)]]"),
+                              "not a multiple of 32")
+
+    def coverage(self, defs, strict=False, include_off_path=False):
+        saved = [(d, dict(d)) for d in (g.EXPECTED, g.OWNERS, g.OFF_PATH_OWNERS)]
         g.EXPECTED.clear()
         g.EXPECTED.update({"getters_declared": 4, "getters_live": 2, "runtime_fns": 1,
-                           "runtime_statics": 1, "entry_points": 1, "snark_entry_points": 1})
+                           "runtime_statics": 1, "entry_points": 2, "off_path_entry_points": 1})
         g.OWNERS.clear()
         g.OWNERS.update({"cuda_malloc": "H1a", "CUDA_SUCCESS_CSL": "H1d",
-                         "dft_init_twiddles": "H1d"})
+                         "dft_init_twiddles": "H1d", "debug_probe": "H1d"})
+        g.OFF_PATH_OWNERS.clear()
+        g.OFF_PATH_OWNERS.update({"sp1-gpu-snark": "W7 (snark)"})
         try:
-            return g.coverage(list(self.items.values()), defs, strict, include_snark)
+            return g.coverage(list(self.items.values()), defs, strict, include_off_path)
         finally:
-            g.EXPECTED.clear()
-            g.EXPECTED.update(old[0])
-            g.OWNERS.clear()
-            g.OWNERS.update(old[1])
+            for d, old in saved:
+                d.clear()
+                d.update(old)
 
     def getter_defs(self):
         return {n: ("fn", "t") for n in ("add_kernel", "mul_kernel", "test_only_kernel",
@@ -247,14 +400,14 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(errors, [])
         text = "\n".join(lines)
         self.assertIn("missing, owned by H1a (1): cuda_malloc", text)
-        self.assertIn("deferred, GPU SNARK path only", text)
+        self.assertIn("deferred, off the server path (W7 (snark), missing, 1): snark_ntt", text)
         _, errors = self.coverage(defs, strict=True)
         self.assertEqual(len(errors), 2, errors)  # H1a and H1d
         full = dict(defs, cuda_malloc=("fn", "x"), CUDA_SUCCESS_CSL=("static", "x"),
-                    dft_init_twiddles=("fn", "x"))
+                    dft_init_twiddles=("fn", "x"), debug_probe=("fn", "x"))
         self.assertEqual(self.coverage(full, strict=True)[1], [])
-        # snark entry points have no owner in OWNERS but owner_of names the wave.
-        _, errors = self.coverage(full, strict=True, include_snark=True)
+        # Off-path entry points have no owner in OWNERS; owner_of names their wave.
+        _, errors = self.coverage(full, strict=True, include_off_path=True)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("W7", errors[0])
 
@@ -269,6 +422,10 @@ class GeneratorTests(unittest.TestCase):
         del defs["add_kernel"]
         _, errors = self.coverage(defs)
         self.assertIn("getters missing from the table: add_kernel", "\n".join(errors))
+        # An off-path user crate nobody owns is an error, not a silent deferral.
+        self.items["snark_ntt"].user_crates = ("sp1-gpu-snark", "sp1-gpu-other")
+        _, errors = self.coverage(self.getter_defs())
+        self.assertIn("no owner in", "\n".join(errors))
 
     def test_metal_definitions(self):
         self.fx.write("crates/sys/src/metal/runtime.rs", """
@@ -293,6 +450,10 @@ class GeneratorTests(unittest.TestCase):
         self.assertFalse(g.cfg_eval("any(hip_backend, sycl_backend)"))
         self.assertTrue(g.cfg_eval("not(test)"))
         self.assertFalse(g.cfg_eval('feature = "nvidia-ntt"'))
+        self.assertTrue(g.cfg_eval('feature = "nvidia-ntt"', frozenset({"nvidia-ntt"})))
+        self.assertTrue(g.cfg_eval('not(feature = "nvidia-ntt")'))
+        self.assertEqual(g.CfgEnv().values("debug_assertions"), {False, True})
+        self.assertEqual(g.CfgEnv().values("not(any(debug_assertions, metal_backend))"), {False})
         with self.assertRaises(g.GenError):
             g.cfg_eval("mystery_flag")
 

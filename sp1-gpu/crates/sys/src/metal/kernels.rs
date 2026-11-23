@@ -30,7 +30,8 @@ pub use table::{declared_getter_pointers, KERNELS, KERNEL_COUNT};
 pub const KERNEL_PTR_TAG: usize = 0x5350_314D << 32;
 
 /// The kind of one kernel parameter, in declaration order (CUDA's `void** args` order). H1c packs
-/// the parameters into the `Params` struct (PLAN section 3.3) from these.
+/// the parameters into the `Params` struct (PLAN section 3.3) from these; the generator checks
+/// them against the fields of the kernel's `constant Params& [[buffer(0)]]` struct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgKind {
     /// A device pointer, passed as its `gpuAddress`.
@@ -48,10 +49,14 @@ pub enum ArgKind {
     Felt,
     /// A KoalaBear degree-4 extension element (16 bytes, 4-byte aligned).
     Ext,
-    /// A by-value struct of `size` bytes with alignment `align`.
+    /// A by-value struct of `size` bytes with alignment `align` (`bytes:<size>:<align>` in the
+    /// annotation). `ptrs` (`bytes:<size>:<align>:ptrs`) marks a struct that holds device
+    /// pointers (as `gpuAddress`, 8-byte aligned), which the packer checks with
+    /// `SP1_METAL_DEBUG=1` like `Ptr` arguments (PLAN section 3.3).
     Bytes {
         size: u32,
         align: u32,
+        ptrs: bool,
     },
 }
 
@@ -109,8 +114,10 @@ pub struct KernelDesc {
     pub status: KernelStatus,
     /// The kernel's parameters in declaration order (empty when unported).
     pub args: &'static [ArgKind],
-    /// The kernel's `[[max_total_threads_per_threadgroup]]` (0 when unported). The PSO's own limit
-    /// can be lower and is what the launch check enforces.
+    /// The kernel's `[[max_total_threads_per_threadgroup(N)]]`, or 1024 when the kernel has none
+    /// (0 when unported). The generator reads it from the MSL source and rejects an annotation
+    /// `max_tg=` that differs. The PSO's own limit can be lower and is what the launch check
+    /// enforces.
     pub max_tg: u32,
     /// Static threadgroup memory in bytes; dynamic memory comes on top at launch.
     pub static_tg_bytes: u32,

@@ -70,6 +70,7 @@ fn abi_coverage() {
         "runtime_fns: 49",
         "runtime_statics: 4",
         "entry_points: 7",
+        "off_path_entry_points: 45",
     ] {
         assert!(out.contains(line), "missing `{line}` in:\n{out}");
     }
@@ -154,11 +155,13 @@ fn arg_kinds_have_c_layouts() {
     assert_eq!((ArgKind::Ptr.size(), ArgKind::Ptr.align()), (8, 8));
     assert_eq!((ArgKind::Ext.size(), ArgKind::Ext.align()), (16, 4));
     assert_eq!((ArgKind::Bool.size(), ArgKind::Felt.size(), ArgKind::U16.align()), (1, 4, 2));
-    assert_eq!(ArgKind::Bytes { size: 24, align: 8 }.align(), 8);
+    assert_eq!(ArgKind::Bytes { size: 24, align: 8, ptrs: true }.align(), 8);
+    assert_eq!(ArgKind::Bytes { size: 12, align: 4, ptrs: false }.size(), 12);
 }
 
 /// The embedded library agrees with the table: every ported kernel is in it, builds a pipeline,
-/// and has the static threadgroup memory its annotation states; no unported getter's name is in
+/// has the static threadgroup memory its annotation states and a thread limit no higher than the
+/// table's `max_tg`; no unported getter's name is in
 /// it (that would mean the table is stale). GPU: run under `gpu-run --light`.
 #[test]
 fn metallib_matches_the_table() {
@@ -183,8 +186,11 @@ fn metallib_matches_the_table() {
                     "{}: static threadgroup memory differs from its annotation",
                     k.name
                 );
-                println!(
-                    "{}: PSO maxTotalThreadsPerThreadgroup {} (annotation {})",
+                // The table's limit is the kernel's attribute (or 1024); the compiler may lower
+                // the PSO's limit further (register pressure), never raise it.
+                assert!(
+                    pso.max_total_threads_per_threadgroup() <= u64::from(k.max_tg),
+                    "{}: PSO maxTotalThreadsPerThreadgroup {} exceeds the table's max_tg {}",
                     k.name,
                     pso.max_total_threads_per_threadgroup(),
                     k.max_tg
