@@ -23,3 +23,8 @@ pub const METAL_MACOS_MIN: &str = env!("SP1_METAL_MACOS_MIN");
 pub fn buildinfo_value(key: &str) -> Option<&'static str> {
     METALLIB_BUILDINFO.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
 }
+
+// H1a: allocator, address map and working-set budget.
+pub mod addr;
+pub mod alloc;
+pub mod budget;
