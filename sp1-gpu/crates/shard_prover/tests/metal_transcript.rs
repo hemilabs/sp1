@@ -430,9 +430,9 @@ pub enum DivergenceKind {
     Mismatch,
     /// One transcript ends here (its verifier stopped, or the proofs have different shapes).
     Length,
-    /// Every operation is equal but the verdicts differ: a check that observes nothing failed on
-    /// one side (for example `verify_shard`'s row-count and column-count check after the PCS
-    /// step). The index is the end of the transcripts.
+    /// Every operation is equal but the verdicts differ: a check after the last challenger
+    /// operation failed on one side (for example the basefold query openings, checked after the
+    /// query indices are sampled). The index is the end of the transcripts.
     Verdict,
 }
 
@@ -449,14 +449,28 @@ pub struct Divergence {
     pub b: Option<Event>,
 }
 
+/// The label of operations only `verify_shard` recorded on a rejected proof ([`merge_replays`]).
+const UNSTAGED: &str = "unstaged-after-";
+
+/// Two stage labels name the same stage, or one of them is an unstaged label (whose operations
+/// have no stage of their own).
+fn same_stage(x: &str, y: &str) -> bool {
+    x == y || x.starts_with(UNSTAGED) || y.starts_with(UNSTAGED)
+}
+
+/// Two events are the same operation on the same challenger in the same stage.
+fn same_event(x: &Event, y: &Event) -> bool {
+    x.chal == y.chal && x.op == y.op && same_stage(&x.stage, &y.stage)
+}
+
 /// The first event at which `a` and `b` differ, or the end if only their verdicts differ, or
-/// `None` if they are equal.
+/// `None` if they are equal. The stage reported is a staged one where either side has it.
 pub fn first_divergence(a: &Transcript, b: &Transcript) -> Option<Divergence> {
     let n = a.events.len().min(b.events.len());
     let grinds =
         |events: &[Event]| events.iter().filter(|e| matches!(e.op, Op::Grind { .. })).count();
     let Some(index) = (0..n)
-        .find(|&i| a.events[i] != b.events[i])
+        .find(|&i| !same_event(&a.events[i], &b.events[i]))
         .or_else(|| (a.events.len() != b.events.len()).then_some(n))
     else {
         if a.error == b.error {
@@ -476,15 +490,20 @@ pub fn first_divergence(a: &Transcript, b: &Transcript) -> Option<Divergence> {
     let eb = b.events.get(index).cloned();
     let longer = if a.events.len() > index { &a.events } else { &b.events };
     let run = transcript_runs(longer)[index];
-    let stage = longer[index].stage.clone();
+    let stage = [&ea, &eb]
+        .into_iter()
+        .flatten()
+        .map(|e| e.stage.clone())
+        .find(|s| !s.starts_with(UNSTAGED))
+        .unwrap_or_else(|| longer[index].stage.clone());
     let grinds_before = grinds(&longer[..index]);
     let kind = match (&ea, &eb) {
         (Some(x), Some(y)) => {
             let after_grind = index > 0
-                && a.events[index - 1] == b.events[index - 1]
+                && same_event(&a.events[index - 1], &b.events[index - 1])
                 && matches!(a.events[index - 1].op, Op::Grind { .. });
             let both_observe = matches!((x.op, y.op), (Op::Observe(_), Op::Observe(_)));
-            if after_grind && both_observe && x.stage == y.stage && x.chal == y.chal {
+            if after_grind && both_observe && same_stage(&x.stage, &y.stage) && x.chal == y.chal {
                 DivergenceKind::GrindWitness
             } else {
                 DivergenceKind::Mismatch
@@ -493,6 +512,15 @@ pub fn first_divergence(a: &Transcript, b: &Transcript) -> Option<Divergence> {
         _ => DivergenceKind::Length,
     };
     Some(Divergence { index, kind, stage, run, grinds_before, a: ea, b: eb })
+}
+
+/// What the stage of a [`Divergence`] refers to, for kinds where it is not the plain one.
+fn stage_note(kind: DivergenceKind) -> &'static str {
+    match kind {
+        DivergenceKind::Length => " (of the first event only the longer transcript has)",
+        DivergenceKind::Verdict => " (of the last event, after which only the verdicts differ)",
+        DivergenceKind::GrindWitness | DivergenceKind::Mismatch => "",
+    }
 }
 
 /// A human-readable report of the first divergence, with a few events of context.
@@ -515,9 +543,14 @@ pub fn divergence_report(a_name: &str, a: &Transcript, b_name: &str, b: &Transcr
     };
     writeln!(
         s,
-        "FIRST DIVERGENCE at event {} ({:?}): stage {}, transcript run {} (an observe-then-sample \
-         run inside the stage, not a protocol round), after {} grind check(s)",
-        d.index, d.kind, d.stage, d.run, d.grinds_before
+        "FIRST DIVERGENCE at event {} ({:?}): stage {}{}, transcript run {} (an \
+         observe-then-sample run inside the stage, not a protocol round), after {} grind check(s)",
+        d.index,
+        d.kind,
+        d.stage,
+        stage_note(d.kind),
+        d.run,
+        d.grinds_before
     )
     .unwrap();
     let show = |e: &Option<Event>| match e {
@@ -637,7 +670,15 @@ fn merge_replays(
                 // replay stopped first, which a shape check would explain too).
                 staged => {
                     let mut events = staged_events[..common].to_vec();
-                    events.extend_from_slice(&full_events[common..]);
+                    // Operations only the full call recorded have no stage of their own: they
+                    // are labelled after the last stage the staged replay reached.
+                    let tail_stage =
+                        format!("{UNSTAGED}{}", events.last().map_or("vk", |e| e.stage.as_str()));
+                    events.extend(
+                        full_events[common..]
+                            .iter()
+                            .map(|e| Event { stage: tail_stage.clone(), ..e.clone() }),
+                    );
                     let stopped_in = events.last().map_or("vk", |e| e.stage.as_str()).to_string();
                     let replay = match staged {
                         Ok(Ok(())) => "accepted the proof".to_string(),
@@ -645,8 +686,8 @@ fn merge_replays(
                         Err(p) => format!("panicked: {p}"),
                     };
                     let error = format!(
-                        "shape: {full_error} (verify_shard stopped after event {} in stage \
-                         {stopped_in}; the staged replay recorded {} events and {replay})",
+                        "shape: {full_error} (verify_shard recorded {} events, the last one in \
+                         stage {stopped_in}; the staged replay recorded {} events and {replay})",
                         full_events.len(),
                         staged_events.len(),
                     );
@@ -1252,9 +1293,23 @@ fn mutated_proofs(proof: &CoreProof<PlainGC>) -> Vec<Control> {
     bump(&mut p.evaluation_proof.sumcheck_proof.univariate_polys[2].coefficients[1]);
     push("jagged sumcheck univariate_polys[2]", "pcs", None, p);
 
+    // A FRI commit-phase commitment: observed by the basefold verifier.
     let mut p = proof.clone();
-    p.evaluation_proof.merkle_tree_commitments.rounds[1][0] += Felt::one();
-    push("jagged merkle_tree_commitments[1]", "pcs", None, p);
+    p.evaluation_proof.pcs_proof.basefold_proof.fri_commitments[0][0] += Felt::one();
+    push("basefold fri_commitments[0]", "pcs", Some(DivergenceKind::Mismatch), p);
+
+    // A FRI query opening: checked after the query indices are sampled, the last challenger
+    // operation, so every operation is equal and only the verdict differs.
+    let mut p = proof.clone();
+    p.evaluation_proof.pcs_proof.basefold_proof.query_phase_openings_and_proofs[0]
+        .values
+        .as_mut_slice()[0] += Felt::one();
+    push(
+        "basefold query_phase_openings_and_proofs[0].values[0]",
+        "pcs",
+        Some(DivergenceKind::Verdict),
+        p,
+    );
 
     // Shape changes. A nonzero public value past `num_pv_elts`: rejected before the header.
     let mut p = proof.clone();
@@ -1290,7 +1345,18 @@ fn mutated_proofs(proof: &CoreProof<PlainGC>) -> Vec<Control> {
     // One main-trace row count changed: the jagged PCS verifier rejects it.
     let mut p = proof.clone();
     p.evaluation_proof.row_counts_and_column_counts.rounds[1][0].0 += 1;
-    push("shape: main row count of the first table + 1", "pcs", None, p);
+    push("shape: main row count of the first table + 1", "pcs", Some(DivergenceKind::Length), p);
+
+    // The jagged PCS's original main commitment: never observed, bound to the observed main
+    // commitment and the table sizes by a hash, so it stops at the same check as the row count.
+    let mut p = proof.clone();
+    p.evaluation_proof.merkle_tree_commitments.rounds[1][0] += Felt::one();
+    push(
+        "shape: jagged merkle_tree_commitments[1] (hash-bound to the table sizes)",
+        "pcs",
+        Some(DivergenceKind::Length),
+        p,
+    );
 
     // The GKR openings one chip short (a chip set that disagrees with the header): rejected after
     // the header; the staged replay goes into the GKR verifier with mismatched chip sets.
@@ -1320,11 +1386,12 @@ fn positive_controls(
             .unwrap_or_else(|| panic!("positive control {what}: no divergence reported"));
         writeln!(
             report,
-            "control {what}: first divergence at event {} ({:?}), stage {}, transcript run {}; \
+            "control {what}: first divergence at event {} ({:?}), stage {}{}, transcript run {}; \
              verdict {}",
             d.index,
             d.kind,
             d.stage,
+            stage_note(d.kind),
             d.run,
             t.error.as_deref().unwrap_or("ok")
         )
@@ -1541,12 +1608,40 @@ fn merge_replays_reports_shape_rejections() {
     assert_eq!(t.events, staged[..2].to_vec());
     let e = t.error.unwrap();
     assert!(e.starts_with("shape: invalid shape of proof"), "{e}");
-    assert!(e.contains("stopped after event 2 in stage header") && e.contains("panicked: boom"));
+    assert!(
+        e.contains("verify_shard recorded 2 events, the last one in stage header")
+            && e.contains("panicked: boom"),
+        "{e}"
+    );
 
-    // The staged replay stopped first: the rest of the full call's operations, unstaged.
+    // The staged replay stopped first: the rest of the full call's operations, labelled after
+    // the last stage it reached (never the full call's placeholder label).
     let t = merge_replays(&full_err, &as_full(&staged), Err("boom".into()), staged[..3].to_vec());
     assert_eq!(&t.events[..3], &staged[..3]);
-    assert_eq!(t.events[3].stage, "shard");
+    assert_eq!(t.events[3].stage, "unstaged-after-header");
+    assert_eq!(t.events[3].op, staged[3].op);
+    let base = Transcript { events: staged.clone(), error: None };
+    // An unstaged event matches the staged one with the same operation: only the verdict
+    // differs, at the end, named by the staged side.
+    let d = first_divergence(&base, &t).unwrap();
+    assert_eq!((d.index, d.kind, d.stage.as_str()), (4, DivergenceKind::Verdict, "logup_gkr"));
+    // A changed unstaged operation is reported in the golden's stage.
+    let mut changed = t.clone();
+    changed.events[3].op = Op::Sample(40);
+    let d = first_divergence(&base, &changed).unwrap();
+    assert_eq!((d.index, d.kind, d.stage.as_str()), (3, DivergenceKind::Mismatch, "logup_gkr"));
+    // An operation past the golden's end keeps the unstaged label (no staged side has one).
+    let mut longer = t.clone();
+    longer.events.push(ev("unstaged-after-header", Op::Observe(5)));
+    let d = first_divergence(&base, &longer).unwrap();
+    assert_eq!(
+        (d.index, d.kind, d.stage.as_str()),
+        (4, DivergenceKind::Length, "unstaged-after-header")
+    );
+    assert!(t
+        .error
+        .unwrap()
+        .contains("recorded 4 events, the last one in stage unstaged-after-header"));
 
     // (c): every operation equal, the staged replay accepts, `verify_shard` rejects after the
     // PCS step.
@@ -1583,6 +1678,43 @@ fn merge_replays_catches_a_staged_panic_on_accepted_proofs() {
     merge_replays(&Ok(()), &full, Err("boom".into()), staged);
 }
 
+#[test]
+fn metal_run_acceptance_checks_the_verdict() {
+    let golden = Transcript {
+        events: vec![
+            ev("logup_gkr", Op::Grind { bits: 12 }),
+            ev("logup_gkr", Op::Observe(77)),
+            ev("logup_gkr", Op::Sample(5)),
+        ],
+        error: None,
+    };
+    // A race-mode witness: everything after it differs.
+    let mut raced = golden.clone();
+    raced.events[1].op = Op::Observe(72826921);
+    raced.events[2].op = Op::Sample(6);
+    assert_eq!(first_divergence(&golden, &raced).unwrap().kind, DivergenceKind::GrindWitness);
+    assert_eq!(metal_run_problem(false, &golden, &raced), None);
+    assert!(metal_run_problem(true, &golden, &raced).unwrap().contains("GrindWitness"));
+
+    // The same, but the proof is rejected later: the race-mode comparison alone would pass it.
+    let mut rejected = raced.clone();
+    rejected.error = Some("zerocheck: inconsistency with claimed sum".into());
+    assert_eq!(first_divergence(&golden, &rejected).unwrap().kind, DivergenceKind::GrindWitness);
+    let problem = metal_run_problem(false, &golden, &rejected).unwrap();
+    assert!(problem.contains("does not verify"), "{problem}");
+    assert!(metal_run_problem(true, &golden, &rejected).is_some());
+
+    assert_eq!(metal_run_problem(true, &golden, &golden), None);
+}
+
+#[test]
+#[should_panic(expected = "metal: run 1 does not verify")]
+fn compare_repeats_checks_every_verdict() {
+    let ok = Transcript { events: vec![ev("pcs", Op::Observe(1))], error: None };
+    let bad = Transcript { error: Some("pcs: bad".into()), ..ok.clone() };
+    compare_repeats("metal", &[ok, bad], &[vec![], vec![]], &mut String::new());
+}
+
 // ------------------------------------------------------------------------------------------------
 // The harness (ignored; `sp1-gpu/tools/metal/t2p/t2p.sh`).
 // ------------------------------------------------------------------------------------------------
@@ -1606,6 +1738,14 @@ fn compare_repeats(
     report: &mut String,
 ) {
     let det = deterministic_grind();
+    for (i, t) in transcripts.iter().enumerate() {
+        assert!(
+            t.error.is_none(),
+            "{label}: run {i} does not verify ({})\n{report}{}",
+            t.error.as_deref().unwrap_or_default(),
+            divergence_report("run0", &transcripts[0], &format!("run{i}"), t)
+        );
+    }
     for i in 1..transcripts.len() {
         let d = first_divergence(&transcripts[0], &transcripts[i]);
         writeln!(
@@ -1862,21 +2002,49 @@ async fn t2p_metal() {
         bytes.push(proof_bytes(run));
         transcripts.push(transcript);
     }
-    compare_repeats("metal", &transcripts, &bytes, &mut report);
+    for (i, t) in transcripts.iter().enumerate() {
+        writeln!(
+            report,
+            "metal run {i}: {}",
+            metal_run_problem(det, &golden, t).as_deref().unwrap_or("accepted")
+        )
+        .unwrap();
+    }
     write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
     eprintln!("{report}");
     for (i, t) in transcripts.iter().enumerate() {
-        let d = first_divergence(&golden, t);
+        if let Some(problem) = metal_run_problem(det, &golden, t) {
+            panic!(
+                "Metal run {i}: {problem}\n{report}{}",
+                divergence_report("cpu", &golden, "metal", t)
+            );
+        }
         if det {
-            assert!(d.is_none(), "Metal run {i} differs from the CPU golden\n{report}");
             let cpu_bytes = fs::read(dir.join("cpu-det/proof.bin")).unwrap();
             assert!(
                 bytes[i] == cpu_bytes,
                 "Metal run {i}: proof bytes differ from the CPU golden\n{report}"
             );
-        } else if let Some(d) = d {
-            assert_eq!(d.kind, DivergenceKind::GrindWitness, "{report}");
         }
+    }
+    compare_repeats("metal", &transcripts, &bytes, &mut report);
+}
+
+/// Why one Metal run fails G-BX against the CPU golden, or `None` if it passes: the proof must
+/// verify, and its transcript must equal the golden (deterministic-grind mode) or equal it up to
+/// a grinding witness (race mode). The verdict is checked on its own: in race mode the first
+/// grind is the LogUp-GKR PoW, so the transcript comparison says nothing about what follows it.
+fn metal_run_problem(det: bool, golden: &Transcript, t: &Transcript) -> Option<String> {
+    if let Some(e) = &t.error {
+        return Some(format!("the Metal proof does not verify: {e}"));
+    }
+    match first_divergence(golden, t) {
+        None => None,
+        Some(d) if !det && d.kind == DivergenceKind::GrindWitness => None,
+        Some(d) => Some(format!(
+            "differs from the CPU golden: first divergence at event {} ({:?}, stage {})",
+            d.index, d.kind, d.stage
+        )),
     }
 }
 

@@ -56,8 +56,14 @@ case "$cmd" in
   *) echo "unknown command $cmd" >&2; exit 2 ;;
 esac
 log="$logdir/$cmd-$fixture-$mode-$(date +%Y%m%dT%H%M%S).log"
+# The tree that was built: HEAD, plus "-dirty" and the changed and untracked files when the working tree
+# differs from it (a run on uncommitted code must say so).
+commit="$(git -C "$repo" rev-parse --short HEAD)"
+dirty="$(git -C "$repo" status --porcelain)"
+[ -z "$dirty" ] || commit="$commit-dirty"
 {
-  echo "# t2p.sh $cmd $fixture mode=$mode $(date -u +%FT%TZ) commit $(git -C "$repo" rev-parse --short HEAD)"
+  echo "# t2p.sh $cmd $fixture mode=$mode $(date -u +%FT%TZ) commit $commit"
+  [ -z "$dirty" ] || printf '# uncommitted: %s\n' $(printf '%s\n' "$dirty" | awk '{print $2}')
   env | grep -E 'THRESHOLD|SLOTS|WORKER|SP1_|T2P_|RISC0_METAL|MTL_|GPU_RUN' | sort || true
 } >"$log"
 cd "$repo/sp1-gpu/crates/shard_prover"
