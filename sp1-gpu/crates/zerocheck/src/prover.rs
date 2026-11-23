@@ -3789,6 +3789,10 @@ where
     A: ZerocheckAir<Felt, Ext>,
     C: FieldChallenger<Felt>,
 {
+    // The SP1_METAL_PROFILE stage of zerocheck (E-W1b-6; I3b): host waits, readbacks and launches
+    // from here to the next stage are counted as "zerocheck".
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage("zerocheck");
     // Download `trace_mle.column_heights` once for the per-column demux at
     // the bottom of this function. This is the shard's input height vector
     // — set at trace construction and not mutated through the rounds.

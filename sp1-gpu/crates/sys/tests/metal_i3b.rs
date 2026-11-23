@@ -421,6 +421,71 @@ fn every_tier_launches_with_the_launchers_block() {
     }
 }
 
+// ---- G-PERF (informational) ---------------------------------------------------------------------
+
+/// Median GPU-inclusive wall time of each interpreter kernel on one fixed case whose chunks use 32
+/// registers, so every tier runs the same bytecode and only the size of the private register file
+/// differs (PLAN row I3b: "stack size per tier recorded"). Ignored: a timing, not a gate; run with
+/// `--ignored --nocapture` on a quiet machine.
+#[test]
+#[ignore = "timing (G-PERF, informational)"]
+fn tier_timings() {
+    let mut rng = Rng(0x13b6);
+    let chips: &[ChipShape] = &[(40, 4, 1 << 16), (90, 0, 1 << 14), (12, 2, 1 << 12)];
+    let make = |rng: &mut Rng, ext, bivariate| {
+        Case::random(
+            rng,
+            &CaseShape {
+                ext,
+                bivariate,
+                chips,
+                chunks_per_chip: 4,
+                n_instrs: 270,
+                max_reg: 32,
+                tile: if bivariate { 256 } else { 1024 },
+                rest_point_dim: if bivariate { 14 } else { 15 },
+            },
+        )
+    };
+    let time = |f: &dyn Fn() -> Vec<EF>| {
+        let mut t: Vec<f64> = (0..11)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                let _ = f();
+                t0.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        t[5]
+    };
+    for is_ext in [false, true] {
+        let c = make(&mut rng, is_ext, false);
+        let rows: u32 = c.dispatch.iter().map(|d| d.n_rows).sum();
+        for (max_reg, kb, ext) in SEQ_TIERS {
+            let k = if is_ext { ext } else { kb };
+            let ms = time(&|| run_univariate(k, &c, 256));
+            println!(
+                "I3b G-PERF fused_sequential<{}, {max_reg}>: {ms:.2} ms median of 11 ({} rows x 3 \
+                 nodes x 270 instructions, upload and download included; private regs {} B/thread)",
+                if is_ext { "ext" } else { "kb" },
+                rows,
+                usize::from(max_reg) * if is_ext { 16 } else { 4 }
+            );
+        }
+    }
+    let c = make(&mut rng, false, true);
+    let quads: u32 = c.dispatch.iter().map(|d| d.n_rows).sum();
+    for (max_reg, k) in BIV_TIERS {
+        let ms = time(&|| run_bivariate(k, &c, 256));
+        println!(
+            "I3b G-PERF fused_sequential_bivariate<kb, {max_reg}>: {ms:.2} ms median of 11 ({quads} \
+             quads x 12 nodes x 270 instructions, upload and download included; private regs {} \
+             B/thread)",
+            usize::from(max_reg) * 4
+        );
+    }
+}
+
 // ---- fault paths (child process) ---------------------------------------------------------------
 
 fn is_child() -> bool {
