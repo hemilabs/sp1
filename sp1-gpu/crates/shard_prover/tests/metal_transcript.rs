@@ -349,11 +349,33 @@ pub struct Transcript {
     pub error: Option<String>,
 }
 
+/// The inverse of the verdict escaping in [`Transcript::to_text`].
+fn unescape_verdict(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 impl Transcript {
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         writeln!(s, "# T2' transcript v1: seq stage challenger op").unwrap();
-        writeln!(s, "# verdict: {}", self.error.as_deref().unwrap_or("ok")).unwrap();
+        // One line: a verdict can hold newlines (a caught `assert_eq!` panic; E-W1b-9), escaped
+        // as `\n` (and `\` as `\\`).
+        let verdict =
+            self.error.as_deref().unwrap_or("ok").replace('\\', "\\\\").replace('\n', "\\n");
+        writeln!(s, "# verdict: {verdict}").unwrap();
         for (i, e) in self.events.iter().enumerate() {
             writeln!(s, "{i}\t{}\t{}\t{}", e.stage, e.chal, e.op.text()).unwrap();
         }
@@ -365,7 +387,7 @@ impl Transcript {
         let mut error = None;
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("# verdict: ") {
-                error = (v != "ok").then(|| v.to_string());
+                error = (v != "ok").then(|| unescape_verdict(v));
                 continue;
             }
             if line.starts_with('#') || line.is_empty() {
@@ -1585,6 +1607,23 @@ fn divergence_reports_stage_run_and_kind() {
     assert_eq!(Transcript::from_text(&b.to_text()), b);
 }
 
+/// E-W1b-9: a verdict with newlines (a caught `assert_eq!` panic) and backslashes survives the
+/// one-line text format.
+#[test]
+fn verdict_with_newlines_round_trips() {
+    for verdict in
+        ["a\nb", "assertion `left == right` failed\n  left: 1\n right: 2", "x\\ny\\", "\n"]
+    {
+        let t =
+            Transcript { events: vec![ev("vk", Op::Observe(7))], error: Some(verdict.to_string()) };
+        let text = t.to_text();
+        assert_eq!(text.lines().filter(|l| l.starts_with("# verdict: ")).count(), 1, "{text}");
+        let back = Transcript::from_text(&text);
+        assert_eq!(back.error.as_deref(), Some(verdict));
+        assert_eq!(back.events.len(), 1);
+    }
+}
+
 #[test]
 fn merge_replays_reports_shape_rejections() {
     let staged = vec![
@@ -2028,6 +2067,331 @@ async fn t2p_metal() {
         }
     }
     compare_repeats("metal", &transcripts, &bytes, &mut report);
+}
+
+// ------------------------------------------------------------------------------------------------
+// The commit stage (I1): Metal setup and main-trace commitment against the CPU golden.
+// ------------------------------------------------------------------------------------------------
+
+/// The commit stage's part of a transcript, stages `vk` and `header`, as `verify_shard` records
+/// it (`staged_verify`'s first two stages), from a prover's verifying key, public values, main
+/// commitment and main chip heights (sorted by name, as `opened_values.chips`).
+fn commit_stage_transcript(
+    vk: &MachineVerifyingKey<PlainGC>,
+    public_values: &[Felt],
+    main_commitment: [Felt; 8],
+    chips: &BTreeMap<String, usize>,
+) -> Transcript {
+    let rvk: MachineVerifyingKey<RecordingGC> = retype(vk);
+    let log = Log::default();
+    let mut challenger = RecordingChallenger::recording(&log);
+    log.set_stage("vk");
+    rvk.observe_into(&mut challenger);
+    log.set_stage("header");
+    VariableLengthChallenger::<Felt, [Felt; 8]>::observe_constant_length_extension_slice::<Felt>(
+        &mut challenger,
+        public_values,
+    );
+    challenger.observe(main_commitment);
+    challenger.observe(Felt::from_canonical_usize(chips.len()));
+    for (name, &height) in chips {
+        challenger.observe(Felt::from_canonical_usize(height));
+        challenger.observe(Felt::from_canonical_usize(name.len()));
+        for byte in name.as_bytes() {
+            challenger.observe(Felt::from_canonical_u8(*byte));
+        }
+    }
+    Transcript { events: log.events(), error: None }
+}
+
+/// The leading `vk` and `header` events of a full transcript.
+fn commit_stage_prefix(t: &Transcript) -> Transcript {
+    let events =
+        t.events.iter().take_while(|e| e.stage == "vk" || e.stage == "header").cloned().collect();
+    Transcript { events, error: None }
+}
+
+/// This process's `phys_footprint` and its lifetime maximum (G-MEM, PLAN 2.2 item 7), from
+/// `proc_pid_rusage(RUSAGE_INFO_V4)`: `ri_phys_footprint` is the 8th and
+/// `ri_lifetime_max_phys_footprint` the 29th 64-bit field after the 16-byte uuid
+/// (`<sys/resource.h>`).
+fn phys_footprint() -> (u64, u64) {
+    #[repr(C)]
+    struct RusageInfoV4 {
+        uuid: [u8; 16],
+        fields: [u64; 40],
+    }
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+    }
+    let mut info = RusageInfoV4 { uuid: [0; 16], fields: [0; 40] };
+    // SAFETY: `info` is larger than a `rusage_info_v4` and valid for writes.
+    let rc = unsafe {
+        proc_pid_rusage(std::process::id() as i32, 4, (&mut info as *mut RusageInfoV4).cast())
+    };
+    assert_eq!(rc, 0, "proc_pid_rusage");
+    (info.fields[7], info.fields[28])
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// One line of G-MEM numbers after a phase: the device bytes `sp1-gpu-cudart` holds now and the
+/// phase's peak (`vram_snapshot_mib`, reset at the phase start), `cuda_memory_info`'s budget minus
+/// free (the allocator's bytes in use, not its cache, plus the budget's host reserve), and
+/// `phys_footprint` (now and the process's lifetime maximum).
+fn memory_line(phase: &str) -> String {
+    let (cur_mib, peak_mib) = sp1_gpu_cudart::vram_snapshot_mib();
+    let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    let (fp, fp_max) = phys_footprint();
+    format!(
+        "G-MEM {phase}: cudart live {cur_mib} MiB (phase peak {peak_mib} MiB), budget - free \
+         {:.2} GiB, phys_footprint {:.2} GiB (lifetime max {:.2} GiB)\n",
+        gib((total - free) as u64),
+        gib(fp),
+        gib(fp_max)
+    )
+}
+
+/// What one Metal commit-stage run produced.
+struct CommitRun {
+    vk: MachineVerifyingKey<PlainGC>,
+    public_values: Vec<Felt>,
+    main_commitment: [Felt; 8],
+    chips: BTreeMap<String, usize>,
+    setup_secs: f64,
+    commit_secs: f64,
+}
+
+/// The Metal prover's commit stage on the fixture: `setup` (preprocessed jagged tracegen, coset
+/// DFT, Merkle commitment: the vk), then the main traces as `prove_shard_with_pk` makes them
+/// (`main_tracegen_permit`, from the CPU record through the pinned shared buffer) and their
+/// commitment as `CudaShardProverInner::commit_traces` makes it (`sp1_gpu_commit::commit_multilinears`
+/// with the core basefold prover's parameters and the tier's `drop_ldes`). Nothing after the
+/// commitment runs.
+async fn commit_metal(
+    record: ExecutionRecord,
+    runs: usize,
+    element_threshold: u64,
+) -> (Vec<CommitRun>, String) {
+    use sp1_gpu_cudart::PinnedBuffer;
+    use sp1_gpu_merkle_tree::{CudaTcsProver, Poseidon2SP1Field16CudaProver};
+    use sp1_hypercube::prover::ProverSemaphore;
+    sp1_gpu_cudart::run_in_place(move |scope| async move {
+        let mut mem = String::new();
+        sp1_gpu_cudart::vram_reset_peak();
+        let (cuda_prover, verifier) =
+            sp1_gpu_prover::core_prover_and_verifier(scope.clone(), RiscvAir::machine()).await;
+        let opts = sp1_gpu_prover::local_gpu_opts();
+        assert_eq!(
+            opts.sharding_threshold.element_threshold, element_threshold,
+            "the Metal prover's element threshold is not the fixture's"
+        );
+        assert_eq!(verifier.log_stacking_height(), CORE_LOG_STACKING_HEIGHT);
+        assert_eq!(verifier.max_log_row_count(), CORE_MAX_LOG_ROW_COUNT);
+        mem += &memory_line("prover built (trace buffers, twiddles, bytecode)");
+        let machine = RiscvAir::<Felt>::machine();
+        let prover = SimpleProver::new(verifier.shard_verifier().clone(), cuda_prover);
+        let basefold = sp1_gpu_basefold::FriCudaProver::<PlainGC, _, Felt>::new(
+            Poseidon2SP1Field16CudaProver::new(&scope),
+            core_fri_config(),
+            CORE_LOG_STACKING_HEIGHT,
+        );
+        // The prover's own pinned buffers are its pool's; this one has the same size
+        // (`trace_buffer_sizes(...).core`, as `core_prover_and_verifier` sizes them).
+        let capacity = sp1_gpu_prover::trace_buffer_sizes(&opts).core;
+        let queue = Arc::new(slop_futures::queue::WorkerQueue::new(vec![
+            PinnedBuffer::<Felt>::with_capacity(capacity),
+        ]));
+        let program = record.program.clone();
+        let record = Arc::new(record);
+        let mut out = Vec::new();
+        for i in 0..runs {
+            sp1_gpu_cudart::vram_reset_peak();
+            let t = Instant::now();
+            let (pk, vk) = prover.setup(program.clone()).await;
+            // SAFETY: the proving key is used only here.
+            let pk = unsafe { pk.into_inner() };
+            let setup_secs = t.elapsed().as_secs_f64();
+            mem += &memory_line(&format!("run {i} setup (preprocessed commit)"));
+            sp1_gpu_cudart::vram_reset_peak();
+            let t = Instant::now();
+            let buffer = queue.clone().pop().await.unwrap();
+            let (public_values, chip_set, _permit, traces) =
+                sp1_gpu_jagged_tracegen::main_tracegen_permit(
+                    &machine,
+                    record.clone(),
+                    &pk.preprocessed_data,
+                    &buffer,
+                    CORE_LOG_STACKING_HEIGHT,
+                    CORE_MAX_LOG_ROW_COUNT as u32,
+                    &scope,
+                    ProverSemaphore::new(1),
+                    true,
+                    None,
+                )
+                .await;
+            mem += &memory_line(&format!("run {i} main tracegen"));
+            sp1_gpu_cudart::vram_reset_peak();
+            let (main_commitment, _data) = sp1_gpu_commit::commit_multilinears::<PlainGC, _>(
+                &traces,
+                CORE_MAX_LOG_ROW_COUNT as u32,
+                false,
+                opts.drop_ldes,
+                &basefold,
+            )
+            .unwrap();
+            scope.synchronize().await.unwrap();
+            let commit_secs = t.elapsed().as_secs_f64();
+            mem += &memory_line(&format!("run {i} main commit"));
+            let shard_chips = machine.smallest_cluster(&chip_set).unwrap();
+            let chips: BTreeMap<String, usize> = traces
+                .dense()
+                .main_table_index
+                .iter()
+                .map(|(name, t)| (name.clone(), t.poly_size))
+                .collect();
+            assert_eq!(chips.len(), shard_chips.len(), "main table index vs the shard's cluster");
+            eprintln!(
+                "t2p: metal commit run {i}: setup {setup_secs:.2} s, main tracegen + commit \
+                 {commit_secs:.2} s"
+            );
+            out.push(CommitRun {
+                vk,
+                public_values,
+                main_commitment: main_commitment.into(),
+                chips,
+                setup_secs,
+                commit_secs,
+            });
+            drop(traces);
+            drop(buffer);
+        }
+        (out, mem)
+    })
+    .await
+    .await
+    .unwrap()
+}
+
+/// T2′ acceptance of the commit stage (I1; E-W1b-9): the Metal prover's vk (preprocessed
+/// commitment and everything else in it) and main commitment equal the CPU golden's, and the
+/// `vk` and `header` stages of the transcript they give equal the golden's event for event.
+/// Every repeat must equal run 0.
+#[tokio::test]
+#[ignore = "T2′ Metal commit stage; run via sp1-gpu/tools/metal/t2p/t2p.sh commit"]
+async fn t2p_metal_commit() {
+    let dir = fixture_dir();
+    let spec = spec(&fixture_name());
+    assert!(
+        std::env::var("SP1_GPU_ELEMENT_THRESHOLD").is_ok(),
+        "set SP1_GPU_ELEMENT_THRESHOLD={} (t2p.sh does, E-W1-5)",
+        spec.element_threshold
+    );
+    let record = fixture_record(true);
+    let runs = repeat_count(1);
+    let mode = if deterministic_grind() { "det" } else { "race" };
+    let golden_dir = dir.join(format!("cpu-{mode}"));
+    let golden = Transcript::from_text(
+        &fs::read_to_string(golden_dir.join("transcript.txt"))
+            .unwrap_or_else(|e| panic!("{}: {e} (run t2p_cpu first)", golden_dir.display())),
+    );
+    let (golden_vk, golden_proof): (MachineVerifyingKey<PlainGC>, CoreProof<PlainGC>) =
+        serde_json::from_slice(&fs::read(golden_dir.join("proof.bin")).unwrap()).unwrap();
+    let golden_prefix = commit_stage_prefix(&golden);
+    let golden_chips: BTreeMap<String, usize> = golden_proof
+        .opened_values
+        .chips
+        .iter()
+        .map(|(name, v)| {
+            let h = v.degree.iter().fold(Felt::zero(), |acc, &x| x + Felt::two() * acc);
+            (name.clone(), h.as_canonical_u32() as usize)
+        })
+        .collect();
+    // The golden's own commit-stage transcript, rebuilt from its proof, is its prefix (a check
+    // of this function against the staged replay).
+    assert!(
+        first_divergence(
+            &golden_prefix,
+            &commit_stage_transcript(
+                &golden_vk,
+                &golden_proof.public_values,
+                golden_proof.main_commitment,
+                &golden_chips
+            )
+        )
+        .is_none(),
+        "commit_stage_transcript does not rebuild the golden's vk and header stages"
+    );
+
+    let mut report = format!(
+        "# T2' Metal commit stage, fixture {}, {runs} run(s), golden cpu-{mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+    let (runs_out, mem) = commit_metal(record, runs, spec.element_threshold).await;
+    report += &mem;
+    let mut problems = Vec::new();
+    for (i, run) in runs_out.iter().enumerate() {
+        writeln!(
+            report,
+            "run {i}: setup {:.2} s, main tracegen + commit {:.2} s",
+            run.setup_secs, run.commit_secs
+        )
+        .unwrap();
+        let vk_equal =
+            serde_json::to_vec(&run.vk).unwrap() == serde_json::to_vec(&golden_vk).unwrap();
+        let pre_equal = run.vk.preprocessed_commit == golden_vk.preprocessed_commit;
+        let main_equal = run.main_commitment == golden_proof.main_commitment;
+        let pv_equal = run.public_values == golden_proof.public_values;
+        let chips_equal = run.chips == golden_chips;
+        writeln!(
+            report,
+            "run {i}: preprocessed commitment {}, vk {}, main commitment {}, public values {}, \
+             main chip heights {} ({} chips)",
+            if pre_equal { "equal" } else { "DIFFERS" },
+            if vk_equal { "equal" } else { "DIFFERS" },
+            if main_equal { "equal" } else { "DIFFERS" },
+            if pv_equal { "equal" } else { "DIFFER" },
+            if chips_equal { "equal" } else { "DIFFER" },
+            run.chips.len()
+        )
+        .unwrap();
+        let t =
+            commit_stage_transcript(&run.vk, &run.public_values, run.main_commitment, &run.chips);
+        write_text(&dir.join(format!("metal-{mode}/commit-transcript-{i}.txt")), &t.to_text());
+        let counts = t.stage_counts();
+        writeln!(report, "run {i}: commit-stage transcript {} events {counts:?}", t.events.len())
+            .unwrap();
+        report += &divergence_report("cpu", &golden_prefix, "metal", &t);
+        if !(vk_equal && main_equal && pv_equal && chips_equal) {
+            problems.push(format!("run {i}: a commitment, the vk or the header differs"));
+        }
+        if first_divergence(&golden_prefix, &t).is_some() {
+            problems.push(format!("run {i}: the commit-stage transcript differs from the golden"));
+        }
+        let first = &runs_out[0];
+        if i > 0
+            && (serde_json::to_vec(&run.vk).unwrap() != serde_json::to_vec(&first.vk).unwrap()
+                || run.main_commitment != first.main_commitment)
+        {
+            problems.push(format!("run {i}: differs from run 0"));
+        }
+    }
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    writeln!(
+        report,
+        "verdict: {}",
+        if problems.is_empty() { "accepted".into() } else { problems.join("; ") }
+    )
+    .unwrap();
+    write_text(
+        &dir.join(format!("metal-{mode}/commit-report-{}.txt", std::process::id())),
+        &report,
+    );
+    eprintln!("{report}");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// Why one Metal run fails G-BX against the CPU golden, or `None` if it passes: the proof must
