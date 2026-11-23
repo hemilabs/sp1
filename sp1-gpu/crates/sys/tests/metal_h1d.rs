@@ -234,8 +234,8 @@ fn policy_entry_points_have_the_plan_values() {
 }
 
 #[test]
-fn dft_entry_points_are_placeholders_until_x3() {
-    // SAFETY: the init calls take a stream handle and do nothing on Metal yet.
+fn dft_entry_points_are_defined() {
+    // SAFETY: the init calls take a stream handle; on Metal they build the NTT's tables (X3).
     unsafe {
         assert!(sp1_gpu_sys::dft::dft_init_default_stream() == status::SUCCESS);
         assert!(
@@ -260,12 +260,13 @@ fn dft_entry_points_are_placeholders_until_x3() {
         )
     };
     assert!(empty == status::SUCCESS);
-    // SAFETY: the placeholder fails before it touches the pointers.
+    // SAFETY: a null pointer is refused before anything is read (tests/metal_ntt.rs covers the
+    // transforms themselves).
     let e = unsafe {
         sp1_gpu_sys::dft::batch_coset_dft(null, null, 4, 1, shift, 1, true, runtime::DEFAULT_STREAM)
     };
     assert!(e != status::SUCCESS && e.message as usize > 2);
-    assert!(message(e).contains("X3"), "{}", message(e));
+    assert!(message(e).contains("null"), "{}", message(e));
 }
 
 // ---------------------------------------------------------------------------------------------

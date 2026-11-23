@@ -50,3 +50,8 @@ pub mod stream;
 // `SP1_METAL_PROFILE` counters), copies, fills and the device synchronize.
 pub mod copy;
 pub mod launch;
+
+// X3: the NTT (twiddle tables and the DFT entry points `sppark_init`, `dft_init_twiddles`,
+// `batch_coset_dft`).
+pub mod dft;
+pub mod ntt_tables;
