@@ -306,6 +306,11 @@ impl TracePrefetcher {
         let large = match sp1_gpu_cudart::sys::BACKEND {
             "cuda" => total > 24 << 30,
             "hip" => total >= 64 << 30,
+            // Metal arm (docs/metal-port/PLAN.md H3, 2.2, PAR8): off by default. Host and device
+            // memory are one pool, so the prefetch is a second copy of up to 4 GiB of traces in
+            // the working set rather than an overlapped transfer; `SP1_GPU_TRACE_PREFETCH_MIB`
+            // still turns it on.
+            "metal" => false,
             _ => false,
         };
         let default_mib = if large && !cfg!(windows) { 4096 } else { 0 };

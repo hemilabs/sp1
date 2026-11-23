@@ -62,7 +62,9 @@ async fn serve() {
     // The HIP and SYCL builds are pinned to their card by HIP_VISIBLE_DEVICES or ZE_AFFINITY_MASK,
     // so the id here only names the socket. HIP also filters devices by CUDA_VISIBLE_DEVICES: leave
     // it set and the id would hide the card (e.g. id 1 of the one device HIP_VISIBLE_DEVICES shows).
-    if sp1_gpu_cudart::sys::BACKEND != "cuda" {
+    // Metal arm (docs/metal-port/PLAN.md H3): removed too. Metal reads no device variable (one
+    // GPU); the id only names the socket.
+    if matches!(sp1_gpu_cudart::sys::BACKEND, "hip" | "sycl" | "metal") {
         std::env::remove_var("CUDA_VISIBLE_DEVICES");
     }
 

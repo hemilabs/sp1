@@ -7,6 +7,8 @@
 /// emits both `#[cfg]` branches of a const into the generated C++ header,
 /// causing a duplicate-definition error at HIP compile time. Functions
 /// without `extern "C"` / `#[no_mangle]` are not exported by cbindgen.
+///
+/// Metal arm (docs/metal-port/PLAN.md H3): false on Metal, which takes no HIP path.
 #[inline(always)]
 pub const fn is_hip_backend() -> bool {
     cfg!(hip_backend)
@@ -19,7 +21,8 @@ compile_error!("cfg(metal_backend) is for macOS targets only (SP1_GPU_BACKEND=me
 compile_error!("cfg(metal_backend) cannot be combined with hip_backend or sycl_backend");
 
 /// The GPU backend this crate was built for: "cuda", "hip" (AMD), "sycl" (Intel) or "metal"
-/// (Apple).
+/// (Apple). Metal arm (docs/metal-port/PLAN.md H3): every comparison with it outside `sys` has an
+/// explicit Metal arm, checked by `tests/metal_policy_arms.rs`.
 pub const BACKEND: &str = if cfg!(hip_backend) {
     "hip"
 } else if cfg!(sycl_backend) {
@@ -35,11 +38,13 @@ pub mod basefold;
 pub mod challenger;
 pub mod dft;
 pub mod dft_bn254;
+// Metal arm (docs/metal-port/PLAN.md H3, E-W0-8): no GPU Groth16 module on Metal until W5.
 #[cfg(any(hip_backend, sycl_backend))]
 pub mod groth16;
 
 /// The Groth16 prover's GPU entry points (see [`groth16`]) as function pointers for gnark's prover:
-/// computeH, the G1 MSM and the G2 MSM. None where this build has none (CUDA).
+/// computeH, the G1 MSM and the G2 MSM. None where this build has none (CUDA, and Metal until W5:
+/// Metal arm, docs/metal-port/PLAN.md H3, E-W0-8).
 pub fn groth16_entry_points() -> Option<(usize, usize, usize)> {
     #[cfg(any(hip_backend, sycl_backend))]
     {
@@ -57,7 +62,7 @@ pub fn groth16_entry_points() -> Option<(usize, usize, usize)> {
 
 /// Frees the device tables gnark's Groth16 prover keeps between proofs through
 /// [`groth16_entry_points`] (the quotient's domain twiddles and coset powers); the next proof
-/// computes them again.
+/// computes them again. Metal arm (docs/metal-port/PLAN.md H3, E-W0-8): nothing to free on Metal.
 pub fn release_groth16_tables() {
     #[cfg(any(hip_backend, sycl_backend))]
     // SAFETY: takes nothing; serialized with the Groth16 entry points by their own lock.
@@ -68,8 +73,10 @@ pub fn release_groth16_tables() {
 
 /// The GPU R1CS solver's entry points (see [`r1cs`]) as function pointers for gnark's Groth16
 /// prover, which solves the circuit with them: create, solve and destroy. None where gnark's prover
-/// has no GPU entry points ([`groth16_entry_points`]) or this build has no solver (SYCL).
+/// has no GPU entry points ([`groth16_entry_points`]) or this build has no solver (SYCL, and Metal
+/// until W5: Metal arm, docs/metal-port/PLAN.md H3, E-W0-8).
 pub fn r1cs_solver_entry_points() -> Option<(usize, usize, usize)> {
+    // Metal arm (docs/metal-port/PLAN.md H3, E-W0-8): the `not(hip_backend)` branch, `None`.
     #[cfg(hip_backend)]
     {
         Some((

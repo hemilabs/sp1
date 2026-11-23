@@ -364,6 +364,7 @@ fn glv_enabled() -> bool {
         // the 1.5 GB pool, 1.9 GB G2, and 1.5 GB H buffer is right at the
         // 16 GB ceiling. Keep threshold at 20 GB so 7900 XTX stays GLV-on
         // and 9070 XT falls back cleanly.
+        // Metal arm (docs/metal-port/PLAN.md H3): not compiled on macOS (`cuda` feature, lib.rs).
         let hip = sp1_gpu_sys::is_hip_backend();
         let enable = hip && ok && total >= 20 * 1024 * 1024 * 1024; // ≥ 20 GiB
         if !hip {

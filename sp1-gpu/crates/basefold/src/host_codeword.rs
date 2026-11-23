@@ -20,11 +20,15 @@ use sp1_gpu_utils::Felt;
 ///
 /// On a 12 GB Arc B580 (SYCL, Windows) it made proofs ~7% faster: fibonacci 2M core 4.98 -> 4.61 s,
 /// compressed 8.95 -> 8.32 s, Groth16 29.7 -> 27.5 s, for ~1.8 GB more host memory at the peak.
+///
+/// Off by default on Metal, as on CUDA (docs/metal-port/PLAN.md H3): host and device memory are
+/// one pool there, so the pinned copy would only add a second copy of the codeword to it.
 pub fn host_codewords_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("SP1_GPU_HOST_CODEWORDS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
+        // Metal arm (docs/metal-port/PLAN.md H3): off ("metal" is not listed), see above.
         _ => matches!(sp1_gpu_cudart::sys::BACKEND, "hip" | "sycl"),
     })
 }
