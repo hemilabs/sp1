@@ -20,6 +20,8 @@ const CHILD: &str = "SP1_METAL_V1P_SIZING_CHILD";
 /// Every variable the sizing reads; children start without any of them.
 const SIZING_ENV: &[&str] = &[
     "SP1_METAL_MAX_WORKING_SET_BYTES",
+    // T4's alias, read when the variable above is unset; gpu-run exports it (2 GiB under --light).
+    "RISC0_METAL_MAX_WORKING_SET_BYTES",
     "SP1_METAL_HOST_RESERVE_BYTES",
     "SP1_METAL_BUDGET_SCOPE",
     "SP1_METAL_POOL_CACHE_BYTES",
