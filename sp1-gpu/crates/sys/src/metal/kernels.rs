@@ -58,6 +58,16 @@ pub enum ArgKind {
         align: u32,
         ptrs: bool,
     },
+    /// A by-value struct of `size` bytes with alignment `align` whose first `ptr_words` 8-byte
+    /// words are device pointers and whose other bytes are scalars (`bytes:<size>:<align>:ptrs<k>`
+    /// in the annotation; added by I4a for `JaggedMle<JaggedSumcheckData>`, five pointers then a
+    /// `size_t`). With `SP1_METAL_DEBUG=1` the packer checks only those words, so a scalar field is
+    /// not reported as an unresolved pointer.
+    BytesPtrPrefix {
+        size: u32,
+        align: u32,
+        ptr_words: u32,
+    },
 }
 
 impl ArgKind {
@@ -69,7 +79,7 @@ impl ArgKind {
             ArgKind::U32 | ArgKind::I32 | ArgKind::F32 | ArgKind::Felt => 4,
             ArgKind::Ptr | ArgKind::U64 | ArgKind::I64 => 8,
             ArgKind::Ext => 16,
-            ArgKind::Bytes { size, .. } => size as usize,
+            ArgKind::Bytes { size, .. } | ArgKind::BytesPtrPrefix { size, .. } => size as usize,
         }
     }
 
@@ -77,7 +87,7 @@ impl ArgKind {
     pub const fn align(self) -> usize {
         match self {
             ArgKind::Ext => 4,
-            ArgKind::Bytes { align, .. } => align as usize,
+            ArgKind::Bytes { align, .. } | ArgKind::BytesPtrPrefix { align, .. } => align as usize,
             other => other.size(),
         }
     }

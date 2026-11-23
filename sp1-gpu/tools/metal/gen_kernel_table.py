@@ -15,7 +15,8 @@ Inputs
 
     ``args`` lists the kernel's parameters in declaration order (the order of CUDA's ``void**``
     array): ptr, u8, u16, u32, i32, u64, i64, f32, bool, felt, ext, or ``bytes:<size>:<align>``
-    for a by-value struct (``bytes:<size>:<align>:ptrs`` when it holds device pointers);
+    for a by-value struct (``bytes:<size>:<align>:ptrs`` when it holds device pointers,
+    ``bytes:<size>:<align>:ptrs<k>`` when only its first k 8-byte words are pointers, I4a);
     ``args=`` with nothing after it is a kernel without parameters. PLAN 3.3 packs the parameters
     into one struct bound as ``constant P& p [[buffer(0)]]``; the generator requires that shape
     and checks ``args`` against the fields of ``P`` (count, pointer or not, and scalar types it
@@ -731,7 +732,7 @@ COMPAT_PARAM_MACROS = {"SP1_KERNEL_INDEX_ARGS", "SP1_GRID_INDEX_ARGS", "SP1_FAUL
 def max_tg_of(attr: re.Match | None) -> int | None:
     """N of a [[max_total_threads_per_threadgroup(N)]] or SP1_LAUNCH_BOUNDS(N) match."""
     return int(attr.group(1) or attr.group(2)) if attr else None
-BYTES_RE = re.compile(r"bytes:(\d+):(\d+)(:ptrs)?")
+BYTES_RE = re.compile(r"bytes:(\d+):(\d+)(:ptrs(\d+)?)?")
 
 # MSL scalar spellings -> ArgKind, for the Params-struct check.
 MSL_SCALARS = {
@@ -756,11 +757,17 @@ def parse_arg_kind(tok: str, where: str) -> str:
         size, align = int(m.group(1)), int(m.group(2))
         if size == 0 or align not in (1, 2, 4, 8, 16) or size % align:
             raise GenError(f"{where}: bad by-value argument {tok}")
-        if m.group(3) and size % 8:
+        if m.group(4) is not None:
+            # I4a: the first k words are pointers, the rest scalars.
+            k = int(m.group(4))
+            if k == 0 or align != 8 or 8 * k > size:
+                raise GenError(f"{where}: {tok}: ptrs<k> needs k >= 1, alignment 8 and "
+                               f"8 * k <= size")
+        elif m.group(3) and size % 8:
             raise GenError(f"{where}: {tok} holds pointers but its size is not a multiple of 8")
         return tok
     raise GenError(f"{where}: unknown argument kind {tok!r} (known: {sorted(ARG_KINDS)}, "
-                   f"bytes:<size>:<align>[:ptrs])")
+                   f"bytes:<size>:<align>[:ptrs[<k>]])")
 
 
 def parse_annotation(body: str, where: str) -> Annotation:
@@ -1035,6 +1042,9 @@ def build_entries(items: list[ExternItem], msl: MslSource) -> tuple[list[Entry],
 
 def rust_arg(kind: str) -> str:
     m = BYTES_RE.fullmatch(kind)
+    if m and m.group(4) is not None:
+        return (f"ArgKind::BytesPtrPrefix {{ size: {m.group(1)}, align: {m.group(2)}, "
+                f"ptr_words: {m.group(4)} }}")
     if m:
         return (f"ArgKind::Bytes {{ size: {m.group(1)}, align: {m.group(2)}, "
                 f"ptrs: {'true' if m.group(3) else 'false'} }}")

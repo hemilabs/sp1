@@ -315,6 +315,16 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn(needle, out)
 
+    def test_pointer_prefix_kind(self):
+        # I4a: a struct whose first k words are pointers.
+        self.assertEqual(g.parse_arg_kind("bytes:48:8:ptrs5", "w"), "bytes:48:8:ptrs5")
+        self.assertEqual(g.rust_arg("bytes:48:8:ptrs5"),
+                         "ArgKind::BytesPtrPrefix { size: 48, align: 8, ptr_words: 5 }")
+        self.assertEqual(g.rust_arg("bytes:24:8:ptrs"),
+                         "ArgKind::Bytes { size: 24, align: 8, ptrs: true }")
+        self.assertEqual(g.rust_arg("bytes:12:4"),
+                         "ArgKind::Bytes { size: 12, align: 4, ptrs: false }")
+
     def test_annotation_errors(self):
         self.assert_gen_error("kernel void add_kernel() {}\n", "has no // @sp1-kernel annotation")
         self.assert_gen_error("// @sp1-kernel nope args=ptr\nkernel void nope() {}\n",
@@ -327,6 +337,10 @@ class GeneratorTests(unittest.TestCase):
         self.assert_gen_error("// @sp1-kernel add_kernel args=float4\n", "unknown argument kind")
         self.assert_gen_error("// @sp1-kernel add_kernel args=bytes:20:4:ptrs\n",
                               "not a multiple of 8")
+        # I4a: bytes:<size>:<align>:ptrs<k>
+        self.assert_gen_error("// @sp1-kernel add_kernel args=bytes:48:4:ptrs5\n", "ptrs<k> needs")
+        self.assert_gen_error("// @sp1-kernel add_kernel args=bytes:40:8:ptrs6\n", "ptrs<k> needs")
+        self.assert_gen_error("// @sp1-kernel add_kernel args=bytes:48:8:ptrs0\n", "ptrs<k> needs")
         self.assert_gen_error("// @sp1-kernel add_kernel max_tg=64\n", "has no args=")
         self.assert_gen_error("kernel void add_kernel() {}\nkernel void add_kernel() {}\n",
                               "also defined")
