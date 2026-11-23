@@ -41,3 +41,50 @@ pub fn deterministic_grind_kernels() -> Option<(KernelPtr, KernelPtr)> {
         None
     }
 }
+
+/// The transcript-replay kernels of the Metal backend (item X5) and the Metal diagnostics their
+/// tests print, for test crates that cannot see `cfg(metal_backend)`. The kernels are the
+/// generated getters (call them to get the `KernelPtr`); the fields carry the getters' names, so
+/// the kernel-table generator sees the tests that use them and keeps them `TestOnly`.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub struct TranscriptReplay {
+    pub challenger_replay_duplex: unsafe extern "C" fn() -> KernelPtr,
+    pub challenger_replay_duplex_batch: unsafe extern "C" fn() -> KernelPtr,
+    pub challenger_replay_multi_field32: unsafe extern "C" fn() -> KernelPtr,
+    pub challenger_replay_multi_field32_batch: unsafe extern "C" fn() -> KernelPtr,
+    /// The message of the device error a kernel fault word raised, if any.
+    pub device_error: fn() -> Option<String>,
+    /// The allocator's peak GPU-resident bytes and the device's peak `currentAllocatedSize`.
+    pub memory_peaks: fn() -> (u64, u64),
+}
+
+/// The transcript-replay kernels, on the Metal backend only (`None` on any other backend).
+#[cfg(target_os = "macos")]
+pub fn transcript_replay() -> Option<TranscriptReplay> {
+    #[cfg(metal_backend)]
+    {
+        fn device_error() -> Option<String> {
+            crate::metal::stream::device_error().map(|d| {
+                // SAFETY: the runtime's error messages are NUL-terminated strings it keeps alive.
+                unsafe { std::ffi::CStr::from_ptr(d.message) }.to_string_lossy().into_owned()
+            })
+        }
+        fn memory_peaks() -> (u64, u64) {
+            let m = crate::metal::alloc::stats();
+            (m.peak_resident_bytes, m.peak_device_allocated_bytes)
+        }
+        Some(TranscriptReplay {
+            challenger_replay_duplex,
+            challenger_replay_duplex_batch,
+            challenger_replay_multi_field32,
+            challenger_replay_multi_field32_batch,
+            device_error,
+            memory_peaks,
+        })
+    }
+    #[cfg(not(metal_backend))]
+    {
+        None
+    }
+}

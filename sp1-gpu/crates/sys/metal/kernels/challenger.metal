@@ -18,20 +18,22 @@
 //   OBSERVE (1 value), OBSERVE_EXT (4 values), SAMPLE (1 word), SAMPLE_EXT (4 words),
 //   SAMPLE_BITS arg=bits (1 word), CHECK_WITNESS arg=bits (1 value, 1 word: 0/1),
 //   OBSERVE_EXT_WARP_SUM (4 values v; observes 528 v: in the warp mode lane l contributes
-//   (l + 1) v and warp_sum_ext adds them, 1 + ... + 32 = 528; the other modes multiply).
+//   (l + 1) v and warp_sum_ext adds them, 1 + ... + 32 = 528; the other modes multiply),
+//   OBSERVE_EXTS_SAMPLE_EXT arg=n in 1..4 (4n values, 4 words: the live round shape,
+//   observe_exts_sample_ext).
 // `mode` picks how the challenger runs (the code paths the live kernels use):
 //   duplex: 0 on the device buffers (one thread), 1 staged in threadgroup memory (one thread,
 //   bpCachedInterpolateAndObserve's non-warp path), 2 staged in thread memory (one thread), 3 the
 //   warp challenger (all 32 lanes of SIMD-group 0; the bpCached warp path and the GKR finalize);
-//   MultiField32: 0 on the device buffers (the only way the live kernels use it; CUDA's thread copy,
-//   `load()`, serves only the grind, which pow.metal computes directly).
-// The batch kernels run every mode through one challenger call site (step(); run_program_steps).
-// The duplex single-program kernel exercises the whole API (observe_ext, sample_ext, sample_bits,
-// check_witness, as the live kernels call them; run_program) in the two modes the live kernels use
-// with their own argument shape: device buffers and the warp challenger. The MultiField32
-// single-program kernel uses step() too: each inlined call of its API is a whole BN254
-// permutation, and the whole-API interpreter made a 1.8 M-line -O0 function (notes/X5.md). Its
-// API wrappers are the same code as the duplex challenger's, which run_program covers.
+//   MultiField32: 0 on the device buffers (the only way the live kernels use it; CUDA's thread
+//   copy, `load()`, serves only the grind, which pow.metal computes directly).
+// The batch kernels and the MultiField32 single-program kernel run every operation through one
+// call of the shared API (`observe_then_sample`, one step() site; run_program_steps), the code
+// behind every challenger's observe_ext, sample_ext, check_witness and observe_exts_sample_ext.
+// The duplex single-program kernel calls the API members one by one as CUDA's live kernels write
+// them (run_program), in the two modes the live kernels use with their own argument shape: device
+// buffers and the warp challenger. A MultiField32 kernel with one call site per API member would
+// carry six BN254 permutations; its cold pipeline compile was about 100 s at -O2 (notes/X5.md).
 // Launch: 32 threads per threadgroup; one threadgroup (single) or one per program (batch). A
 // threadgroup's other lanes return at once, except in the warp mode. Faults: an unknown mode or
 // operation, a MultiField32 challenger of the wrong shape, a SIMD-group that is not 32 wide.
@@ -55,6 +57,7 @@ enum : uint {
     OP_SAMPLE_BITS = 4,
     OP_CHECK_WITNESS = 5,
     OP_OBSERVE_EXT_WARP_SUM = 6,
+    OP_OBSERVE_EXTS_SAMPLE_EXT = 7,
 };
 
 enum : uint {
@@ -174,6 +177,22 @@ SP1_FN bool run_program(thread C& c, device const uint* ops, uint begin, uint en
                 out[oi] = ok ? 1u : 0u;
             }
             oi += 1;
+        } else if (code == OP_OBSERVE_EXTS_SAMPLE_EXT && arg >= 1 && arg <= 4) {
+            // The live round shape (observe_exts_sample_ext) for n = 3, the general form else.
+            const kb31_extension_t v0 = ext_at(values, vi);
+            const kb31_extension_t v1 = ext_at(values, vi + 4 * min(arg - 1, 1u));
+            const kb31_extension_t v2 = ext_at(values, vi + 4 * min(arg - 1, 2u));
+            const kb31_extension_t v3 = ext_at(values, vi + 4 * min(arg - 1, 3u));
+            vi += 4 * arg;
+            const kb31_extension_t s = arg == 3 ? c.observe_exts_sample_ext(v0, v1, v2)
+                                                : c.observe_then_sample(v0, v1, v2, v3, 4 * arg, 4);
+            if (writer) {
+                out[oi] = kb31_t::from_monty(*s.value[0]);
+                out[oi + 1] = kb31_t::from_monty(*s.value[1]);
+                out[oi + 2] = kb31_t::from_monty(*s.value[2]);
+                out[oi + 3] = kb31_t::from_monty(*s.value[3]);
+            }
+            oi += 4;
         } else {
             known = false;
         }
@@ -181,14 +200,16 @@ SP1_FN bool run_program(thread C& c, device const uint* ops, uint begin, uint en
     return known;
 }
 
-// run_program with one call site of the challenger (step()): the batch kernels. Each inlined call
-// of observe()/sample()/observe_ext()/... carries a whole permutation; with one per call site and
-// per mode, the first version of this file took the compiler service over 10 minutes for one
-// MultiField32 pipeline, and its -O0 IR (219 MB) took ir_scan more than 10 minutes per kernel.
-// Here every operation becomes up to 4 observations followed by up to 4 samples through the one
-// site, which is the same transcript: observe_ext is four observes of the coefficients in order,
-// sample_ext four samples, sample_bits and check_witness a sample masked to its low bits
-// (check_witness after observing the witness).
+// run_program through one call of the challenger API (observe_then_sample, the shared code behind
+// observe_ext, sample_ext, check_witness and observe_exts_sample_ext; one step() site): the batch
+// kernels and the MultiField32 single-program kernel. Each inlined API call carries a whole
+// permutation; with one per call site and per mode, the first version of this file took the
+// compiler service over 10 minutes for one MultiField32 pipeline, and its -O0 IR (219 MB) took
+// ir_scan more than 10 minutes per kernel. Every operation is one observe_then_sample call with
+// its counts: observe_ext observes 4 coefficients, sample_ext takes 4 samples, sample_bits and
+// check_witness mask a sample to its low bits (check_witness after observing the witness),
+// OBSERVE_EXTS_SAMPLE_EXT observes n extension elements and takes 4 samples. sample_bits() itself
+// is low_bits of sample(), which is step(true, 0) (the same as observe_then_sample(.., 0, 1)).
 // An unknown operation clears a flag and the loop runs on; it does not return out of the loop.
 // With `return false` there (notes/X5.md, "Early-return finding"), the MultiField32 batch kernel
 // raised its trap on programs whose operations were all valid, reproducibly at 1000 programs and
@@ -198,57 +219,63 @@ SP1_FN bool run_program_steps(thread C& c, device const uint* ops, uint begin, u
                               device const uint* values, uint vi, device uint* out, uint oi,
                               bool writer, uint lane) {
     bool known = true;
+    const kb31_extension_t z = kb31_extension_t::zero();
     // @sp1-loop: run-time program length; the challenger state is in memory, every challenger call is inlined, no call remains
     for (uint i = begin; i < end; i++) {
         const uint op = ops[i];
         const uint code = op & 0xffu;
         const uint arg = op >> 8;
-        kb31_extension_t observed = kb31_extension_t::zero();
+        kb31_extension_t v0 = z;
+        kb31_extension_t v1 = z;
+        kb31_extension_t v2 = z;
+        kb31_extension_t v3 = z;
         uint observations = 0;
         uint samples = 0;
+        const bool exts = code == OP_OBSERVE_EXTS_SAMPLE_EXT && arg >= 1 && arg <= 4;
         if (code == OP_OBSERVE || code == OP_CHECK_WITNESS) {
-            observed.value[0] = value_at(values, vi);
+            v0 = kb31_extension_t(value_at(values, vi));
             observations = 1;
             vi += 1;
         } else if (code == OP_OBSERVE_EXT) {
-            observed = ext_at(values, vi);
+            v0 = ext_at(values, vi);
             observations = 4;
             vi += 4;
         } else if (code == OP_OBSERVE_EXT_WARP_SUM) {
-            const kb31_extension_t v = ext_at(values, vi);
-            observed = WarpSumOp<WARP>::of(v, lane);
+            v0 = WarpSumOp<WARP>::of(ext_at(values, vi), lane);
             observations = 4;
             vi += 4;
+        } else if (exts) {
+            v0 = ext_at(values, vi);
+            v1 = arg > 1 ? ext_at(values, vi + 4) : z;
+            v2 = arg > 2 ? ext_at(values, vi + 8) : z;
+            v3 = arg > 3 ? ext_at(values, vi + 12) : z;
+            observations = 4 * arg;
+            vi += 4 * arg;
         } else if (code > OP_OBSERVE_EXT_WARP_SUM) {
-            known = false;
+            known = false;  // an unknown code, or OBSERVE_EXTS_SAMPLE_EXT with n outside 1..4
         }
         if (code == OP_SAMPLE || code == OP_SAMPLE_BITS || code == OP_CHECK_WITNESS) {
             samples = 1;
-        } else if (code == OP_SAMPLE_EXT) {
+        } else if (code == OP_SAMPLE_EXT || exts) {
             samples = 4;
         }
-        // @sp1-loop: at most 4 iterations around the one inlined step() site; the coefficient is selected by comparisons, no private array is indexed; scalar results to device memory
-        for (uint k = 0; k < observations + samples; k++) {
-            const bool sample = k >= observations;
-            const kb31_t x = k == 0   ? observed.value[0]
-                             : k == 1 ? observed.value[1]
-                             : k == 2 ? observed.value[2]
-                                      : observed.value[3];
-            const kb31_t r = c.step(sample, x);
-            if (sample) {
-                const uint s = kb31_t::from_monty(*r);
-                if (writer) {
-                    if (code == OP_SAMPLE_BITS) {
-                        out[oi] = low_bits(s, arg);
-                    } else if (code == OP_CHECK_WITNESS) {
-                        out[oi] = low_bits(s, arg) == 0u ? 1u : 0u;
-                    } else {
-                        out[oi] = s;
-                    }
-                }
-                oi += 1;
+        const kb31_extension_t r = c.observe_then_sample(v0, v1, v2, v3, observations, samples);
+        if (writer) {
+            const uint s0 = kb31_t::from_monty(*r.value[0]);
+            if (code == OP_SAMPLE_BITS) {
+                out[oi] = low_bits(s0, arg);
+            } else if (code == OP_CHECK_WITNESS) {
+                out[oi] = low_bits(s0, arg) == 0u ? 1u : 0u;
+            } else if (samples != 0) {
+                out[oi] = s0;
+            }
+            if (samples == 4) {
+                out[oi + 1] = kb31_t::from_monty(*r.value[1]);
+                out[oi + 2] = kb31_t::from_monty(*r.value[2]);
+                out[oi + 3] = kb31_t::from_monty(*r.value[3]);
             }
         }
+        oi += samples;
     }
     return known;
 }
@@ -341,8 +368,9 @@ kernel void challenger_replay_duplex(
     if (blockIdx.x != 0) {
         return;
     }
-    replay_duplex<true>(duplex_challenger(p.challenger), p.mode, p.ops, 0, uint(p.num_ops), p.values, 0,
-                  p.out, 0, sh, shs, sp1_thread_rank, sp1_lane, sp1_simd_width, SP1_FAULT);
+    replay_duplex<true>(duplex_challenger(p.challenger), p.mode, p.ops, 0, uint(p.num_ops),
+                        p.values, 0, p.out, 0, sh, shs, sp1_thread_rank, sp1_lane,
+                        sp1_simd_width, SP1_FAULT);
 }
 
 // @sp1-kernel challenger_replay_duplex_batch args=ptr,ptr,ptr,ptr,ptr,u64,u64 tg=208 simd32
@@ -357,9 +385,9 @@ kernel void challenger_replay_duplex_batch(
         return;
     }
     const ReplaySequence s = p.sequences[blockIdx.x];
-    replay_duplex<false>(duplex_challenger(p.challengers[blockIdx.x]), p.mode, p.ops, s.op_begin,
-                  s.op_end, p.values, s.value_begin, p.out, s.out_begin, sh, shs,
-                  sp1_thread_rank, sp1_lane, sp1_simd_width, SP1_FAULT);
+    replay_duplex<false>(duplex_challenger(p.challengers[blockIdx.x]), p.mode, p.ops,
+                         s.op_begin, s.op_end, p.values, s.value_begin, p.out, s.out_begin, sh,
+                         shs, sp1_thread_rank, sp1_lane, sp1_simd_width, SP1_FAULT);
 }
 
 // @sp1-kernel challenger_replay_multi_field32 args=bytes:32:8:ptrs,ptr,ptr,ptr,u64,u64

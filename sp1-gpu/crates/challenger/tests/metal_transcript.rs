@@ -20,9 +20,13 @@
 //!   warp modes): Rust's
 //!   `DuplexChallenger<F, TaskScope>` / `MultiField32Challenger<F, Bn254Fr, TaskScope>` built with
 //!   `FromChallenger`, passed by value (`as_mut_raw()`), read back with `to_host_sync()`.
-//! - `repeated_replays_are_identical`: G-DET, 20 replays of the same batch give the same words.
+//! - `repeated_replays_are_identical`: G-DET, 20 replays of the same batch (1000 programs) give
+//!   the same output words and final states (sponge, inputs, outputs, sizes), and the first equals
+//!   the CPU. `SP1_X5_DET_REPEATS` / `SP1_X5_DET_MODES` (e.g. `2` for the duplex thread copy only)
+//!   select a longer stress run.
 //!
-//! Run under `gpu-run --light`.
+//! The kernels exist on the Metal backend only: with another `SP1_GPU_BACKEND` the tests compile
+//! and return at once. Run under `gpu-run --light`.
 #![cfg(target_os = "macos")]
 
 use slop_algebra::{AbstractExtensionField, AbstractField, PrimeField32};
@@ -34,10 +38,7 @@ use slop_challenger::{
     CanSample, CanSampleBits, FieldChallenger, FromChallenger, GrindingChallenger,
 };
 use sp1_gpu_challenger::{DuplexChallenger, KoalaBearDuplexChallenger, MultiField32Challenger};
-use sp1_gpu_cudart::sys::challenger::{
-    challenger_replay_duplex, challenger_replay_duplex_batch, challenger_replay_multi_field32,
-    challenger_replay_multi_field32_batch,
-};
+use sp1_gpu_cudart::sys::challenger::{transcript_replay, TranscriptReplay};
 use sp1_gpu_cudart::sys::runtime::KernelPtr;
 use sp1_gpu_cudart::{args, DeviceBuffer, TaskScope};
 use sp1_hypercube::inner_perm;
@@ -68,7 +69,7 @@ const WARP_SUM_FACTOR: u32 = 528;
 
 // ---- Programs ----
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Op {
     Observe(F),
     ObserveExt(EF),
@@ -77,6 +78,8 @@ enum Op {
     SampleBits(u32),
     CheckWitness(u32, F),
     ObserveExtWarpSum(EF),
+    /// `observe_exts_sample_ext`: observe 1-4 extension elements, then sample one.
+    ObserveExtsSampleExt(Vec<EF>),
 }
 
 /// The canonical coefficients of an extension element, coefficient 0 first.
@@ -100,7 +103,7 @@ struct Encoded {
 
 fn encode(program: &[Op], e: &mut Encoded) {
     for op in program {
-        match *op {
+        match op.clone() {
             Op::Observe(x) => {
                 e.ops.push(0);
                 e.values.push(x.as_canonical_u32());
@@ -130,6 +133,13 @@ fn encode(program: &[Op], e: &mut Encoded) {
                 e.ops.push(6);
                 e.values.extend(ext_words(x));
             }
+            Op::ObserveExtsSampleExt(xs) => {
+                e.ops.push(7 | ((xs.len() as u32) << 8));
+                for x in xs {
+                    e.values.extend(ext_words(x));
+                }
+                e.outputs += 4;
+            }
         }
     }
 }
@@ -141,7 +151,7 @@ where
 {
     let mut out = Vec::new();
     for op in program {
-        match *op {
+        match op.clone() {
             Op::Observe(x) => c.observe(x),
             Op::ObserveExt(x) => c.observe_ext_element(x),
             Op::Sample => out.push(CanSample::<F>::sample(c).as_canonical_u32()),
@@ -153,6 +163,13 @@ where
             Op::CheckWitness(bits, w) => out.push(c.check_witness(bits as usize, w) as u32),
             Op::ObserveExtWarpSum(x) => {
                 c.observe_ext_element(x * F::from_canonical_u32(WARP_SUM_FACTOR))
+            }
+            Op::ObserveExtsSampleExt(xs) => {
+                for x in xs {
+                    c.observe_ext_element(x);
+                }
+                let s: EF = c.sample_ext_element();
+                out.extend(ext_words(s));
             }
         }
     }
@@ -197,7 +214,10 @@ impl Rng {
             50..=64 => Op::Sample,
             65..=79 => Op::SampleExt,
             80..=87 => Op::SampleBits(self.below(31) as u32),
-            88..=94 => Op::CheckWitness(self.below(5) as u32, self.felt()),
+            88..=92 => Op::CheckWitness(self.below(5) as u32, self.felt()),
+            93..=96 => {
+                Op::ObserveExtsSampleExt((0..1 + self.below(4)).map(|_| self.ext()).collect())
+            }
             _ => Op::ObserveExtWarpSum(self.ext()),
         }
     }
@@ -205,16 +225,22 @@ impl Rng {
     /// A program: random operations, or one of the live kernels' shapes.
     fn program(&mut self) -> Vec<Op> {
         match self.below(8) {
-            // interpolateAndObserve / bpCachedInterpolateAndObserve: 3 coefficients, alpha.
-            0 => {
-                let mut p: Vec<Op> = (0..3).map(|_| Op::ObserveExt(self.ext())).collect();
-                p.push(Op::SampleExt);
-                p
-            }
-            // gkrRoundFinalizeWarp: 4 coefficients, the next challenge.
-            1 => {
-                let mut p: Vec<Op> = (0..4).map(|_| Op::ObserveExt(self.ext())).collect();
-                p.push(Op::SampleExt);
+            // interpolateAndObserve / bpCachedInterpolateAndObserve (3 coefficients, alpha) and
+            // gkrRoundFinalizeWarp (4 coefficients, the next challenge): as CUDA writes them
+            // (observe_ext calls, sample_ext), or as the Metal kernels do (one
+            // observe_exts_sample_ext), for a few rounds.
+            0 | 1 => {
+                let n = 3 + self.below(2) as usize;
+                let mut p = Vec::new();
+                for _ in 0..1 + self.below(3) {
+                    let xs: Vec<EF> = (0..n).map(|_| self.ext()).collect();
+                    if self.below(2) == 0 {
+                        p.extend(xs.into_iter().map(Op::ObserveExt));
+                        p.push(Op::SampleExt);
+                    } else {
+                        p.push(Op::ObserveExtsSampleExt(xs));
+                    }
+                }
                 p
             }
             // A long absorb (several duplexings), then samples past one output block.
@@ -256,23 +282,26 @@ fn padded<T: Copy>(v: &[T], fill: T) -> Vec<T> {
     }
 }
 
-/// Reads a device buffer back; on failure, names the device error (a kernel fault word).
-fn host<T: Copy + 'static>(b: &DeviceBuffer<T>) -> Vec<T> {
-    b.to_host().unwrap_or_else(|e| {
-        let device = sp1_gpu_cudart::sys::metal::stream::device_error().map(|d| {
-            // SAFETY: the runtime's error messages are NUL-terminated strings it keeps alive.
-            unsafe { std::ffi::CStr::from_ptr(d.message) }.to_string_lossy().into_owned()
-        });
-        panic!("readback failed ({e:?}): {device:?}")
-    })
+/// The replay kernels, or `None` (and a note) when the build is not the Metal backend.
+fn kernels() -> Option<TranscriptReplay> {
+    let k = transcript_replay();
+    if k.is_none() {
+        eprintln!("skipped: the transcript-replay kernels exist on the Metal backend only");
+    }
+    k
 }
 
-/// G-MEM: the allocator's peak GPU-resident bytes and the device's peak `currentAllocatedSize`.
-fn print_memory(label: &str) {
-    let m = sp1_gpu_cudart::sys::metal::alloc::stats();
+/// Reads a device buffer back; on failure, names the device error (a kernel fault word).
+fn host<T: Copy + 'static>(k: &TranscriptReplay, b: &DeviceBuffer<T>) -> Vec<T> {
+    b.to_host().unwrap_or_else(|e| panic!("readback failed ({e:?}): {:?}", (k.device_error)()))
+}
+
+/// G-MEM: the allocator's peak GPU-resident bytes and the device's peak `currentAllocatedSize`
+/// (per process: a figure covers every test that ran before it in the same process).
+fn print_memory(k: &TranscriptReplay, label: &str) {
+    let (resident, device) = (k.memory_peaks)();
     eprintln!(
-        "{label}: peak GPU-resident {} B (allocator), peak device allocated {} B",
-        m.peak_resident_bytes, m.peak_device_allocated_bytes
+        "{label}: peak GPU-resident {resident} B (allocator), peak device allocated {device} B"
     );
 }
 
@@ -361,16 +390,17 @@ fn encode_batch(programs: &[Vec<Op>]) -> (Encoded, Vec<u32>) {
     (e, seqs)
 }
 
-/// Runs the batch kernel; returns the output words.
+/// Runs the batch kernel over the `seqs.len() / 4` programs; returns the output words.
 fn run_batch(
+    k: &TranscriptReplay,
     scope: &TaskScope,
     kernel: KernelPtr,
     table: &DeviceBuffer<u64>,
     e: &Encoded,
     seqs: &[u32],
-    n: usize,
     mode: u64,
 ) -> Vec<u32> {
+    let n = seqs.len() / 4;
     let seqs = DeviceBuffer::from_host_slice(seqs, scope).unwrap();
     let ops = DeviceBuffer::from_host_slice(&padded(&e.ops, 0), scope).unwrap();
     let values = DeviceBuffer::from_host_slice(&padded(&e.values, 0), scope).unwrap();
@@ -386,7 +416,7 @@ fn run_batch(
         mode
     );
     launch(scope, kernel, n, &args);
-    let mut words = host(&out);
+    let mut words = host(k, &out);
     words.truncate(e.outputs);
     words
 }
@@ -406,6 +436,7 @@ fn check_outputs(label: &str, i: usize, program: &[Op], device: &[u32], cpu: &[u
 
 #[test]
 fn duplex_batch_transcripts_equal_cpu() {
+    let Some(k) = kernels() else { return };
     let n = sequences();
     let mut rng = Rng(0x5eed_0005);
     let starts: Vec<KoalaBearDuplexChallenger> = (0..n)
@@ -441,10 +472,17 @@ fn duplex_batch_transcripts_equal_cpu() {
         for mode in DUPLEX_MODES {
             let label = format!("duplex batch mode {mode}");
             let b = Batch::new(&t, &sponge, &input, &output, &sizes, [16, 16, 16, 2], n);
-            let kernel = unsafe { challenger_replay_duplex_batch() };
-            let words = run_batch(&t, kernel, &b.table, &e, &seqs, n, mode);
+            let words = run_batch(
+                &k,
+                &t,
+                unsafe { (k.challenger_replay_duplex_batch)() },
+                &b.table,
+                &e,
+                &seqs,
+                mode,
+            );
             let (sp, inp, out, sz) =
-                (host(&b.sponge), host(&b.input), host(&b.output), host(&b.sizes));
+                (host(&k, &b.sponge), host(&k, &b.input), host(&k, &b.output), host(&k, &b.sizes));
             let mut o = 0;
             for i in 0..n {
                 let len = cpu_out[i].len();
@@ -460,13 +498,14 @@ fn duplex_batch_transcripts_equal_cpu() {
             }
             eprintln!("{label}: {n} programs, {} ops, {} output words equal", e.ops.len(), o);
         }
-        print_memory("after the batch");
+        print_memory(&k, "after the batch");
     })
     .unwrap();
 }
 
 #[test]
 fn multi_field32_batch_transcripts_equal_cpu() {
+    let Some(k) = kernels() else { return };
     let n = sequences();
     let mut rng = Rng(0x5eed_0032);
     let starts: Vec<Mf32> = (0..n)
@@ -503,10 +542,17 @@ fn multi_field32_batch_transcripts_equal_cpu() {
         for mode in MF_MODES {
             let label = format!("MultiField32 batch mode {mode}");
             let b = Batch::new(&t, &sponge, &input, &output, &sizes, [3, 24, 12, 4], n);
-            let kernel = unsafe { challenger_replay_multi_field32_batch() };
-            let words = run_batch(&t, kernel, &b.table, &e, &seqs, n, mode);
+            let words = run_batch(
+                &k,
+                &t,
+                unsafe { (k.challenger_replay_multi_field32_batch)() },
+                &b.table,
+                &e,
+                &seqs,
+                mode,
+            );
             let (sp, inp, out, sz) =
-                (host(&b.sponge), host(&b.input), host(&b.output), host(&b.sizes));
+                (host(&k, &b.sponge), host(&k, &b.input), host(&k, &b.output), host(&k, &b.sizes));
             let mut o = 0;
             for i in 0..n {
                 let len = cpu_out[i].len();
@@ -522,7 +568,7 @@ fn multi_field32_batch_transcripts_equal_cpu() {
             }
             eprintln!("{label}: {n} programs, {} ops, {} output words equal", e.ops.len(), o);
         }
-        print_memory("after the batch");
+        print_memory(&k, "after the batch");
     })
     .unwrap();
 }
@@ -545,6 +591,7 @@ const SINGLE_CASES: usize = 200;
 
 #[test]
 fn duplex_device_challenger_transcripts_equal_cpu() {
+    let Some(k) = kernels() else { return };
     let mut rng = Rng(0x5eed_1005);
     sp1_gpu_cudart::run_sync_in_place(|t| {
         for mode in DUPLEX_SINGLE_MODES {
@@ -565,8 +612,8 @@ fn duplex_device_challenger_transcripts_equal_cpu() {
                     e.ops.len() as u64,
                     mode
                 );
-                launch(&t, unsafe { challenger_replay_duplex() }, 1, &args);
-                let mut words = host(&out);
+                launch(&t, unsafe { (k.challenger_replay_duplex)() }, 1, &args);
+                let mut words = host(&k, &out);
                 words.truncate(e.outputs);
                 let back = dev.to_host_sync().unwrap();
 
@@ -587,6 +634,7 @@ fn duplex_device_challenger_transcripts_equal_cpu() {
 
 #[test]
 fn multi_field32_device_challenger_transcripts_equal_cpu() {
+    let Some(k) = kernels() else { return };
     let mut rng = Rng(0x5eed_1032);
     sp1_gpu_cudart::run_sync_in_place(|t| {
         for mode in MF_MODES {
@@ -608,8 +656,8 @@ fn multi_field32_device_challenger_transcripts_equal_cpu() {
                     e.ops.len() as u64,
                     mode
                 );
-                launch(&t, unsafe { challenger_replay_multi_field32() }, 1, &args);
-                let mut words = host(&out);
+                launch(&t, unsafe { (k.challenger_replay_multi_field32)() }, 1, &args);
+                let mut words = host(&k, &out);
                 words.truncate(e.outputs);
                 let back = dev.to_host_sync().unwrap();
 
@@ -638,8 +686,13 @@ fn multi_field32_device_challenger_transcripts_equal_cpu() {
 
 #[test]
 fn repeated_replays_are_identical() {
+    let Some(k) = kernels() else { return };
     const N: usize = 1000;
-    const REPEATS: usize = 20;
+    let repeats: usize =
+        std::env::var("SP1_X5_DET_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    // `SP1_X5_DET_MODES`: duplex modes (comma-separated), "mf" for MultiField32; default all.
+    let modes = std::env::var("SP1_X5_DET_MODES").unwrap_or_else(|_| "0,1,2,3,mf".into());
+    let modes: Vec<&str> = modes.split(',').map(str::trim).collect();
     let mut rng = Rng(0x5eed_0d37);
     let starts: Vec<KoalaBearDuplexChallenger> = (0..N)
         .map(|_| {
@@ -657,18 +710,26 @@ fn repeated_replays_are_identical() {
         .collect();
     let programs: Vec<Vec<Op>> = (0..N).map(|_| rng.program()).collect();
     let (e, seqs) = encode_batch(&programs);
-    let flat_duplex = |starts: &[KoalaBearDuplexChallenger]| {
-        let (mut a, mut b, mut c, mut d) = (vec![], vec![], vec![], vec![]);
-        for s in starts {
-            let g: DuplexChallenger<F, CpuBackend> = s.clone().into();
-            a.extend_from_slice(&g.sponge_state);
-            b.extend_from_slice(&g.input_buffer);
-            c.extend_from_slice(&g.output_buffer);
-            d.extend_from_slice(&g.buffer_sizes);
-        }
-        (a, b, c, d)
-    };
-    let (sp, inp, out, sz) = flat_duplex(&starts);
+
+    // The CPU transcripts and final states (the first replay must equal them).
+    let mut cpu = (vec![], vec![]);
+    let mut mf_cpu = (vec![], vec![]);
+    for ((c, m), p) in starts.iter().zip(&mf_starts).zip(&programs) {
+        let (mut c, mut m) = (c.clone(), m.clone());
+        cpu.0.extend(cpu_run(&mut c, p));
+        cpu.1.push(duplex_expected(&c));
+        mf_cpu.0.extend(cpu_run(&mut m, p));
+        mf_cpu.1.push(mf32_expected(&m));
+    }
+
+    let (mut sp, mut inp, mut out, mut sz) = (vec![], vec![], vec![], vec![]);
+    for s in &starts {
+        let g: DuplexChallenger<F, CpuBackend> = s.clone().into();
+        sp.extend_from_slice(&g.sponge_state);
+        inp.extend_from_slice(&g.input_buffer);
+        out.extend_from_slice(&g.output_buffer);
+        sz.extend_from_slice(&g.buffer_sizes);
+    }
     let (mut msp, mut minp, mut mout, mut msz) = (vec![], vec![], vec![], vec![]);
     for s in &mf_starts {
         let g: MultiField32Challenger<F, Bn254Fr, CpuBackend> = s.clone().into();
@@ -680,43 +741,90 @@ fn repeated_replays_are_identical() {
 
     sp1_gpu_cudart::run_sync_in_place(|t| {
         for mode in DUPLEX_MODES {
-            let mut first: Option<(Vec<u32>, Vec<F>)> = None;
-            for r in 0..REPEATS {
+            if !modes.contains(&mode.to_string().as_str()) {
+                continue;
+            }
+            let label = format!("duplex mode {mode}");
+            let mut first = None;
+            for r in 0..repeats {
                 let b = Batch::new(&t, &sp, &inp, &out, &sz, [16, 16, 16, 2], N);
                 let words = run_batch(
+                    &k,
                     &t,
-                    unsafe { challenger_replay_duplex_batch() },
+                    unsafe { (k.challenger_replay_duplex_batch)() },
                     &b.table,
                     &e,
                     &seqs,
-                    N,
                     mode,
                 );
-                let got = (words, host(&b.sponge));
+                let (s, i, o, z) = (
+                    host(&k, &b.sponge),
+                    host(&k, &b.input),
+                    host(&k, &b.output),
+                    host(&k, &b.sizes),
+                );
+                let got = (words, s, i, o, z);
                 match &first {
-                    None => first = Some(got),
-                    Some(f) => assert!(*f == got, "duplex mode {mode}: repeat {r} differs"),
+                    None => {
+                        assert_eq!(got.0, cpu.0, "{label}: replay 0 output words differ from CPU");
+                        for (n, want) in cpu.1.iter().enumerate() {
+                            let state = duplex_state(
+                                &got.1[16 * n..16 * n + 16],
+                                &got.2[16 * n..16 * n + 16],
+                                &got.3[16 * n..16 * n + 16],
+                                &got.4[2 * n..2 * n + 2],
+                            );
+                            assert_eq!(&state, want, "{label}: replay 0 program {n} final state");
+                        }
+                        first = Some(got);
+                    }
+                    Some(f) => assert!(*f == got, "{label}: replay {r} differs from replay 0"),
                 }
             }
+            eprintln!("{label}: {repeats} replays of {N} programs identical and equal to the CPU");
         }
-        for mode in MF_MODES {
-            let mut first: Option<(Vec<u32>, Vec<Bn254Fr>)> = None;
-            for r in 0..REPEATS {
-                let b = Batch::new(&t, &msp, &minp, &mout, &msz, [3, 24, 12, 4], N);
-                let words = run_batch(
-                    &t,
-                    unsafe { challenger_replay_multi_field32_batch() },
-                    &b.table,
-                    &e,
-                    &seqs,
-                    N,
-                    mode,
-                );
-                let got = (words, host(&b.sponge));
-                match &first {
-                    None => first = Some(got),
-                    Some(f) => assert!(*f == got, "MultiField32 mode {mode}: repeat {r} differs"),
+        if modes.contains(&"mf") {
+            for mode in MF_MODES {
+                let label = format!("MultiField32 mode {mode}");
+                let mut first = None;
+                for r in 0..repeats {
+                    let b = Batch::new(&t, &msp, &minp, &mout, &msz, [3, 24, 12, 4], N);
+                    let words = run_batch(
+                        &k,
+                        &t,
+                        unsafe { (k.challenger_replay_multi_field32_batch)() },
+                        &b.table,
+                        &e,
+                        &seqs,
+                        mode,
+                    );
+                    let (s, i, o, z) = (
+                        host(&k, &b.sponge),
+                        host(&k, &b.input),
+                        host(&k, &b.output),
+                        host(&k, &b.sizes),
+                    );
+                    let got = (words, s, i, o, z);
+                    match &first {
+                        None => {
+                            assert_eq!(got.0, mf_cpu.0, "{label}: replay 0 output words differ");
+                            for (n, want) in mf_cpu.1.iter().enumerate() {
+                                let state = mf32_state(
+                                    &got.1[3 * n..3 * n + 3],
+                                    &got.2[24 * n..24 * n + 24],
+                                    &got.3[12 * n..12 * n + 12],
+                                    &got.4[4 * n..4 * n + 4],
+                                );
+                                assert_eq!(&state, want, "{label}: replay 0 program {n} state");
+                            }
+                            first = Some(got);
+                        }
+                        Some(f) => assert!(*f == got, "{label}: replay {r} differs from replay 0"),
+                    }
                 }
+                eprintln!(
+                    "{label}: {repeats} replays of {N} programs identical and equal to the CPU"
+                );
             }
         }
     })

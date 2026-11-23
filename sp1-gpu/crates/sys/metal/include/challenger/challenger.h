@@ -45,17 +45,23 @@
 //   CUDA asserts num_f_elms == 4 and num_duplex_elms * RATE >= pending; here `valid()` checks the
 //   whole shape (8, 4, at most 16 pending, at most 8 ready) and the kernels raise their fault word
 //   when it does not hold.
-// - Observations and samples all go through one duplexing site per challenger (`step()`), and
-//   observe_ext/sample_ext are 4-iteration loops around it: each inlined duplexing is a whole
-//   permutation (BN254 for MultiField32), and one per call site made kernels too large to compile
-//   or scan in minutes (notes/X5.md). CUDA writes each call out; the transcript is the same.
+// - Observations and samples all go through one duplexing site per challenger (`step()`), and the
+//   rest of the API (observe_ext, sample_ext, sample_bits, check_witness) is one shared template
+//   over it (`sp1chal::api`), whose loops call step() from one site: each inlined duplexing is a
+//   whole permutation (BN254 for MultiField32), and one per call site made kernels too large to
+//   compile or scan in minutes (notes/X5.md). CUDA writes each call out; the transcript is the
+//   same. **Live kernels observe and sample a round with one call, `observe_exts_sample_ext(c0,
+//   c1, c2[, c3])`, not with three or four observe_ext calls and a sample_ext:** each of those
+//   call sites inlines its own step(), and for MultiField32 the CUDA-shaped sequence made one
+//   kernel whose cold pipeline compile took 34.5 s at -O2 against 2.9 s through one site
+//   (notes/X5.md, "Live-shape PSO cost").
 // - The warp challenger takes the SIMD lane as a value (CUDA reads threadIdx.x), and runs on the
 //   first SIMD-group of the threadgroup; `__syncwarp()` is a SIMD-group barrier on threadgroup
 //   memory (compat.h). The quad permutation reads the round constants from `constant` memory, as
 //   CUDA does.
 //
 // Every function is SP1_FN (always_inline, internal linkage); loops over the state are unrolled
-// (PLAN 4.4), except the extension-element loops around step() (reviewed `@sp1-loop` sites).
+// (PLAN 4.4), except the loop around step() in api::observe_then_sample (a reviewed `@sp1-loop`).
 #pragma once
 
 #include <metal_stdlib>
@@ -99,6 +105,121 @@ SP1_FN uint low_bits(uint canonical, uint bits) {
     return bits >= 32u ? canonical : canonical & ((1u << bits) - 1u);
 }
 
+// ---- The challenger API, shared by every challenger below ----
+//
+// Each challenger type has one duplexing site, `kb31_t step(bool sample, kb31_t value)` (one
+// observation of `value`, or one sample, returned). Everything else is written once here, over
+// step(), and the challengers' members (SP1_CHAL_API_MEMBERS) forward to it, so the duplex,
+// MultiField32 and warp challengers run the same wrapper code.
+namespace api {
+
+// Coefficient `j` (< 4) of `v`, selected by comparisons (no private array is indexed).
+SP1_FN kb31_t coefficient(kb31_extension_t v, uint j) {
+    return j == 0 ? v.value[0] : j == 1 ? v.value[1] : j == 2 ? v.value[2] : v.value[3];
+}
+
+// Observes the first `observations` (<= 16) coefficients of v0, v1, v2, v3 in order (coefficient
+// 0 of v0 first, as consecutive observe_ext calls do), then takes `samples` (<= 4) samples: sample
+// j is coefficient j of the result (the others are zero). The whole transcript goes through one
+// step() site, so a kernel has one inlined permutation for it: the live "observe the round
+// polynomial's coefficients, sample the challenge" shape is one call (observe_exts_sample_ext).
+template <typename C>
+SP1_FN kb31_extension_t observe_then_sample(thread C& c, kb31_extension_t v0, kb31_extension_t v1,
+                                            kb31_extension_t v2, kb31_extension_t v3,
+                                            uint observations, uint samples) {
+    kb31_t a = kb31_t::zero();
+    kb31_t b = kb31_t::zero();
+    kb31_t d = kb31_t::zero();
+    kb31_t e = kb31_t::zero();
+    // @sp1-loop: at most 20 iterations around one inlined step(); inputs and results are selected by comparisons, no private array is indexed or stored
+    for (uint k = 0; k < observations + samples; k++) {
+        const bool sample = k >= observations;
+        const uint q = k >> 2;
+        const uint j = k & 3u;
+        const kb31_t x = q == 0   ? coefficient(v0, j)
+                         : q == 1 ? coefficient(v1, j)
+                         : q == 2 ? coefficient(v2, j)
+                                  : coefficient(v3, j);
+        const kb31_t r = c.step(sample, sample ? kb31_t::zero() : x);
+        const uint s = k - observations;
+        a = sample && s == 0 ? r : a;
+        b = sample && s == 1 ? r : b;
+        d = sample && s == 2 ? r : d;
+        e = sample && s == 3 ? r : e;
+    }
+    return kb31_extension_t(a, b, d, e);
+}
+
+template <typename C>
+SP1_FN void observe_ext(thread C& c, kb31_extension_t v) {
+    const kb31_extension_t z = kb31_extension_t::zero();
+    observe_then_sample(c, v, z, z, z, 4, 0);
+}
+
+// Four samples, coefficient 0 first (`EF::from_base_fn`).
+template <typename C>
+SP1_FN kb31_extension_t sample_ext(thread C& c) {
+    const kb31_extension_t z = kb31_extension_t::zero();
+    return observe_then_sample(c, z, z, z, z, 0, 4);
+}
+
+// The live round shape: observe_ext(c0), observe_ext(c1), observe_ext(c2), sample_ext() (jagged
+// interpolateAndObserve / bpCachedInterpolateAndObserve), through one step() site.
+template <typename C>
+SP1_FN kb31_extension_t observe_exts_sample_ext(thread C& c, kb31_extension_t c0,
+                                                kb31_extension_t c1, kb31_extension_t c2) {
+    return observe_then_sample(c, c0, c1, c2, kb31_extension_t::zero(), 12, 4);
+}
+
+// observe_ext(c0) ... observe_ext(c3), sample_ext() (the GKR round finalize), one step() site.
+template <typename C>
+SP1_FN kb31_extension_t observe_exts_sample_ext(thread C& c, kb31_extension_t c0,
+                                                kb31_extension_t c1, kb31_extension_t c2,
+                                                kb31_extension_t c3) {
+    return observe_then_sample(c, c0, c1, c2, c3, 16, 4);
+}
+
+template <typename C>
+SP1_FN uint sample_bits(thread C& c, uint bits) {
+    return low_bits(kb31_t::from_monty(*c.step(true, kb31_t::zero())), bits);
+}
+
+// observe(witness), then sample_bits(bits) == 0, through one step() site.
+template <typename C>
+SP1_FN bool check_witness(thread C& c, uint bits, kb31_t witness) {
+    const kb31_extension_t z = kb31_extension_t::zero();
+    const kb31_extension_t r = observe_then_sample(c, kb31_extension_t(witness), z, z, z, 1, 1);
+    return low_bits(kb31_t::from_monty(*r.value[0]), bits) == 0u;
+}
+
+}  // namespace api
+
+// The API members of a challenger with a step() member (Q: empty, or `const` for WarpDuplex);
+// each forwards to the shared code in sp1chal::api.
+#define SP1_CHAL_API_MEMBERS(Q)                                                                   \
+    SP1_FN void observe(kb31_t value) Q thread { step(false, value); }                            \
+    SP1_FN kb31_t sample() Q thread { return step(true, kb31_t::zero()); }                        \
+    SP1_FN void observe_ext(kb31_extension_t value) Q thread { api::observe_ext(*this, value); }  \
+    SP1_FN kb31_extension_t sample_ext() Q thread { return api::sample_ext(*this); }              \
+    SP1_FN kb31_extension_t observe_then_sample(kb31_extension_t v0, kb31_extension_t v1,         \
+                                                kb31_extension_t v2, kb31_extension_t v3,         \
+                                                uint observations, uint samples) Q thread {       \
+        return api::observe_then_sample(*this, v0, v1, v2, v3, observations, samples);            \
+    }                                                                                             \
+    SP1_FN kb31_extension_t observe_exts_sample_ext(kb31_extension_t c0, kb31_extension_t c1,     \
+                                                    kb31_extension_t c2) Q thread {               \
+        return api::observe_exts_sample_ext(*this, c0, c1, c2);                                   \
+    }                                                                                             \
+    SP1_FN kb31_extension_t observe_exts_sample_ext(kb31_extension_t c0, kb31_extension_t c1,     \
+                                                    kb31_extension_t c2, kb31_extension_t c3)     \
+        Q thread {                                                                                \
+        return api::observe_exts_sample_ext(*this, c0, c1, c2, c3);                               \
+    }                                                                                             \
+    SP1_FN uint sample_bits(uint bits) Q thread { return api::sample_bits(*this, bits); }         \
+    SP1_FN bool check_witness(uint bits, kb31_t witness) Q thread {                               \
+        return api::check_witness(*this, bits, witness);                                          \
+    }
+
 // ---- KoalaBear duplex challenger (width 16, rate 8) ----
 
 constant constexpr uint DUPLEX_WIDTH = p2kb::WIDTH;
@@ -141,10 +262,9 @@ struct DuplexChallengerT {
     }
 
     // One observation of `value` (`sample` false) or one sample (`sample` true; `value` is
-    // ignored and the sample returned), through a single duplexing site. observe(), sample() and
-    // the extension-element loops below all come here, so a caller has one inlined permutation per
-    // call site of those (and callers that interleave observations and samples in a loop can call
-    // step() from one site). See the MultiField32 challenger's step() for why it matters.
+    // ignored and the sample returned), through a single duplexing site. The whole API comes here
+    // (SP1_CHAL_API_MEMBERS), so a caller has one inlined permutation per API call site. See the
+    // MultiField32 challenger's step() for why it matters.
     SP1_FN kb31_t step(bool sample, kb31_t value) thread {
         if (!sample) {
             buffer_sizes[1] = 0;
@@ -154,8 +274,8 @@ struct DuplexChallengerT {
         }
         // An observation that fills the rate duplexes; a sample duplexes when inputs are pending
         // or no output is left.
-        const bool duplex =
-            sample ? (buffer_sizes[0] != 0 || buffer_sizes[1] == 0) : buffer_sizes[0] == DUPLEX_RATE;
+        const bool duplex = sample ? (buffer_sizes[0] != 0 || buffer_sizes[1] == 0)
+                                   : buffer_sizes[0] == DUPLEX_RATE;
         if (duplex) {
             duplexing();
         }
@@ -168,46 +288,7 @@ struct DuplexChallengerT {
         return kb31_t::from_raw(word);
     }
 
-    SP1_FN void observe(kb31_t value) thread { step(false, value); }
-
-    SP1_FN kb31_t sample() thread { return step(true, kb31_t::zero()); }
-
-    // The four coefficients in order, through one step() site.
-    SP1_FN void observe_ext(kb31_extension_t value) thread {
-        // @sp1-loop: 4 iterations around one inlined step(); the coefficient is selected by comparisons, no private array is indexed or stored
-        for (uint k = 0; k < 4; k++) {
-            step(false, k == 0   ? value.value[0]
-                        : k == 1 ? value.value[1]
-                        : k == 2 ? value.value[2]
-                                 : value.value[3]);
-        }
-    }
-
-    // Four samples, coefficient 0 first, through one step() site.
-    SP1_FN kb31_extension_t sample_ext() thread {
-        kb31_t a = kb31_t::zero();
-        kb31_t b = kb31_t::zero();
-        kb31_t c = kb31_t::zero();
-        kb31_t d = kb31_t::zero();
-        // @sp1-loop: 4 iterations around one inlined step(); the results go to four scalars by comparisons, no private array
-        for (uint k = 0; k < 4; k++) {
-            const kb31_t s = step(true, kb31_t::zero());
-            a = k == 0 ? s : a;
-            b = k == 1 ? s : b;
-            c = k == 2 ? s : c;
-            d = k == 3 ? s : d;
-        }
-        return kb31_extension_t(a, b, c, d);
-    }
-
-    SP1_FN uint sample_bits(uint bits) thread {
-        return low_bits(kb31_t::from_monty(*sample()), bits);
-    }
-
-    SP1_FN bool check_witness(uint bits, kb31_t witness) thread {
-        observe(witness);
-        return sample_bits(bits) == 0u;
-    }
+    SP1_CHAL_API_MEMBERS()
 
     // A copy of the state in `words` (DUPLEX_STAGE_WORDS words: sponge, input, output) and
     // `sizes` (2), and a challenger on it (CUDA's `stage()`; `words`/`sizes` may be threadgroup
@@ -301,7 +382,8 @@ struct MultiField32ChallengerT {
     // element, 4 outputs per element, at most 16 pending inputs and 8 ready outputs.
     SP1_FN bool valid() const thread {
         return buffer_sizes[2] == MF_DUPLEX_ELMS && buffer_sizes[3] == MF_F_ELMS &&
-               buffer_sizes[0] <= MF_RATE * MF_DUPLEX_ELMS && buffer_sizes[1] <= MF_RATE * MF_F_ELMS;
+               buffer_sizes[0] <= MF_RATE * MF_DUPLEX_ELMS &&
+               buffer_sizes[1] <= MF_RATE * MF_F_ELMS;
     }
 
     SP1_FN void duplexing() thread {
@@ -335,9 +417,9 @@ struct MultiField32ChallengerT {
     // ignored and the sample returned), through a single duplexing site. Every inlined duplexing
     // carries a BN254 permutation (64 rounds of 8-limb Montgomery arithmetic): with one per call
     // site, a kernel that observes and samples a few extension elements grows past what the
-    // compiler service and the G-IR scans handle in minutes (notes/X5.md). observe(), sample() and
-    // the extension-element loops below all come here; callers that interleave observations and
-    // samples in a loop can call step() from one site.
+    // compiler service and the G-IR scans handle in minutes (notes/X5.md). The whole API comes
+    // here (SP1_CHAL_API_MEMBERS); a round's observations and sample belong in one
+    // observe_exts_sample_ext() call.
     SP1_FN kb31_t step(bool sample, kb31_t value) thread {
         if (!sample) {
             buffer_sizes[1] = 0;
@@ -361,46 +443,7 @@ struct MultiField32ChallengerT {
         return kb31_t::from_raw(word);
     }
 
-    SP1_FN void observe(kb31_t value) thread { step(false, value); }
-
-    SP1_FN kb31_t sample() thread { return step(true, kb31_t::zero()); }
-
-    // The four coefficients in order, through one step() site.
-    SP1_FN void observe_ext(kb31_extension_t value) thread {
-        // @sp1-loop: 4 iterations around one inlined step(); the coefficient is selected by comparisons, no private array is indexed or stored
-        for (uint k = 0; k < 4; k++) {
-            step(false, k == 0   ? value.value[0]
-                        : k == 1 ? value.value[1]
-                        : k == 2 ? value.value[2]
-                                 : value.value[3]);
-        }
-    }
-
-    // Four samples, coefficient 0 first, through one step() site.
-    SP1_FN kb31_extension_t sample_ext() thread {
-        kb31_t a = kb31_t::zero();
-        kb31_t b = kb31_t::zero();
-        kb31_t c = kb31_t::zero();
-        kb31_t d = kb31_t::zero();
-        // @sp1-loop: 4 iterations around one inlined step(); the results go to four scalars by comparisons, no private array
-        for (uint k = 0; k < 4; k++) {
-            const kb31_t s = step(true, kb31_t::zero());
-            a = k == 0 ? s : a;
-            b = k == 1 ? s : b;
-            c = k == 2 ? s : c;
-            d = k == 3 ? s : d;
-        }
-        return kb31_extension_t(a, b, c, d);
-    }
-
-    SP1_FN uint sample_bits(uint bits) thread {
-        return low_bits(kb31_t::from_monty(*sample()), bits);
-    }
-
-    SP1_FN bool check_witness(uint bits, kb31_t witness) thread {
-        observe(witness);
-        return sample_bits(bits) == 0u;
-    }
+    SP1_CHAL_API_MEMBERS()
 };
 
 using MultiField32ChallengerDevice = MultiField32ChallengerT<device uint*, device ulong*>;
@@ -520,46 +563,9 @@ struct WarpDuplex {
         return kb31_t::from_raw(r);
     }
 
-    SP1_FN void observe(kb31_t v) const thread { step(false, v); }
-
-    SP1_FN kb31_t sample() const thread { return step(true, kb31_t::zero()); }
-
-    SP1_FN void observe_ext(kb31_extension_t v) const thread {
-        // @sp1-loop: 4 iterations around one inlined step(), the same in every lane; the coefficient is selected by comparisons, no private array is indexed or stored
-        for (uint k = 0; k < 4; k++) {
-            step(false, k == 0   ? v.value[0]
-                        : k == 1 ? v.value[1]
-                        : k == 2 ? v.value[2]
-                                 : v.value[3]);
-        }
-    }
-
-    SP1_FN kb31_extension_t sample_ext() const thread {
-        kb31_t a = kb31_t::zero();
-        kb31_t b = kb31_t::zero();
-        kb31_t c = kb31_t::zero();
-        kb31_t d = kb31_t::zero();
-        // @sp1-loop: 4 iterations around one inlined step(), the same in every lane; the results go to four scalars by comparisons, no private array
-        for (uint k = 0; k < 4; k++) {
-            const kb31_t s = step(true, kb31_t::zero());
-            a = k == 0 ? s : a;
-            b = k == 1 ? s : b;
-            c = k == 2 ? s : c;
-            d = k == 3 ? s : d;
-        }
-        return kb31_extension_t(a, b, c, d);
-    }
-
-    // Not in warp_duplex.cuh (no live caller samples bits on the warp path); the same as the
-    // single-thread challenger's, for the transcript tests.
-    SP1_FN uint sample_bits(uint bits) const thread {
-        return low_bits(kb31_t::from_monty(*sample()), bits);
-    }
-
-    SP1_FN bool check_witness(uint bits, kb31_t witness) const thread {
-        observe(witness);
-        return sample_bits(bits) == 0u;
-    }
+    // The shared API (warp_duplex.cuh has observe_ext and sample_ext; sample_bits and
+    // check_witness have no live caller on the warp path and serve the transcript tests).
+    SP1_CHAL_API_MEMBERS(const)
 };
 
 // The sum of `v` over the 32 lanes of the SIMD-group, in every lane (warp_duplex.cuh warpSumExt;
@@ -588,3 +594,5 @@ SP1_FN kb31_extension_t warp_sum_ext(kb31_extension_t v) {
 }
 
 }  // namespace sp1chal
+
+#undef SP1_CHAL_API_MEMBERS
