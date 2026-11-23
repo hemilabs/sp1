@@ -29,6 +29,9 @@ pub mod addr;
 pub mod alloc;
 pub mod budget;
 
+// H1e: residency (queue-level residency set, heap fallback, debug pointer check).
+pub mod residency;
+
 // H1d: status values and the default stream, device info and the remaining runtime functions, the
 // PSO cache with its prewarm and offline archive loader, and the 7 non-getter entry points.
 pub mod entry;

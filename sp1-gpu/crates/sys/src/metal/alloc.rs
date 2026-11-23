@@ -36,9 +36,10 @@
 //! stream layer (H1b) installs its [`StreamOrder`] with [`set_stream_order`]; until then there is
 //! no GPU work to wait for and the default does nothing.
 //!
-//! **Residency.** The residency layer (H1e) installs a [`BufferObserver`], told about every buffer
-//! when it is created and when it is released. Cached blocks stay resident, so membership changes
-//! only on fresh allocations and real releases.
+//! **Residency.** The residency layer (H1e, [`super::residency`]) is the default
+//! [`BufferObserver`], told about every buffer when it is created and when it is released. In its
+//! heap mode, device and pinned buffers come from its heaps. Cached blocks stay resident, so
+//! membership changes only on fresh allocations and real releases.
 //!
 //! # Host memory
 //!
@@ -215,6 +216,9 @@ pub trait BufferObserver: Send + Sync {
     fn created(&self, buffer: &Buffer);
     /// A buffer is about to be released (after every stream is idle).
     fn released(&self, buffer: &Buffer);
+    /// A batch of [`Self::released`] buffers has been dropped (H1e commits its set here, so
+    /// their memory is returned at once).
+    fn release_done(&self) {}
 }
 
 /// Before the stream layer exists there is no GPU work, so there is nothing to wait for.
@@ -227,7 +231,10 @@ impl StreamOrder for NoStreams {
 }
 
 static STREAM_ORDER: RwLock<&'static dyn StreamOrder> = RwLock::new(&NoStreams);
-static OBSERVER: RwLock<Option<&'static dyn BufferObserver>> = RwLock::new(None);
+/// The residency layer (H1e) by default: every buffer must be resident for kernels that reach it
+/// through a pointer in a struct (E2).
+static OBSERVER: RwLock<Option<&'static dyn BufferObserver>> =
+    RwLock::new(Some(&super::residency::RESIDENCY));
 
 /// Installs the stream layer's ordering (H1b).
 pub fn set_stream_order(order: &'static dyn StreamOrder) {
@@ -261,6 +268,9 @@ fn release_buffers(buffers: Vec<Buffer>) {
             o.released(&buffer);
         }
         drop(buffer);
+    }
+    if let Some(o) = observer {
+        o.release_done();
     }
 }
 
@@ -303,6 +313,10 @@ fn owned_buffer(ptr: *mut Object) -> Option<Buffer> {
 fn new_shared_buffer(device: &Device, len: u64) -> Option<Buffer> {
     if injected_failure() {
         return None;
+    }
+    // H1e: the heap fallback takes the allocator's shared buffers from its untracked heaps.
+    if super::residency::mode() == super::residency::Mode::Heap {
+        return super::residency::new_heap_buffer(device, len);
     }
     let obj = device.as_ptr() as *mut Object;
     // SAFETY: a valid device; the selector takes (NSUInteger, MTLResourceOptions) and returns an
