@@ -3070,10 +3070,13 @@ fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
     // bivariate kernels (G = 1); the node-vectorised `_bivariate_vec{2,4,12}` kernels are not
     // ported (PAR4), so any other G would launch an unported kernel. The override is ignored.
     if backend == "metal" && g != 1 {
-        eprintln!(
-            "SP1_GPU_ZEROCHECK_BIV_G={g} ignored: Metal has only the scalar bivariate zerocheck \
-             kernels (docs/metal-port/PLAN.md PAR4)"
-        );
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "SP1_GPU_ZEROCHECK_BIV_G={g} ignored: Metal has only the scalar bivariate \
+                 zerocheck kernels (docs/metal-port/PLAN.md PAR4)"
+            )
+        });
         return default;
     }
     g
@@ -3083,7 +3086,8 @@ fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
 fn bivariate_nodes_per_pass_default(backend: &str) -> u32 {
     match backend {
         // Metal arm (docs/metal-port/PLAN.md H3, I3b): 1, the generic tiered bivariate kernels
-        // (32/64/128). I3b ports `vec4` only if it measures faster on Metal; then this becomes 4.
+        // (32/64/128). I3b did not port `vec4`; whether to port and measure it (and then make this
+        // 4) is handed to I3d/W6 (docs/metal-port/notes/I3b.md, PAR4).
         "metal" => 1,
         _ => 4,
     }

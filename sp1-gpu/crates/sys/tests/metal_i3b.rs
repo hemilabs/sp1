@@ -216,7 +216,18 @@ fn run_univariate(kernel: K, c: &Case, block: usize) -> Vec<EF> {
     let n = 3 * c.dispatch.len();
     let out = Dev::poisoned(n * 16);
     let rpd = c.rest_point_dim;
-    let args = [
+    launch(kernel, dim(n, 1, 1), dim(block, 1, 1), &univariate_args(&d, &rpd, &out), shmem(block));
+    out.download(n)
+}
+
+/// Dynamic threadgroup memory of a launch: one extension element per SIMD-group.
+fn shmem(block: usize) -> usize {
+    (block / 32).max(1) * 16
+}
+
+/// The univariate kernels' arguments, in CUDA's order.
+fn univariate_args(d: &DevCase, rpd: &u32, out: &Dev) -> [*mut c_void; 11] {
+    [
         arg(&d.dispatch.ptr),
         arg(&d.statics.ptr),
         arg(&d.layouts.ptr),
@@ -226,11 +237,25 @@ fn run_univariate(kernel: K, c: &Case, block: usize) -> Vec<EF> {
         arg(&d.lagrange.ptr),
         arg(&d.lambda.ptr),
         arg(&d.gkr.ptr),
-        arg(&rpd),
+        arg(rpd),
         arg(&out.ptr),
-    ];
-    launch(kernel, dim(n, 1, 1), dim(block, 1, 1), &args, (block / 32).max(1) * 16);
-    out.download(n)
+    ]
+}
+
+/// The bivariate kernels' arguments, in CUDA's order.
+fn bivariate_args(d: &DevCase, rpd: &u32, out: &Dev) -> [*mut c_void; 10] {
+    [
+        arg(&d.dispatch.ptr),
+        arg(&d.statics.ptr),
+        arg(&d.layouts.ptr),
+        arg(&d.trace.ptr),
+        arg(&d.pv.ptr),
+        arg(&d.alphas.ptr),
+        arg(&d.lagrange.ptr),
+        arg(&d.lambda.ptr),
+        arg(rpd),
+        arg(&out.ptr),
+    ]
 }
 
 /// `zerocheck_fused_sequential_bivariate_*`: grid (n_tiles), as `evaluate_zerocheck_bivariate`
@@ -240,19 +265,7 @@ fn run_bivariate(kernel: K, c: &Case, block: usize) -> Vec<EF> {
     let n = c.dispatch.len();
     let out = Dev::poisoned(12 * n * 16);
     let rpd = c.rest_point_dim;
-    let args = [
-        arg(&d.dispatch.ptr),
-        arg(&d.statics.ptr),
-        arg(&d.layouts.ptr),
-        arg(&d.trace.ptr),
-        arg(&d.pv.ptr),
-        arg(&d.alphas.ptr),
-        arg(&d.lagrange.ptr),
-        arg(&d.lambda.ptr),
-        arg(&rpd),
-        arg(&out.ptr),
-    ];
-    launch(kernel, dim(n, 1, 1), dim(block, 1, 1), &args, (block / 32).max(1) * 16);
+    launch(kernel, dim(n, 1, 1), dim(block, 1, 1), &bivariate_args(&d, &rpd, &out), shmem(block));
     out.download(12 * n)
 }
 
@@ -423,66 +436,94 @@ fn every_tier_launches_with_the_launchers_block() {
 
 // ---- G-PERF (informational) ---------------------------------------------------------------------
 
-/// Median GPU-inclusive wall time of each interpreter kernel on one fixed case whose chunks use 32
-/// registers, so every tier runs the same bytecode and only the size of the private register file
-/// differs (PLAN row I3b: "stack size per tier recorded"). Ignored: a timing, not a gate; run with
-/// `--ignored --nocapture` on a quiet machine.
+/// Kernel-only time of each interpreter kernel per tier (PLAN row I3b: "stack size per tier
+/// recorded", G-PERF): inputs uploaded once, one untimed launch, then launch + sync timed, median
+/// and minimum of `I3B_TIMING_REPS` (default 21). Each tier runs bytecode that uses 32 registers
+/// (the same work on every tier, so only the private register file's size differs) and bytecode
+/// that uses the whole tier (the register traffic real chips at that tier have; core chips reach
+/// max_reg 94, tier 128). The upload of the case is timed separately. Ignored: a timing, not a
+/// gate; run with `--ignored --nocapture` on a quiet machine.
 #[test]
 #[ignore = "timing (G-PERF, informational)"]
 fn tier_timings() {
-    let mut rng = Rng(0x13b6);
+    let reps: usize =
+        std::env::var("I3B_TIMING_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(21).max(1);
     let chips: &[ChipShape] = &[(40, 4, 1 << 16), (90, 0, 1 << 14), (12, 2, 1 << 12)];
-    let make = |rng: &mut Rng, ext, bivariate| {
-        Case::random(
-            rng,
-            &CaseShape {
-                ext,
-                bivariate,
-                chips,
-                chunks_per_chip: 4,
-                n_instrs: 270,
-                max_reg: 32,
-                tile: if bivariate { 256 } else { 1024 },
-                rest_point_dim: if bivariate { 14 } else { 15 },
-            },
-        )
-    };
-    let time = |f: &dyn Fn() -> Vec<EF>| {
-        let mut t: Vec<f64> = (0..11)
-            .map(|_| {
-                let t0 = std::time::Instant::now();
-                let _ = f();
-                t0.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
+    let stats = |mut t: Vec<f64>| {
         t.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        t[5]
+        (t[t.len() / 2], t[0])
     };
-    for is_ext in [false, true] {
-        let c = make(&mut rng, is_ext, false);
-        let rows: u32 = c.dispatch.iter().map(|d| d.n_rows).sum();
-        for (max_reg, kb, ext) in SEQ_TIERS {
-            let k = if is_ext { ext } else { kb };
-            let ms = time(&|| run_univariate(k, &c, 256));
-            println!(
-                "I3b G-PERF fused_sequential<{}, {max_reg}>: {ms:.2} ms median of 11 ({} rows x 3 \
-                 nodes x 270 instructions, upload and download included; private regs {} B/thread)",
-                if is_ext { "ext" } else { "kb" },
-                rows,
-                usize::from(max_reg) * if is_ext { 16 } else { 4 }
-            );
+    for (bivariate, is_ext) in [(false, false), (false, true), (true, false)] {
+        let tiers: Vec<(u16, K)> = if bivariate {
+            BIV_TIERS.to_vec()
+        } else {
+            SEQ_TIERS.iter().map(|&(m, kb, ext)| (m, if is_ext { ext } else { kb })).collect()
+        };
+        for (tier, kernel) in tiers {
+            let used_regs: &[u16] = if tier == 32 { &[32] } else { &[32, tier] };
+            for &used in used_regs {
+                let mut rng = Rng(0x13b6 ^ u64::from(used));
+                let c = Case::random(
+                    &mut rng,
+                    &CaseShape {
+                        ext: is_ext,
+                        bivariate,
+                        chips,
+                        chunks_per_chip: 4,
+                        n_instrs: 270,
+                        max_reg: used,
+                        tile: if bivariate { 256 } else { 1024 },
+                        rest_point_dim: if bivariate { 14 } else { 15 },
+                    },
+                );
+                let (upload_ms, _) = stats(
+                    (0..5)
+                        .map(|_| {
+                            let t0 = std::time::Instant::now();
+                            let d = upload_case(&c);
+                            sync();
+                            let ms = t0.elapsed().as_secs_f64() * 1e3;
+                            drop(d);
+                            ms
+                        })
+                        .collect(),
+                );
+                let d = upload_case(&c);
+                let n = if bivariate { c.dispatch.len() } else { 3 * c.dispatch.len() };
+                let out = Dev::poisoned(if bivariate { 12 * n * 16 } else { n * 16 });
+                let rpd = c.rest_point_dim;
+                let uni = univariate_args(&d, &rpd, &out);
+                let biv = bivariate_args(&d, &rpd, &out);
+                let args: &[*mut c_void] = if bivariate { &biv } else { &uni };
+                launch(kernel, dim(n, 1, 1), dim(256, 1, 1), args, shmem(256));
+                sync();
+                let (median, min) = stats(
+                    (0..reps)
+                        .map(|_| {
+                            let t0 = std::time::Instant::now();
+                            launch(kernel, dim(n, 1, 1), dim(256, 1, 1), args, shmem(256));
+                            sync();
+                            t0.elapsed().as_secs_f64() * 1e3
+                        })
+                        .collect(),
+                );
+                let rows: u32 = c.dispatch.iter().map(|d| d.n_rows).sum();
+                let (name, unit, nodes) = if bivariate {
+                    ("fused_sequential_bivariate<kb", "quads", 12)
+                } else if is_ext {
+                    ("fused_sequential<ext", "rows", 3)
+                } else {
+                    ("fused_sequential<kb", "rows", 3)
+                };
+                let elem = if is_ext { 16 } else { 4 };
+                println!(
+                    "I3b G-PERF {name}, {tier}> regs used {used}: kernel {median:.2} ms median \
+                     (min {min:.2}) of {reps}, upload_case {upload_ms:.2} ms ({rows} {unit} x \
+                     {nodes} nodes x 270 instructions; private regs {} B/thread)",
+                    usize::from(tier) * elem
+                );
+            }
         }
-    }
-    let c = make(&mut rng, false, true);
-    let quads: u32 = c.dispatch.iter().map(|d| d.n_rows).sum();
-    for (max_reg, k) in BIV_TIERS {
-        let ms = time(&|| run_bivariate(k, &c, 256));
-        println!(
-            "I3b G-PERF fused_sequential_bivariate<kb, {max_reg}>: {ms:.2} ms median of 11 ({quads} \
-             quads x 12 nodes x 270 instructions, upload and download included; private regs {} \
-             B/thread)",
-            usize::from(max_reg) * 4
-        );
     }
 }
 
