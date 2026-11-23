@@ -56,6 +56,14 @@
 //!   wait for a failed one stay blocked on the GPU, and never run on inputs that were not
 //!   produced.
 //!
+//! - **Allocator and residency wiring.** Before the first stream exists, the layer installs
+//!   [`AllocOrder`] as the allocator's `StreamOrder` (H1a): a block freed on one stream and taken
+//!   on another makes the taker wait for the freer's work so far, a synchronous allocation of
+//!   such a block and every real release wait for the GPU, and `cuda_stream_destroy` waits for
+//!   the stream's GPU work and then calls `alloc::forget_stream`. It also registers the residency
+//!   layer's queue and commit hooks (H1e), so every stream's queue carries the residency set and
+//!   its changes are committed before a command buffer is.
+//!
 //! [`Stream::encode_compute`] and [`Stream::encode_blit`] are the entry points for launches and
 //! copies (H1c); [`add_queue_hook`] and [`add_commit_hook`] let the residency layer (H1e) attach
 //! its set to every queue and commit it before a command buffer is committed.
@@ -77,12 +85,89 @@ use metal::{
     MTLCommandBufferStatus, MTLDispatchType, SharedEvent, SharedEventRef,
 };
 
-use super::status;
+use super::alloc::{self, StreamKey};
+use super::{residency, status};
 use crate::runtime::{CudaRustError, CudaStreamHandle};
 
-/// The Metal device every stream, buffer and pipeline of this process uses.
+/// The Metal device every stream, buffer and pipeline of this process uses: the process's one
+/// device singleton, [`super::info::device`] (whose first call also starts the PSO prewarm).
+/// Streams cannot exist without a device, so this panics when there is none.
 pub fn device() -> &'static Device {
     super::info::device().expect("sp1-gpu (Metal): no Metal device")
+}
+
+/// Wires the stream layer into the allocator (H1a) and the residency layer (H1e), once, before
+/// the first stream exists: the allocator's [`alloc::StreamOrder`] is [`ALLOC_ORDER`], and every
+/// queue gets the residency set ([`residency::attach_queue`]) and every commit commits its
+/// changes first ([`residency::before_commit`]).
+fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        alloc::set_stream_order(&ALLOC_ORDER);
+        add_queue_hook(residency::attach_queue);
+        add_commit_hook(residency::before_commit);
+    });
+}
+
+/// The stream layer's [`alloc::StreamOrder`], which [`start`] installs.
+///
+/// A [`StreamKey`] is a handle's pointer value (null: the default stream), which [`find_stream`]
+/// resolves among the live streams. A key with no live stream has nothing left to order: a
+/// stream's work is waited for before `cuda_stream_destroy` calls [`alloc::forget_stream`], and
+/// the default stream has no work before it is first used.
+///
+/// The waits here are for **GPU work only**, not for host callbacks: what the allocator needs is
+/// that no command buffer can still touch a block. (Work committed after a pending host callback
+/// waits for that callback on the GPU, so waiting for it still waits for the callback; see the
+/// rule for callers that hold locks in the module documentation.) After a device error the waits
+/// return early, as every other wait does; the GPU may then never reach the work they waited for,
+/// and the process's GPU state is poisoned (as a CUDA context after a fault).
+pub struct AllocOrder;
+
+/// See [`AllocOrder`].
+pub static ALLOC_ORDER: AllocOrder = AllocOrder;
+
+impl alloc::StreamOrder for AllocOrder {
+    fn order_after(&self, waiter: StreamKey, signaler: StreamKey) {
+        // The signaler has no live stream: nothing of it is left to wait for.
+        let Some(signaler) = find_stream(signaler) else { return };
+        // The default stream may not exist yet when it takes a block; it will enqueue on it.
+        let waiter = if waiter == 0 {
+            Some(Arc::clone(Stream::default_stream()))
+        } else {
+            find_stream(waiter)
+        };
+        // A non-null key with no live stream is one nobody enqueues on any more.
+        let Some(waiter) = waiter else { return };
+        // As SYCL's `take_cached_block` with an event: record the freeing stream's position and
+        // make the taking stream wait for it. Nothing is encoded when that work is done already.
+        if let Ok(mark) = signaler.record(false) {
+            let _ = waiter.wait_for_event(&signaler, mark.value);
+        }
+    }
+
+    fn synchronize(&self, stream: StreamKey) {
+        if let Some(stream) = find_stream(stream) {
+            let _ = stream.drain_gpu();
+        }
+    }
+
+    fn synchronize_all(&self) {
+        let _ = drain_all_gpu();
+    }
+}
+
+/// The live stream whose handle is `key` (null: the default stream, once it exists).
+pub fn find_stream(key: StreamKey) -> Option<Arc<Stream>> {
+    if key == 0 {
+        return DEFAULT.get().cloned();
+    }
+    STREAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|s| s.as_ptr() as StreamKey == key)
+        .and_then(Weak::upgrade)
 }
 
 /// How a stream is built. [`StreamConfig::default`] is what `cuda_stream_create` uses; the
@@ -357,6 +442,8 @@ pub struct Mark {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static STREAMS: Mutex<Vec<Weak<Stream>>> = Mutex::new(Vec::new());
+/// The default stream, created on first use.
+static DEFAULT: OnceLock<Arc<Stream>> = OnceLock::new();
 
 fn live_streams() -> Vec<Arc<Stream>> {
     STREAMS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect()
@@ -365,6 +452,8 @@ fn live_streams() -> Vec<Arc<Stream>> {
 impl Stream {
     /// A new stream.
     pub fn new(config: StreamConfig) -> Arc<Self> {
+        // Before the hook list is read below: `start` adds hooks.
+        start();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // Held until the stream is registered: see `add_queue_hook`.
         let hooks = QUEUE_HOOKS.read().unwrap_or_else(|e| e.into_inner());
@@ -410,7 +499,6 @@ impl Stream {
 
     /// The process's default stream (`DEFAULT_STREAM`, a null handle on CUDA too).
     pub fn default_stream() -> &'static Arc<Self> {
-        static DEFAULT: OnceLock<Arc<Stream>> = OnceLock::new();
         DEFAULT.get_or_init(|| Self::new(StreamConfig::default()))
     }
 
@@ -472,6 +560,7 @@ impl Stream {
     /// stream are in flight, open or being created; the wait for that is made without the lock.
     fn lock_open(&self) -> Result<MutexGuard<'_, State>, CudaRustError> {
         let mut spare: Option<CommandBuffer> = None;
+        let mut creator_waits = 0u32;
         loop {
             let mut st = self.lock();
             if let Some(e) = self.error_locked(&st) {
@@ -500,8 +589,20 @@ impl Stream {
                 drop(st);
                 match oldest {
                     Some((value, cb)) => self.wait_without_lock(value, Some(&cb)),
-                    // Only command buffers other threads are creating: one is installed soon.
-                    None => std::thread::yield_now(),
+                    // Nothing in flight, and the whole budget is command buffers that other
+                    // threads are creating (only with 48 or more threads opening work on this
+                    // stream at once). Each of them is installed, or released, as soon as its
+                    // `commandBuffer` returns, which never blocks below the budget. So this wait
+                    // is short and bounded; it backs off from yielding to a sleep so that a
+                    // stalled creator does not cost a core (`budget_held_by_creators_waits`).
+                    None => {
+                        creator_waits += 1;
+                        if creator_waits <= 64 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_micros(50));
+                        }
+                    }
                 }
                 continue;
             }
@@ -753,6 +854,29 @@ impl Stream {
         self.fail_next.store(FAIL_AFTER_SIGNALS, Ordering::Release);
     }
 
+    /// The command buffers of this stream that may hold one of its queue's slots right now: in
+    /// flight (not yet seen complete), open, or being created (for tests of the budget).
+    #[doc(hidden)]
+    pub fn slots_held(&self) -> usize {
+        let mut st = self.lock();
+        self.retire_locked(&mut st);
+        st.in_flight.len() + st.creating + usize::from(st.open.is_some())
+    }
+
+    /// Counts `n` command buffers as being created, as `n` threads inside `commandBuffer` would
+    /// be, until [`Stream::release_creation_slots`] (for the test of the wait in `lock_open`
+    /// when the whole budget is held by creators).
+    #[doc(hidden)]
+    pub fn hold_creation_slots(&self, n: usize) {
+        self.lock().creating += n;
+    }
+
+    /// Undoes [`Stream::hold_creation_slots`].
+    #[doc(hidden)]
+    pub fn release_creation_slots(&self, n: usize) {
+        self.lock().creating -= n;
+    }
+
     /// Blocks until the timeline reaches `value`, or a command buffer of any stream fails.
     pub fn wait_value(&self, value: u64) -> Result<(), CudaRustError> {
         loop {
@@ -821,6 +945,20 @@ impl Stream {
         }
         self.poll_dependencies();
         self.sticky()
+    }
+
+    /// Commits the open work and waits until the GPU has finished all work submitted so far
+    /// (not for host callbacks that no later work waits for), or until a command buffer of any
+    /// stream fails. The allocator's wait ([`AllocOrder`]) and `cuda_stream_destroy`'s.
+    pub fn drain_gpu(&self) -> Result<(), CudaRustError> {
+        let value = {
+            let mut st = self.lock();
+            if let Some(e) = self.error_locked(&st) {
+                return Err(e);
+            }
+            self.flush_locked(&mut st, false).0
+        };
+        self.wait_value(value)
     }
 
     /// Records the position of the stream for an event (`cuda_event_record`): commits the open
@@ -936,8 +1074,15 @@ impl Stream {
         sender
     }
 
-    /// `cuda_stream_destroy`: commits the open work and releases the stream. As on CUDA, work
-    /// and callbacks already submitted still run; the callback thread exits after the last one.
+    /// `cuda_stream_destroy`: commits the open work, waits until the GPU has finished it, tells
+    /// the allocator to forget the stream ([`alloc::forget_stream`], so blocks freed on it are
+    /// reused without waiting for it, and its key can be reused by a later stream), and releases
+    /// the stream. Host callbacks already launched still run, on the callback thread, which exits
+    /// after the last one; destroy does not wait for callbacks that no later work waits for.
+    ///
+    /// CUDA's `cudaStreamDestroy` returns at once and lets the work finish; this one waits for
+    /// the GPU, because the allocator's cached blocks name the stream by its handle (the H1b note,
+    /// PARITY row "Stream destroy").
     pub fn destroy(self: Arc<Self>) -> Result<(), CudaRustError> {
         let result = {
             let mut st = self.lock();
@@ -946,12 +1091,13 @@ impl Stream {
                     self.discard_open_locked(&mut st);
                     Err(e)
                 }
-                None => {
-                    self.flush_locked(&mut st, false);
-                    Ok(())
-                }
+                None => Ok(self.flush_locked(&mut st, false).0),
             }
         };
+        let result = result.and_then(|value| self.wait_value(value));
+        // After an error too: the stream is gone either way, and the process's GPU state is
+        // poisoned (see `AllocOrder`).
+        alloc::forget_stream(Arc::as_ptr(&self) as StreamKey);
         self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).take();
         result
     }
@@ -990,7 +1136,28 @@ pub fn synchronize_all() -> Result<(), CudaRustError> {
             first = result;
         }
     }
-    // Work of dropped streams: wait until it is done, or a failure makes waiting pointless.
+    // Work of dropped streams.
+    let orphans = wait_for_orphans();
+    first.and(orphans)
+}
+
+/// [`Stream::drain_gpu`] for every live stream, then waits for the work of dropped streams (the
+/// allocator's `synchronize_all`). Returns the first error.
+pub fn drain_all_gpu() -> Result<(), CudaRustError> {
+    let mut first = Ok(());
+    for stream in live_streams() {
+        let result = stream.drain_gpu();
+        if first.is_ok() {
+            first = result;
+        }
+    }
+    let orphans = wait_for_orphans();
+    first.and(orphans)
+}
+
+/// Waits until the work of dropped streams is done, or a failure makes waiting pointless;
+/// returns the device error, if any.
+fn wait_for_orphans() -> Result<(), CudaRustError> {
     loop {
         poll_orphans();
         let idle = ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -999,10 +1166,7 @@ pub fn synchronize_all() -> Result<(), CudaRustError> {
         }
         std::thread::sleep(Duration::from_micros(200));
     }
-    match (first, device_error()) {
-        (Ok(()), Some(e)) => Err(e),
-        (first, _) => first,
-    }
+    device_error().map_or(Ok(()), Err)
 }
 
 /// `waitUntilSignaledValue:timeoutMS:` (macOS 12; metal-rs 0.29 has no binding).

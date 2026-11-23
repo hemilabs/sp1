@@ -4,28 +4,32 @@
 //! `#[ignore]` tests `measure_stream_patterns` and `measure_command_buffer_boundaries` take the
 //! H1b note's measurements; run them with `--ignored --nocapture --test-threads=1` on a quiet
 //! machine. Failures are sticky for the whole process, so the tests that inject them live in
-//! `metal_stream_fault.rs`.
+//! `metal_stream_fault.rs`. The tests at the end check the stream layer's wiring into the
+//! allocator (cross-stream pool reuse) and the residency layer.
 #![cfg(all(target_os = "macos", metal_backend))]
 
 mod metal_stream_common;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use metal::Buffer;
+use metal::{Buffer, ComputePipelineState, MTLSize};
 use metal_stream_common::*;
+use sp1_gpu_sys::metal::alloc::{self, StreamKey, StreamOrder};
 use sp1_gpu_sys::metal::event::Event;
+use sp1_gpu_sys::metal::residency;
 use sp1_gpu_sys::metal::status::{self, NOT_READY, SUCCESS};
 use sp1_gpu_sys::metal::stream::{
-    into_handle, stream_from_handle, Stream, StreamConfig, MAX_IN_FLIGHT,
+    find_stream, into_handle, stream_from_handle, Stream, StreamConfig, ALLOC_ORDER, MAX_IN_FLIGHT,
 };
 use sp1_gpu_sys::runtime::{
     cuda_event_create, cuda_event_create_timing, cuda_event_destroy, cuda_event_elapsed_time,
-    cuda_event_query, cuda_event_record, cuda_event_synchronize, cuda_launch_host_function,
-    cuda_stream_create, cuda_stream_destroy, cuda_stream_query, cuda_stream_synchronize,
-    cuda_stream_wait_event, CudaEventHandle, CudaRustError, CudaStreamHandle,
+    cuda_event_query, cuda_event_record, cuda_event_synchronize, cuda_free, cuda_free_async,
+    cuda_launch_host_function, cuda_malloc, cuda_malloc_async, cuda_stream_create,
+    cuda_stream_destroy, cuda_stream_query, cuda_stream_synchronize, cuda_stream_wait_event,
+    CudaEventHandle, CudaRustError, CudaStreamHandle,
 };
 
 const N: u32 = 1 << 16;
@@ -573,8 +577,17 @@ fn racing_threads_stay_within_the_command_buffer_budget() {
             })
         })
         .collect();
-    // Let the racers reach the budget (at most 256 records, so it is reached).
-    std::thread::sleep(Duration::from_millis(300));
+    // Let the racers reach the budget (at most 256 records, so it is reached), and check that
+    // they did, so that the probe below tests the budget and not an idle queue.
+    let reached = wait_until(Duration::from_secs(20), || s.slots_held() == MAX_IN_FLIGHT);
+    if !reached {
+        drop(guard);
+        racers.into_iter().for_each(|r| r.join().unwrap());
+        panic!("the racers did not reach the budget: {} slots held", s.slots_held());
+    }
+    // Held at the budget while the racers keep trying.
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(s.slots_held(), MAX_IN_FLIGHT);
     let queue = s.queue().to_owned();
     let free = 64 - MAX_IN_FLIGHT;
     let probe = std::thread::spawn(move || {
@@ -594,6 +607,27 @@ fn racing_threads_stay_within_the_command_buffer_budget() {
     drop(raw);
     s.synchronize().must();
     assert!(!blocked, "the stream held more than {MAX_IN_FLIGHT} of its queue's 64 slots");
+}
+
+/// With nothing in flight and the whole budget held by command buffers other threads are
+/// creating, `lock_open` waits (yielding, then sleeping) until one of them is done, and then
+/// opens its own (review: the busy-wait path had no test).
+#[test]
+fn budget_held_by_creators_waits() {
+    let s = Stream::new(config());
+    s.hold_creation_slots(MAX_IN_FLIGHT);
+    let opener = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.encode_blit(|_| ()).must())
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!opener.is_finished(), "opened a command buffer over the budget");
+    s.release_creation_slots(1);
+    opener.join().unwrap();
+    assert_eq!(s.slots_held(), MAX_IN_FLIGHT);
+    s.release_creation_slots(MAX_IN_FLIGHT - 1);
+    s.synchronize().must();
+    assert_eq!(s.slots_held(), 0);
 }
 
 static DESTROY_RAN: AtomicU32 = AtomicU32::new(0);
@@ -1110,4 +1144,267 @@ fn probe_command_buffer_limit() {
     eprintln!("64 created, not committed: 65th blocks = {blocked} (unblocked by releasing them)");
     let blocked = creation_blocks(&q, || ());
     eprintln!("after releasing 64 uncommitted ones: 65th blocks = {blocked}");
+}
+
+// ---- the allocator's stream order (H1b with H1a and H1e) -----------------------------------
+//
+// PLAN errata E-W1-1/E-W1-3 and the W1 gate's HAL bullet "pool reuse across streams". The
+// kernels below reach allocator blocks only through their device pointers, with no
+// `useResource`: in set mode they work only because the stream layer attached the residency set
+// to the stream's queue, and in heap mode because the launcher calls `residency::use_resident`
+// (H1c's contract). The allocator is process-wide, so these tests take a lock; the other tests
+// of this file do not use it.
+
+/// Slow dispatches the freeing stream still has queued when the block is reused.
+const SLOW: u32 = 30;
+
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+
+fn alloc_lock() -> MutexGuard<'static, ()> {
+    let guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    alloc::release_cached();
+    guard
+}
+
+fn malloc_async(stream: CudaStreamHandle) -> u64 {
+    let mut p: *mut c_void = std::ptr::null_mut();
+    ok(unsafe { cuda_malloc_async(&mut p, N as usize * 4, stream) });
+    p as u64
+}
+
+/// The CPU view of the live device block at `gpu` (shared storage).
+fn host_view(gpu: u64) -> &'static [u32] {
+    let r = sp1_gpu_sys::metal::addr::resolve_device(gpu).expect("a live allocator block");
+    // SAFETY: a shared block of at least N u32 that the allocator keeps (cached or live) for the
+    // rest of the test; read only while no GPU work on it is pending.
+    unsafe { std::slice::from_raw_parts(r.cpu() as *const u32, N as usize) }
+}
+
+/// One dispatch writing `tag` to `a[0..N]` after `iters` rounds, reaching `a` by address only.
+fn write(stream: &Stream, pso: &ComputePipelineState, a: u64, iters: u32, tag: u32) {
+    let p = Params { a, b: 0, n: N, iters, tag, never: 0 };
+    stream
+        .encode_compute(|pass| {
+            let enc = pass.encoder;
+            // Heap mode declares the heaps; set mode declares nothing (H1e).
+            residency::use_resident(enc);
+            enc.set_compute_pipeline_state(pso);
+            enc.set_bytes(
+                0,
+                std::mem::size_of::<Params>() as u64,
+                &p as *const Params as *const c_void,
+            );
+            let tg = 256u64;
+            enc.dispatch_thread_groups(
+                MTLSize::new((N as u64).div_ceil(tg), 1, 1),
+                MTLSize::new(tg, 1, 1),
+            );
+            *pass.dispatches += 1;
+        })
+        .must();
+}
+
+fn wrong(gpu: u64, want: u32) -> usize {
+    host_view(gpu).iter().filter(|&&v| v != want).count()
+}
+
+/// A block freed on A while A's slow writes to it are still queued, taken on B, written by B:
+/// returns the block was reused, and the entries that do not hold B's value once both streams
+/// are idle (A's late writes, if B was not ordered after A).
+fn reuse_across_streams(round: u32) -> (bool, usize) {
+    let (a, b) = (new_stream(), new_stream());
+    let (sa, sb) = unsafe { (stream_from_handle(a), stream_from_handle(b)) };
+    let k = kernels();
+    let p = malloc_async(a);
+    for _ in 0..SLOW {
+        write(&sa, &k.slow_write, p, ITERS, 1000 + round);
+    }
+    ok(unsafe { cuda_free_async(p as *mut c_void, a) });
+    sa.flush().must();
+    let q = malloc_async(b);
+    write(&sb, &k.slow_write, q, 0, 2000 + round);
+    ok(unsafe { cuda_stream_synchronize(b) });
+    ok(unsafe { cuda_stream_synchronize(a) });
+    let bad = wrong(q, 2000 + round);
+    ok(unsafe { cuda_free_async(q as *mut c_void, b) });
+    drop((sa, sb));
+    ok(unsafe { cuda_stream_destroy(a) });
+    ok(unsafe { cuda_stream_destroy(b) });
+    (p == q, bad)
+}
+
+/// The allocator's order that does nothing (the default before H1b was wired in).
+struct NoOrder;
+
+impl StreamOrder for NoOrder {
+    fn order_after(&self, _: StreamKey, _: StreamKey) {}
+    fn synchronize(&self, _: StreamKey) {}
+    fn synchronize_all(&self) {}
+}
+
+static NO_ORDER: NoOrder = NoOrder;
+
+/// The W1 gate's missing HAL test: pool reuse across streams is ordered. With the stream layer's
+/// order (installed when the first stream is created), B's write always lands after A's queued
+/// writes. The control repeats it with an order that does nothing, which shows the test can
+/// fail (A's late writes overwrite B's); it is printed, not asserted.
+#[test]
+fn pool_reuse_across_streams_is_ordered() {
+    let _g = alloc_lock();
+    const ROUNDS: u32 = 5;
+    let mut ordered = 0;
+    for r in 0..ROUNDS {
+        let (reused, bad) = reuse_across_streams(r);
+        assert!(reused, "round {r}: B did not take the block A freed");
+        ordered += bad;
+    }
+    alloc::set_stream_order(&NO_ORDER);
+    let mut unordered = 0;
+    let mut reused_unordered = 0;
+    for r in 0..ROUNDS {
+        let (reused, bad) = reuse_across_streams(100 + r);
+        reused_unordered += reused as u32;
+        unordered += bad;
+    }
+    alloc::set_stream_order(&ALLOC_ORDER);
+    eprintln!(
+        "pool reuse across streams ({ROUNDS} rounds x {N}): {ordered} wrong with the stream \
+         order, {unordered} wrong without it (control; {reused_unordered}/{ROUNDS} reused)"
+    );
+    assert_eq!(ordered, 0, "B's writes were overtaken by A's after a cross-stream reuse");
+}
+
+/// A synchronous `cuda_malloc` that takes a block freed on a busy stream returns only once that
+/// stream's work is done (`StreamOrder::synchronize`), so the CPU may use the block at once.
+#[test]
+fn sync_malloc_waits_for_the_freeing_stream() {
+    let _g = alloc_lock();
+    let a = new_stream();
+    let sa = unsafe { stream_from_handle(a) };
+    let p = malloc_async(a);
+    for _ in 0..SLOW {
+        write(&sa, &kernels().slow_write, p, ITERS, 7);
+    }
+    ok(unsafe { cuda_free_async(p as *mut c_void, a) });
+    let pending = sa.flush().must();
+    let mut q: *mut c_void = std::ptr::null_mut();
+    ok(unsafe { cuda_malloc(&mut q, N as usize * 4) });
+    assert_eq!(q as u64, p, "cuda_malloc did not take the cached block");
+    assert!(sa.completed_value() >= pending, "cuda_malloc returned before the freeing stream");
+    assert_eq!(wrong(p, 7), 0);
+    ok(unsafe { cuda_free(q) });
+    drop(sa);
+    ok(unsafe { cuda_stream_destroy(a) });
+}
+
+/// A real release (here `release_cached`) waits for every stream first
+/// (`StreamOrder::synchronize_all`), so no queued command buffer can reach a released buffer.
+#[test]
+fn release_waits_for_every_stream() {
+    let _g = alloc_lock();
+    let (a, b) = (new_stream(), new_stream());
+    let (sa, sb) = unsafe { (stream_from_handle(a), stream_from_handle(b)) };
+    let (p, q) = (malloc_async(a), malloc_async(b));
+    for _ in 0..SLOW / 2 {
+        write(&sa, &kernels().slow_write, p, ITERS, 1);
+        write(&sb, &kernels().slow_write, q, ITERS, 2);
+    }
+    ok(unsafe { cuda_free_async(p as *mut c_void, a) });
+    ok(unsafe { cuda_free_async(q as *mut c_void, b) });
+    let (va, vb) = (sa.flush().must(), sb.flush().must());
+    assert!(sa.completed_value() < va || sb.completed_value() < vb, "the work finished too soon");
+    assert!(alloc::release_cached() >= 2 * N as u64 * 4);
+    assert!(sa.completed_value() >= va && sb.completed_value() >= vb, "released before idle");
+    drop((sa, sb));
+    ok(unsafe { cuda_stream_destroy(a) });
+    ok(unsafe { cuda_stream_destroy(b) });
+}
+
+/// `cuda_stream_destroy` waits for the stream's GPU work and then forgets the stream in the
+/// allocator, so its blocks are reused without a wait, and its handle no longer names a stream.
+#[test]
+fn destroy_waits_and_forgets_the_stream() {
+    let _g = alloc_lock();
+    let a = new_stream();
+    let sa = unsafe { stream_from_handle(a) };
+    let p = malloc_async(a);
+    let view = host_view(p);
+    for _ in 0..SLOW {
+        write(&sa, &kernels().slow_write, p, ITERS, 9);
+    }
+    ok(unsafe { cuda_free_async(p as *mut c_void, a) });
+    let pending = sa.flush().must();
+    let key = a.0 as StreamKey;
+    assert!(find_stream(key).is_some());
+    let weak = Arc::downgrade(&sa);
+    drop(sa);
+    ok(unsafe { cuda_stream_destroy(a) });
+    // Destroy waited for the GPU: the block (cached, not released) holds A's last write.
+    assert_eq!(view.iter().filter(|&&v| v != 9).count(), 0);
+    assert!(weak.upgrade().is_none_or(|s| s.completed_value() >= pending));
+    assert!(find_stream(key).is_none(), "a destroyed stream is still found by its key");
+    let b = new_stream();
+    assert_eq!(malloc_async(b), p, "the block freed on the destroyed stream was not reused");
+    ok(unsafe { cuda_free_async(p as *mut c_void, b) });
+    ok(unsafe { cuda_stream_destroy(b) });
+}
+
+/// The default stream is key 0, and it is found once it exists.
+#[test]
+fn default_stream_is_key_zero() {
+    let _g = alloc_lock();
+    let d = Stream::default_stream();
+    let found = find_stream(0).expect("the default stream");
+    assert!(Arc::ptr_eq(d, &found));
+}
+
+/// The stream layer wires in the residency layer (H1e hand-off 1): in set mode every new
+/// stream's queue gets the set, and a command buffer committed after a fresh allocation commits
+/// the set's change first.
+#[test]
+fn streams_attach_and_commit_the_residency_set() {
+    let _g = alloc_lock();
+    if residency::mode() != residency::Mode::Set {
+        eprintln!("heap mode: nothing to attach");
+        return;
+    }
+    let before = residency::stats().queues;
+    let s = new_stream();
+    assert!(residency::stats().queues > before, "the new stream's queue has no residency set");
+    let p = malloc_async(s);
+    assert!(residency::has_uncommitted_changes(), "a fresh block should change the set");
+    let stream = unsafe { stream_from_handle(s) };
+    write(&stream, &kernels().slow_write, p, 0, 5);
+    stream.flush().must();
+    assert!(!residency::has_uncommitted_changes(), "the commit hook did not commit the set");
+    ok(unsafe { cuda_stream_synchronize(s) });
+    assert_eq!(wrong(p, 5), 0);
+    ok(unsafe { cuda_free_async(p as *mut c_void, s) });
+    drop(stream);
+    ok(unsafe { cuda_stream_destroy(s) });
+}
+
+/// A block freed on a busy stream and taken on the default stream (key 0) before the default
+/// stream has been used: the wait is still encoded, on the default stream it creates.
+#[test]
+fn reuse_on_the_default_stream_is_ordered() {
+    let _g = alloc_lock();
+    let a = new_stream();
+    let sa = unsafe { stream_from_handle(a) };
+    let p = malloc_async(a);
+    for _ in 0..SLOW {
+        write(&sa, &kernels().slow_write, p, ITERS, 11);
+    }
+    ok(unsafe { cuda_free_async(p as *mut c_void, a) });
+    sa.flush().must();
+    let q = malloc_async(CudaStreamHandle(std::ptr::null_mut()));
+    assert_eq!(q, p, "the default stream did not take the block");
+    let d = Stream::default_stream();
+    write(d, &kernels().slow_write, q, 0, 12);
+    d.synchronize().must();
+    sa.synchronize().must();
+    assert_eq!(wrong(q, 12), 0, "the default stream's write was overtaken");
+    ok(unsafe { cuda_free_async(q as *mut c_void, CudaStreamHandle(std::ptr::null_mut())) });
+    drop(sa);
+    ok(unsafe { cuda_stream_destroy(a) });
 }
