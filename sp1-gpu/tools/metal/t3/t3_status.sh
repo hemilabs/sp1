@@ -100,12 +100,13 @@ logs="$out"
 run_args="${only:+ --only $only}"
 fi
 
+case "$commit" in *+dirty) commit_note=" (+dirty: built with uncommitted changes)" ;; esac
 mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 machine="$(sysctl -n machdep.cpu.brand_string), $mem_gb GB, macOS $(sw_vers -productVersion)"
 python3 "$here/t3_status.py" report "${results_args[@]}" \
   --table "$repo/crates/sys/src/metal/kernels/table.rs" --md "$md" \
   --meta "date=$(date -u +%F)" \
-  --meta "commit=$commit (a +dirty suffix: built with uncommitted changes)" \
+  --meta "commit=$commit${commit_note:-}" \
   --meta "machine=$machine" \
   --meta "command=sp1-gpu/tools/metal/t3/t3_status.sh$run_args (cargo test --release, one process per test, timeout $timeout s; logs in $logs)" \
   --meta "budget=gpu-run --light (SP1 reads RISC0_METAL_MAX_WORKING_SET_BYTES: 2 GiB); over-budget tests rerun under exclusive gpu-run (16 GiB)" \
