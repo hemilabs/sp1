@@ -246,7 +246,8 @@ It also holds the ignored probes `probe_real_gpu_faults` and `probe_long_gpu_wai
 | Cross-stream events | `cudaEventRecord`/`cudaStreamWaitEvent` | record commits; `encodeWaitForEvent(order event)` on the waiter | none (equivalent) |
 | Host functions | `cudaLaunchHostFunc` (driver thread; blocks the stream) | per-stream callback thread on `waitUntilSignaledValue`; host gate event blocks the stream | none for semantics (mechanism differs from PLAN §3.1's listener, see the note). **Limit: a callback must return within ~5 s** (GPU watchdog on the gate wait); SP1's callbacks are wakers. |
 | Event timing | `cudaEventElapsedTime` (~0.5 µs resolution) | `GPUEndTime` difference of the record command buffers | none (profiling only) |
-| Error stickiness | context-wide sticky error after a device fault | process-wide sticky error (`device_error`) after any command-buffer failure; waiters stay blocked on the GPU, host waits return the error | none (equivalent) |
+| Error stickiness | context-wide sticky error after a device fault | process-wide sticky error (`device_error`) after any command-buffer failure; waiters stay blocked on the GPU, host waits return the error. A `query` alone (stream or event) reports a dependency's failure on its `NOT_READY` path within one 20 ms poll slice (fix round 2); before that it would have reported `NOT_READY` forever. | none (equivalent; detection latency up to ~20 ms) |
+| Enqueue far ahead | launches block when the launch queue is full; `cudaStreamQuery` never waits for another thread's enqueue | a stream keeps at most 48 command buffers in flight (Metal blocks at 64 per queue) and waits for the oldest **without its lock**; `commandBuffer` is called without the lock. `query`, `poll` and event queries never wait for a blocked enqueuer | none (equivalent) |
 | Out-of-bounds device writes | usually `cudaErrorIllegalAddress` (sticky) | silent, and the write lands in other live allocations, also under shader validation | **parity item for H1c (fault word / bounds checks)** |
 | `SP1_METAL_STREAM_QUEUES` | — | Metal-only measurement knob, default `per-stream` | none |
 
@@ -262,6 +263,33 @@ It also holds the ignored probes `probe_real_gpu_faults` and `probe_long_gpu_wai
 | 144 µs per command-buffer boundary from shared-event waits (major) | Intra-stream and cross-stream GPU waits use a per-stream `MTLEvent` (order). The timeline stays for the CPU and the host gate stays a shared event. Measured 15.3 µs per boundary (the same as no order) and 39 µs per H2D iteration (was ~280). The reviewer's alternative, fences across command buffers, was not used. By reasoning, not measurement: a command buffer without encoders (a record, a timing event) would not be ordered by a fence, and its timeline signal could then overtake the previous command buffer's. |
 | One callback thread per stream: up to 128 mostly idle threads (minor) | Threads exit after 1 s idle and are spawned again on demand. |
 | **Found in this round:** deadlock when a stream enqueues more than 64 command buffers ahead of its callbacks | A Metal queue allows 64 uncompleted command buffers. The enqueuing thread blocks in `commandBuffer` while it holds the stream lock, and round 0's callback thread needed that lock in `wait_value`, so the gate was never signaled. The GPU watchdog failed the gated command buffer after 5 s. Round 0 had the bug too: its slow command-buffer boundaries kept the enqueuer from getting that far ahead. The reviewer's probe `g` hit it after the speed-up. Fix: the callback thread waits with `wait_for_callback` (atomics and `try_lock` only). Test `enqueue_far_ahead_of_callbacks_does_not_deadlock`; mutation M5. |
+
+## Fix round 2
+
+Logs are in `/Users/user/zkminer/scratch/sp1/W1/H1b/r2/`.
+
+| Finding (severity) | Resolution |
+|---|---|
+| 64-command-buffer deadlock, other half (major). An enqueuer blocked by Metal in `commandBuffer` held the stream lock. `query` then waited for it, and so did cudart's `StreamCallbackFuture::poll`, which holds the mutex its callback needs. So the callback never ran, and after 5 s the watchdog failed the gated command buffer. | **Metal's limit, measured first** (`probe_command_buffer_limit`, ignored, `probe-cb-limit.log`): `commandBuffer` blocks while 64 command buffers of the queue are created and not complete, committed or not. Completed command buffers that are still referenced do not count, and releasing an uncommitted one frees its slot. **Fix:** every path that opens a command buffer goes through `Stream::lock_open`. It never calls `commandBuffer` with the lock held. It creates the command buffer with the lock released and installs it under the lock; a spare that lost a race is released uncommitted. It also keeps at most `MAX_IN_FLIGHT` = 48 command buffers of the stream in flight. Past that, it waits for the oldest one without the lock (`wait_without_lock`, the round-1 callback-thread wait, now also given the command buffer). With per-stream queues `commandBuffer` therefore never blocks. With a shared queue it can still block on other streams' work, but never under a stream lock. **Regression test** `query_under_the_callbacks_lock_while_enqueuing_far_ahead`, the reviewer's shape in both queue modes: the query takes 0.001 / 0.004 ms. On the round-1 code the same test fails: the enqueuer gets the GPU timeout error (`tests-old-code.log`). The reviewer's own probe on the new code: query after 310 ms (the 300 ms sleep is included), 200 records enqueued, synchronize ok, no device error (`review-probe-rerun.log`). That matches the reviewer's control run. |
+| `poll_all` took every stream's lock, so a host wait on stream X stalled behind stream S's lock (minor) | `poll_all` uses `try_poll` on every stream and `try_lock` on the orphan list. A busy stream is polled by its lock holder. |
+| A query alone never reported a dependency's failure (minor) | On the `NOT_READY` path, `Stream::query` and `Event::query` call `poll_all_now_and_then`, which runs `poll_all` (non-blocking) at most once per 20 ms slice process-wide, then return the sticky error if there is one. This is transitive, unlike `poll_dependencies`. Test scenario `query_alone_reports_a_dependency_failure` in the fault binary: both the stream query and the event query return the injected failure. PARITY error-stickiness row updated. |
+| Orphan list pruned only by host waits; RSS grows ~19 KB per busy dropped stream (minor, raised twice) | `Drop` prunes completed orphans before it pushes its own, so the list holds only orphans with work still running. Test `orphans_are_pruned_when_streams_drop`: 2,000 busy streams dropped, then 200 ms idle and one more drop, leaves at most a few orphans (asserted < 50, since other tests in the binary drop busy streams too). On the round-1 code it left 2,001 (`tests-old-code.log`). `orphan_count()` is `#[doc(hidden)]` for this test. |
+| The per-command-buffer timeline signal costs ~5.5 µs over raw Metal (minor) | Not changed: this is an optimisation for a later item. One way is to signal the timeline only for records, callbacks and syncs, and keep commit order with the `MTLEvent`. The round-1 claim "ordering costs nothing over no ordering" stands, but both of its columns include the timeline signal. |
+| Multi-thread per-command-buffer cost 1.1–1.75× raw (minor) | Not changed. The reviewer found no H1b global lock, and raw Metal does not scale either. The timeline signal above is the part H1b could remove. |
+
+**Cost of the fix**, measured (`measure-ab.log`). `measure_command_buffer_boundaries`, release, exclusive `gpu-run`, round-1 and round-2 code interleaved 3×, load average 14–16. These are noisy numbers from a loaded machine. Order on, per command buffer: round 1 16.43 / 16.54 / 16.22 µs, round 2 16.62 / 15.95 / 15.78 µs. H2D pattern: round 1 41.4 / 45.3 / 40.6 µs per iteration, round 2 40.9 / 40.4 / 40.1 µs. No measurable change.
+
+**Gates in this round**
+
+| Gate | Result |
+|---|---|
+| `metal_stream` + `metal_stream_fault` under `gpu-run --light` | 28/28 (3 ignored) and 1/1 (2 ignored), 4 runs (`tests-1..4.log`) |
+| G-DET | `metal_stream` 10× parallel: 10/10 (`det-*.log`) |
+| G-VAL (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`) | both binaries pass, banners present, no validation messages (`gval.log`) |
+| Clippy, `SP1_GPU_BACKEND=metal` and `none` (`--no-deps --all-targets --all-features -D warnings`) | pass, pass (`clippy-metal.log`, `clippy-none.log`); no allow attributes |
+| `cargo +1.97.1 fmt -p sp1-gpu-sys -- --check` | clean |
+| H0 tests | 3/3 and 8/8 (`h0-tests.log`) |
+| G-REG Linux | not rerun: the change is in `sys/src/metal/` and the macOS-gated tests only |
 
 ## For reviewers
 

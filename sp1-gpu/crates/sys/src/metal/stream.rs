@@ -26,6 +26,14 @@
 //!   the gate, so later work starts only after the callback has returned, as on CUDA. Callbacks
 //!   run in launch order, one at a time per stream. The thread exits after a second without
 //!   callbacks and is spawned again by the next one.
+//! - **Command buffer limit.** A Metal queue blocks `commandBuffer` while 64 of its command
+//!   buffers are created and not yet complete (`probe_command_buffer_limit`). A stream never
+//!   calls it while it holds its lock: it keeps at most [`MAX_IN_FLIGHT`] command buffers in
+//!   flight and waits for the oldest one without the lock, and it creates the command buffer
+//!   with the lock released (a shared queue can still be full because of other streams). So a
+//!   thread that enqueues far ahead of a host callback never stops `query`, `poll` or event
+//!   queries on the stream, which the callback may depend on (cudart's `StreamCallbackFuture`
+//!   calls `query` under the mutex its callback takes).
 //! - **Errors** are sticky for the whole process, as a device fault is for a CUDA context. A
 //!   command buffer that ends in `MTLCommandBufferStatusError` makes its stream's error sticky
 //!   and sets the device error, which every later call on every stream returns
@@ -160,6 +168,11 @@ fn shared_queue(hooks: &[QueueHook]) -> &'static CommandQueue {
 /// failed command buffer.
 const WAIT_SLICE_MS: u64 = 20;
 
+/// The most command buffers a stream keeps committed and not seen complete before it waits for
+/// the oldest one (without its lock). Metal blocks at 64 created and not complete per queue;
+/// the margin covers command buffers that threads racing on one stream create at once.
+pub const MAX_IN_FLIGHT: usize = 48;
+
 /// How long a callback thread waits for a callback before it exits.
 const CALLBACK_THREAD_IDLE: Duration = Duration::from_secs(1);
 
@@ -261,7 +274,23 @@ struct Orphan {
 static ORPHANS: Mutex<Vec<Orphan>> = Mutex::new(Vec::new());
 
 fn poll_orphans() {
-    let mut orphans = ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
+    prune_orphans(&mut ORPHANS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Looks for failed command buffers on every stream, live or dropped, without waiting for a
+/// stream's lock: a stream whose lock is held is polled by the holder, so one busy stream never
+/// stalls a host wait on another.
+fn poll_all() {
+    for stream in live_streams() {
+        stream.try_poll();
+    }
+    if let Ok(mut orphans) = ORPHANS.try_lock() {
+        prune_orphans(&mut orphans);
+    }
+}
+
+/// Retires the orphans' completed command buffers and drops the orphans with nothing left.
+fn prune_orphans(orphans: &mut Vec<Orphan>) {
     for o in orphans.iter_mut() {
         retire(o.id, &mut o.in_flight, &mut o.error);
     }
@@ -270,12 +299,26 @@ fn poll_orphans() {
     orphans.retain(|o| !failed && o.error.is_none() && !o.in_flight.is_empty());
 }
 
-/// Looks for failed command buffers on every stream, live or dropped.
-fn poll_all() {
-    for stream in live_streams() {
-        let _ = stream.poll();
+/// The number of dropped streams whose command buffers are still tracked (for tests).
+#[doc(hidden)]
+pub fn orphan_count() -> usize {
+    ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// [`poll_all`] at most once per wait slice, for the `NOT_READY` path of queries: a query alone
+/// then also finds a failure on a stream it depends on, even when no host wait runs.
+pub(crate) fn poll_all_now_and_then() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    // Offset by a slice, so that the first call polls.
+    let now =
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + WAIT_SLICE_MS;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= WAIT_SLICE_MS
+        && LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        poll_all();
     }
-    poll_orphans();
 }
 
 struct State {
@@ -435,7 +478,8 @@ impl Stream {
     pub fn pending_value(&self) -> u64 {
         let mut st = self.lock();
         if st.gate_pending && self.error_locked(&st).is_none() {
-            self.open_locked(&mut st);
+            drop(st);
+            st = self.lock_open().unwrap_or_else(|_| self.lock());
         }
         st.committed + u64::from(st.open.is_some())
     }
@@ -459,23 +503,53 @@ impl Stream {
         self.error_locked(&st).map_or(Ok(()), Err)
     }
 
-    /// Opens a command buffer if none is open.
-    fn open_locked<'a>(&self, st: &'a mut State) -> &'a mut Open {
-        if st.open.is_none() {
-            let cb = autoreleasepool(|| self.queue.new_command_buffer().to_owned());
-            if self.config.order_command_buffers
-                && st.committed > 0
-                && self.timeline.signaled_value() < st.committed
-            {
-                cb.encode_wait_for_event(&self.order, st.committed);
+    /// The stream's lock, with a command buffer open (and no sticky error). Metal's
+    /// `commandBuffer` can block (see "Command buffer limit" in the module documentation), so
+    /// it is called without the lock, and only once fewer than [`MAX_IN_FLIGHT`] command
+    /// buffers of this stream are in flight; the wait for that is made without the lock too.
+    fn lock_open(&self) -> Result<MutexGuard<'_, State>, CudaRustError> {
+        let mut spare: Option<CommandBuffer> = None;
+        loop {
+            let mut st = self.lock();
+            if let Some(e) = self.error_locked(&st) {
+                return Err(e);
             }
-            if st.gate_pending {
-                cb.encode_wait_for_event(&self.host_gate, st.callbacks);
-                st.gate_pending = false;
+            if st.open.is_some() {
+                // Another thread opened one meanwhile; `spare` is released uncommitted, which
+                // gives its slot back to the queue.
+                return Ok(st);
             }
-            st.open = Some(Open { cb, encoder: Encoder::None, encoders: 0, dispatches: 0 });
+            if let Some(cb) = spare.take() {
+                self.install_locked(&mut st, cb);
+                return Ok(st);
+            }
+            self.retire_locked(&mut st);
+            if st.in_flight.len() >= MAX_IN_FLIGHT {
+                let oldest = st.in_flight.front().map(|f| (f.value, f.cb.clone()));
+                drop(st);
+                if let Some((value, cb)) = oldest {
+                    self.wait_without_lock(value, Some(&cb));
+                }
+                continue;
+            }
+            drop(st);
+            spare = Some(autoreleasepool(|| self.queue.new_command_buffer().to_owned()));
         }
-        st.open.as_mut().unwrap()
+    }
+
+    /// Makes `cb` the open command buffer, after the waits that keep it in stream order.
+    fn install_locked(&self, st: &mut State, cb: CommandBuffer) {
+        if self.config.order_command_buffers
+            && st.committed > 0
+            && self.timeline.signaled_value() < st.committed
+        {
+            cb.encode_wait_for_event(&self.order, st.committed);
+        }
+        if st.gate_pending {
+            cb.encode_wait_for_event(&self.host_gate, st.callbacks);
+            st.gate_pending = false;
+        }
+        st.open = Some(Open { cb, encoder: Encoder::None, encoders: 0, dispatches: 0 });
     }
 
     /// Ends the open encoder, updating the fence for the next one.
@@ -513,11 +587,8 @@ impl Stream {
         &self,
         f: impl FnOnce(ComputePass<'_>) -> R,
     ) -> Result<R, CudaRustError> {
-        let mut st = self.lock();
-        if let Some(e) = self.error_locked(&st) {
-            return Err(e);
-        }
-        let open = self.open_locked(&mut st);
+        let mut st = self.lock_open()?;
+        let open = st.open.as_mut().expect("lock_open opens a command buffer");
         if !matches!(open.encoder, Encoder::Compute(_)) {
             self.end_encoder(open);
             let enc = autoreleasepool(|| {
@@ -541,11 +612,8 @@ impl Stream {
         &self,
         f: impl FnOnce(&BlitCommandEncoderRef) -> R,
     ) -> Result<R, CudaRustError> {
-        let mut st = self.lock();
-        if let Some(e) = self.error_locked(&st) {
-            return Err(e);
-        }
-        let open = self.open_locked(&mut st);
+        let mut st = self.lock_open()?;
+        let open = st.open.as_mut().expect("lock_open opens a command buffer");
         if !matches!(open.encoder, Encoder::Blit(_)) {
             self.end_encoder(open);
             let enc = autoreleasepool(|| open.cb.new_blit_command_encoder().to_owned());
@@ -561,12 +629,10 @@ impl Stream {
     }
 
     /// Commits the open command buffer, if any; returns the timeline value that covers all work
-    /// submitted so far. With `force`, an (possibly empty) command buffer is committed even when
-    /// none is open, and it is returned.
+    /// submitted so far. With `force`, the open command buffer (the caller opened one with
+    /// [`Stream::lock_open`]) is returned.
     fn flush_locked(&self, st: &mut State, force: bool) -> (u64, Option<CommandBuffer>) {
-        if force {
-            self.open_locked(st);
-        }
+        debug_assert!(!force || st.open.is_some(), "a forced flush needs an open command buffer");
         let mut committed = None;
         if let Some(mut open) = st.open.take() {
             autoreleasepool(|| {
@@ -626,28 +692,31 @@ impl Stream {
         self.retire_locked(&mut st);
     }
 
-    /// The callback thread's wait for timeline value `value`: like [`Stream::wait_value`], but
-    /// it never blocks on a stream's lock. A thread that enqueues work can hold the lock while
-    /// Metal blocks it in `commandBuffer` (a queue has at most 64 command buffers in flight),
-    /// until a command buffer completes that waits for this thread's next callback.
-    fn wait_for_callback(&self, value: u64) {
+    /// Waits for timeline value `value` (and, when given, for `cb`, the command buffer that
+    /// signals it, to complete), or until a command buffer of any stream fails. It never blocks
+    /// on a stream's lock: the callback thread uses it, and so does [`Stream::lock_open`], which
+    /// must not stall the callbacks of a thread that holds a lock the callback needs.
+    fn wait_without_lock(&self, value: u64, cb: Option<&CommandBufferRef>) {
+        let done = |cb: &CommandBufferRef| {
+            matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+        };
         loop {
             if self.failed.load(Ordering::Acquire) || DEVICE_FAILED.load(Ordering::Acquire) {
+                return;
+            }
+            if cb.is_some_and(done) {
                 return;
             }
             if self.timeline.signaled_value() >= value
                 || wait_until_signaled(&self.timeline, value, WAIT_SLICE_MS)
             {
+                // The command buffer reports its status a moment after its last signal.
+                if let Some(cb) = cb {
+                    cb.wait_until_completed();
+                }
                 return;
             }
-            for stream in live_streams() {
-                stream.try_poll();
-            }
-            if let Ok(mut orphans) = ORPHANS.try_lock() {
-                for o in orphans.iter_mut() {
-                    retire(o.id, &mut o.in_flight, &mut o.error);
-                }
-            }
+            poll_all();
         }
     }
 
@@ -739,12 +808,22 @@ impl Stream {
             if let Some(e) = self.error_locked(&st) {
                 return e;
             }
-            if self.timeline.signaled_value() < value
-                || self.host_gate.signaled_value() < st.callbacks
+            if self.timeline.signaled_value() >= value
+                && self.host_gate.signaled_value() >= st.callbacks
             {
-                return status::NOT_READY;
+                Some(value)
+            } else {
+                None
             }
-            value
+        };
+        let Some(value) = value else {
+            // A stream this one waits for may have failed and left it blocked on the GPU: look
+            // for that now and then, so that a query alone reports it, as CUDA does.
+            poll_all_now_and_then();
+            return match self.sticky() {
+                Ok(()) => status::NOT_READY,
+                Err(e) => e,
+            };
         };
         self.settle(value);
         self.poll_dependencies();
@@ -780,6 +859,10 @@ impl Stream {
             return Err(e);
         }
         let force = need_command_buffer || st.gate_pending;
+        if force {
+            drop(st);
+            st = self.lock_open()?;
+        }
         let (value, command_buffer) = self.flush_locked(&mut st, force);
         Ok(Mark { value, command_buffer: command_buffer.filter(|_| need_command_buffer) })
     }
@@ -802,7 +885,9 @@ impl Stream {
         if source.completed_value() >= value {
             return Ok(());
         }
-        let open = self.open_locked(&mut st);
+        drop(st);
+        let mut st = self.lock_open()?;
+        let open = st.open.as_mut().expect("lock_open opens a command buffer");
         // Metal encodes event waits between encoders; the fence keeps the encoders after it in
         // order with the ones before.
         self.end_encoder(open);
@@ -867,7 +952,7 @@ impl Stream {
                     // After a failure the callback still runs (the error is sticky, and cudart's
                     // futures read it through `cuda_stream_query`), so nothing waits for a
                     // callback forever.
-                    job.stream.wait_for_callback(job.value);
+                    job.stream.wait_without_lock(job.value, None);
                     // SAFETY: the caller of `cuda_launch_host_function` vouches for the pair.
                     unsafe { (job.func)(job.data) };
                     job.stream.host_gate.set_signaled_value(job.gate);
@@ -912,7 +997,11 @@ impl Drop for Stream {
             let orphan =
                 Orphan { id: self.id, in_flight: std::mem::take(&mut st.in_flight), error: None };
             drop(st);
-            ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).push(orphan);
+            // Pruned here too, so that dropping many busy streams between host waits does not
+            // grow the list.
+            let mut orphans = ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
+            prune_orphans(&mut orphans);
+            orphans.push(orphan);
         }
     }
 }

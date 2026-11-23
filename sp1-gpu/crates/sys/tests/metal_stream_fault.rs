@@ -147,6 +147,40 @@ fn failure_on_a_dropped_stream_is_found() {
     assert!(msg.contains("injected"), "{msg}");
 }
 
+/// A query alone (no host wait, no callback) reports the failure of a stream that the queried
+/// stream waits for, on the stream and on an event recorded there (cudart's
+/// `OwnedTask::is_finished` and `Task::drop` only query).
+fn query_alone_reports_a_dependency_failure() {
+    let (sa, sb) =
+        (Stream::new(config(QueueMode::PerStream)), Stream::new(config(QueueMode::PerStream)));
+    let (a, b) = (buffer(N as usize, 0), buffer(N as usize, 0));
+    let (ea, eb) = (Event::new(false), Event::new(false));
+    launch(&sa, &kernels().slow_write, slow(&a, N, 10, 1), &[&a]);
+    sa.fail_next_command_buffer();
+    ea.record(&sa).must();
+    ea.make_wait(&sb).must();
+    launch(&sb, &kernels().copy, copy(&a, &b, N), &[&a, &b]);
+    eb.record(&sb).must();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (mut stream_err, mut event_err) = (None, None);
+    while (stream_err.is_none() || event_err.is_none()) && Instant::now() < deadline {
+        let q = sb.query();
+        if q != status::SUCCESS && q != status::NOT_READY {
+            stream_err = status::message(q);
+        }
+        let q = eb.query();
+        if q != status::SUCCESS && q != status::NOT_READY {
+            event_err = status::message(q);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (Some(s_msg), Some(e_msg)) = (stream_err, event_err) else {
+        panic!("query alone did not report the dependency's failure within 3 s");
+    };
+    assert!(s_msg.contains("injected") && e_msg.contains("injected"), "{s_msg} / {e_msg}");
+    assert!(device_error().is_some());
+}
+
 unsafe extern "C" fn sleep_6s(_: *mut c_void) {
     std::thread::sleep(Duration::from_secs(6));
 }
@@ -182,6 +216,8 @@ fn failures_are_sticky_for_the_device() {
     destroy_after_error_ends_the_open_encoder();
     reset();
     failure_on_a_dropped_stream_is_found();
+    reset();
+    query_alone_reports_a_dependency_failure();
     reset();
     real_gpu_timeout_is_reported();
     reset();

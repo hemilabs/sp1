@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use metal::CommandBuffer;
 
 use super::status;
-use super::stream::{gpu_end_time, stream_from_handle, Stream};
+use super::stream::{gpu_end_time, poll_all_now_and_then, stream_from_handle, Stream};
 use crate::runtime::{CudaEventHandle, CudaRustError, CudaStreamHandle};
 
 /// Where an event was last recorded.
@@ -77,7 +77,12 @@ impl Event {
             return e;
         }
         if r.stream.completed_value() < r.value {
-            return status::NOT_READY;
+            // As for a stream query: a failure the recording stream waits for is reported.
+            poll_all_now_and_then();
+            return match r.stream.poll() {
+                Ok(()) => status::NOT_READY,
+                Err(e) => e,
+            };
         }
         r.stream.settle(r.value);
         status::from_result(r.stream.poll())

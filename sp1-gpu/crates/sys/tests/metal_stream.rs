@@ -427,6 +427,65 @@ fn enqueue_far_ahead_of_callbacks_does_not_deadlock() {
     eprintln!("3000 records, waits and callbacks: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
 }
 
+static CALLBACK_LOCK: Mutex<()> = Mutex::new(());
+
+unsafe extern "C" fn locking_callback(_: *mut c_void) {
+    drop(CALLBACK_LOCK.lock().unwrap());
+}
+
+/// cudart's `StreamCallbackFuture::poll` calls `query` while it holds the mutex its callback
+/// takes. Meanwhile another thread enqueues far more than 64 command buffers behind the
+/// callback (timing records, one command buffer each). The enqueuer must not hold the stream's
+/// lock while Metal blocks it in `commandBuffer`, or `query` waits for it, the callback never
+/// runs, and the GPU watchdog fails the gated command buffer after 5 s (fix round 2; the
+/// reviewer's probe `review_spec_deadlock.rs`).
+#[test]
+fn query_under_the_callbacks_lock_while_enqueuing_far_ahead() {
+    for mode in MODES {
+        let s = Stream::new(config(mode));
+        let guard = CALLBACK_LOCK.lock().unwrap();
+        s.launch_host_function(locking_callback, std::ptr::null_mut()).must();
+        let enqueuer = {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                let e = Event::new(true);
+                for _ in 0..200 {
+                    e.record(&s).must();
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        let q = s.query();
+        let query_ms = t.elapsed().as_secs_f64() * 1e3;
+        drop(guard);
+        enqueuer.join().unwrap();
+        s.synchronize().must();
+        assert!(q == NOT_READY, "{mode:?}: query returned {:?}", status::message(q));
+        assert!(query_ms < 100.0, "{mode:?}: query took {query_ms:.1} ms");
+        eprintln!("{mode:?}: query behind a blocked enqueuer took {query_ms:.3} ms");
+    }
+}
+
+/// Dropped streams with work in flight are tracked until it completes; each drop prunes the
+/// completed ones, so the list does not grow between host waits.
+#[test]
+fn orphans_are_pruned_when_streams_drop() {
+    let a = buffer(256, 0);
+    for i in 0..2000 {
+        let s = Stream::new(StreamConfig::default());
+        launch(&s, &kernels().slow_write, slow(&a, 256, 1, i), &[&a]);
+        drop(s);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let s = Stream::new(StreamConfig::default());
+    launch(&s, &kernels().slow_write, slow(&a, 256, 50_000, 1), &[&a]);
+    drop(s);
+    let n = sp1_gpu_sys::metal::stream::orphan_count();
+    // Other tests in this binary drop busy streams too; without pruning this would be ~2000.
+    assert!(n < 50, "{n} orphans left after 2000 dropped streams and an idle GPU");
+}
+
 static DESTROY_RAN: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "C" fn destroy_callback(_: *mut c_void) {
@@ -904,4 +963,60 @@ fn measure_command_buffer_boundaries() {
     eprintln!(
         "MEASURE H2D pattern: median {hm:.1} us/iter [{hl:.1}, {hh:.1}] (1000 iters, 5 reps)"
     );
+}
+
+// ---- Metal's command buffer limit (probe, ignored by default) ------------------------------
+
+/// Whether `newCommandBuffer` on `queue` returns within 300 ms; while it does not, `unblock`
+/// runs, and the result is reported after it returns.
+fn creation_blocks(queue: &metal::CommandQueue, unblock: impl FnOnce()) -> bool {
+    let q = queue.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let cb = objc_pool(|| q.new_command_buffer().to_owned());
+        tx.send(()).unwrap();
+        drop(cb);
+    });
+    let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+    unblock();
+    t.join().unwrap();
+    blocked
+}
+
+fn objc_pool<R>(f: impl FnOnce() -> R) -> R {
+    metal::objc::rc::autoreleasepool(f)
+}
+
+/// Which command buffers count toward a queue's limit of 64 (`maxCommandBufferCount`): the
+/// stream layer keeps its own count below it, and must know what Metal counts.
+#[test]
+#[ignore]
+fn probe_command_buffer_limit() {
+    let dev = sp1_gpu_sys::metal::stream::device();
+    // Committed and not complete: counted.
+    let q = dev.new_command_queue();
+    let gate = dev.new_shared_event();
+    let pending: Vec<_> = (0..64)
+        .map(|_| {
+            let cb = objc_pool(|| q.new_command_buffer().to_owned());
+            cb.encode_wait_for_event(&gate, 1);
+            cb.commit();
+            cb
+        })
+        .collect();
+    let blocked = creation_blocks(&q, || gate.set_signaled_value(1));
+    pending.iter().for_each(|cb| cb.wait_until_completed());
+    eprintln!("64 committed, waiting for an event: 65th blocks = {blocked}");
+    // Completed and still referenced.
+    let blocked = creation_blocks(&q, || ());
+    eprintln!("64 completed, still referenced: 65th blocks = {blocked}");
+    drop(pending);
+    // Created, not committed, still referenced; then released.
+    let q = dev.new_command_queue();
+    let open: Vec<_> = (0..64).map(|_| objc_pool(|| q.new_command_buffer().to_owned())).collect();
+    let mut open = Some(open);
+    let blocked = creation_blocks(&q, || drop(open.take()));
+    eprintln!("64 created, not committed: 65th blocks = {blocked} (unblocked by releasing them)");
+    let blocked = creation_blocks(&q, || ());
+    eprintln!("after releasing 64 uncommitted ones: 65th blocks = {blocked}");
 }
