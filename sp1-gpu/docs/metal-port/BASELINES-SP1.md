@@ -221,6 +221,9 @@ yet for:
 
 The dispatch figures in W1.1 come from harnesses that drive metal-rs directly.
 
+**Update at the W1b gate (2026-11-23).** H1b, H1c, K1, X1–X5, T3 and T2′ merged in the W1b continuation.
+Their figures are in W1.8–W1.14 below; the list above records the state at the first gate.
+
 ### W1.1 Dispatch and command-buffer cost (raw metal-rs harnesses)
 
 | Quantity | Measured | Source, date |
@@ -317,3 +320,137 @@ The F1 merge run reported 601.3 G mul/s while another GPU job was running. Do no
 | 100 reps at all six settings | 0 diffs; wall time 3 min 37 s | same |
 | R17 defect (`control r17-repro`) | present at O2 and auto-O2 (1000/1000 wrong), not seen at O0, Oz, auto-O0 or auto-Oz | same |
 | `make metal-gates` (static) at this gate | 23/23 PASS, 18 TUs, 14 loop sites (all reviewed) | `scratch/sp1/W1/GATE/metal-gates.log` |
+
+### W1b gate: setup of W1.8–W1.14
+
+Assembled at the W1b gate on 2026-11-23 on `zkminer/metal` at `726d0fe9e` (docs-only commits after it), release
+builds, `CARGO_TARGET_DIR=target-merge`. A row marked **gate** was run at this gate (logs in
+`scratch/sp1/W1/GATE-W1b/`), under exclusive `gpu-run` with memguard running, load average 3.2–3.5 (other
+agents idle, but the machine was not checked as quiet, so none of these is A/B-grade either). Other rows are
+copied from the item note or review log named.
+
+### W1.8 Launch, copy and sync through the production path (H1c)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Host cost to encode one `cuda_launch_kernel` (10,000 launches of `h1c_add` n=64, median of 7) | **0.263 µs** (min 0.237, max 0.298) | **gate**, `perf-launch.log` |
+| Same, including GPU execution and the final sync, per launch | 0.865 µs | **gate** |
+| Staged H2D from pageable memory, host cost: 64 B / 4 KiB / 64 KiB / 1 MiB | 5.50 / 5.04 / 13.42 / 59.71 µs | **gate** |
+| Readback (D2H into pageable memory) right after one launch: 64 B / 4 KiB / 64 KiB / 1 MiB | 147.7 / 150.6 / 130.1 / 143.2 µs | **gate** |
+| `cuda_stream_synchronize` of an idle stream | 0.04 µs | **gate** |
+| Same, before H1c's fix round (load average about 4) | encode 0.303–0.317 µs; with GPU 0.871–0.875 µs | `notes/H1c.md` |
+| `SP1_METAL_PROFILE=1`, 8 threads × 40,000 launches, one stream each | 408–457 ns per launch, against 150–152 ns with the profile off (global `STAGES` mutex) | H1c review, `scratch/sp1/W1/H1c/review-perf-r2/ab2.log`, `ab4.log` |
+| Pageable H2D staging held on a blocked stream | peak 3,072 MiB (48 in-flight × 64 MiB), outside the allocator budget | H1c review, `review-perf-r2/ab3.log` |
+| `Event::query` / `Stream::query` on a completed event while 8 streams have work in flight | 0.183–0.208 µs (0.026–0.034 µs before `check_faults` was added) | H1c review, `ab2.log` |
+
+Derived: one readback (about 145 µs) costs as much as encoding about 550 launches. This confirms E-W1-6 on the
+production path.
+
+### W1.9 Streams, events, callbacks and pool reuse (H1b)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Tiny command buffer, one dispatch each, with the `MTLEvent` order wait / without | 15.32–15.46 µs / 15.35–15.52 µs per command buffer | `notes/H1b.md` (fix round 1) |
+| Same with the cross-stream wait on the shared timeline event (round 0, rejected) | 142.6–143.8 µs | `notes/H1b.md` |
+| H2D aux pattern (2 command buffers per iteration) | 38.9–39.1 µs per iteration | same |
+| `TaskScope` shape (8 tiny dispatches, main→aux event, blit, aux→main event, consumer; a callback future every 10th), 1,000 iterations | 49.4–49.7 ms (per-stream queues) | same |
+| Two streams × 40 independent slow dispatches / the same 80 on one stream | 41.9 ms / 83.5–83.7 ms (two streams overlap fully with per-stream queues) | same |
+| Tiny dispatch + host callback round trip | 136.6–137.0 µs | same |
+| `cuda_stream_destroy` with 1 tiny dispatch open / idle / never used | 1,714 µs / 197.5 µs / 17 µs (first command buffer on a new queue dominates: first sync 1,925 µs) | H1b review, `scratch/sp1/W1/H1b/review-perf-r2/fr5/logs/review1.log` |
+| Host memory per live stream with open work | about 81 KiB (128 streams), about 160 KiB (512–1,024 streams) | `notes/H1b.md` PARITY "Many streams" (round-4 perf review) |
+| Synchronous `cuda_free` vs number of live idle streams: 0 / 64 / 256 / 1,024 | 0.09 / 2.32 / 6.91 / 27.56 µs per free | H1b review, `review1.log` |
+
+Pool behaviour (tests green at this gate, `sys-tests.log`): freed blocks are reused in stream order;
+`pool_reuse_across_streams_is_ordered` and `reuse_on_the_default_stream_is_ordered` pass;
+`free_live_blocks` (CUDA's test, 2 × 1 GiB) passes under exclusive `gpu-run` (`free-live-blocks.log`).
+Measured cost of cross-stream reuse (H1b review, `review1.log`, `review2.log`, 7 reps, medians):
+
+| Case (freer queues k unrelated 1 ms dispatches after the free; taker writes the block and syncs) | k = 0 | k = 5 | k = 20 |
+|---|---|---|---|
+| Merged tree (order taken at take time) | about 1.7 ms | 8.91 ms | 28.44 ms |
+| Fresh block | about 1.7 ms | 3.48 ms | 3.48 ms |
+| Order taken at free time (reviewer's variant) | about 1.7 ms | 3.42 ms | 3.51 ms |
+
+Host cost of `cuda_malloc_async` reusing a block freed on the same stream / another stream with open work:
+0.08–0.12 µs / 16.9–17.1 µs (each cross-stream take commits the freer's open command buffer). PARITY §2 row.
+
+### W1.10 Poseidon2 and Merkle (X1, X2, X4)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Poseidon2 KB16 permutation alone (2^20 threads × 64 perms in registers, best of 10) | 67,108,864 perms in 95.111 ms = **0.706 G perms/s** (X1: 94.389 ms, 0.711 G perms/s) | **gate**, `perf-x1.log`; `notes/X1.md` |
+| KoalaBear commit 64 × 2^22 through the getters (best of the last 10 of 20, wall incl. sync) | **55.08 ms**, 0.685 G perms/s, 19.5 GB/s of trace | **gate**, `perf-x1.log` |
+| Upstream `bench_commit_koala_bear_16` (real prover, 64 × 2^22) | 55.07–55.10 ms | `notes/X1.md`, `notes/X4.md` |
+| Device `currentAllocatedSize` after the 64 × 2^22 commits | 1,410,514,944 B (1 GiB trace + 256 MiB tree + pool) | **gate**, `perf-x1.log` |
+| Merkle top layers (`compress_batched_small`, serial in one threadgroup): latency floor per commit | about 0.23 ms (h = 8), 0.34 ms (h = 14) | X1 review, `scratch/sp1/W1/X1/review-perf-r1/review1.log` |
+| KoalaBear 64 × 2^22: 124 query paths (bottom levels rehashed) plus openings | 1.10 ms | `notes/X4.md` |
+| Upstream `bench_commit_bn254` (64 × 2^20) | 301.2–301.5 ms (about 17 M BN254 perms/s) | `notes/X2.md`, `notes/X4.md` |
+| BN254 64 × 2^20 split: leaf hash / compression | 229.5 ms (18.3 M perms/s) / 71.6 ms (14.6 M perms/s) | X2 review, `scratch/sp1/W1/X2/review-perf-r1/merkle-split.log` |
+| BN254 64 × 2^20: 124 query paths plus openings | 16.73 ms | `notes/X4.md` |
+| First BN254 `CudaTcsProver::new()` on a cold OS shader cache (builds all Merkle PSOs) / warm | 17,013.6 ms / 0.9 ms | X4 review, `scratch/sp1/W1/X4/review-perf-r1/run1.log`, `run2.log` |
+
+### W1.11 Proof-of-work grinding (X2)
+
+| Quantity | Measured | Source |
+|---|---|---|
+| Duplex KB grind kernel throughput, first wins, 2^20 threads | 688–698 M perms/s | X2 review, `scratch/sp1/W1/X2/review-perf-r1/grind-throughput.log` |
+| MultiField32 (BN254) grind kernel throughput, first wins | 16.4–18.5 M perms/s | same |
+| Grind latency over 40 seeds, min / median / mean / max: duplex KB bits 20 | 0.28 / 1.98 / 1.90 / 7.09 ms | X2 review, `grind-dist.log` |
+| Same, MultiField32 bits 16 / bits 20 | 3.32 / 6.06 / 6.76 / 28.1 ms; 3.71 / 62.2 / 71.7 / 304 ms | same |
+| Deterministic mode, MultiField32 bits 16 / bits 20 | 6.82 / 11.7 / 12.5 / 37.1 ms; 7.21 / 96.0 / 107 / 314 ms | same |
+
+Use the medians, not the note's best-of-20 figures (grind cost is geometric). E-W0-13: PoW is at most 10 ms per
+shard on the CPU; not a W6 target.
+
+### W1.12 NTT / coset DFT (X3)
+
+`bench_coset_dft` at this gate (**gate**, `perf-x3.log`), best of the run; GB/s of output (in + out in brackets):
+
+| Columns × lg n → lg N | Bit-reversed (the prover's order) | Natural order |
+|---|---|---|
+| 64 × 21 → 22 (the encoder's shape) | **22.61 ms, 47.5 GB/s** (71.2) | 94.32 ms, 11.4 GB/s |
+| 16 × 22 → 23 | 12.98 ms, 41.4 GB/s (62.1) | 49.16 ms, 10.9 GB/s |
+| 256 × 16 → 17 | 1.667 ms, 80.5 GB/s (120.7) | 2.590 ms, 51.8 GB/s |
+| 512 × 12 → 13 | 0.277 ms, 60.5 GB/s (90.8) | 0.382 ms, 44.0 GB/s |
+| 32 × 20 → 22 (blowup 4) | 11.12 ms, 48.3 GB/s (60.4) | 46.43 ms, 11.6 GB/s |
+| 1 × 23 → 24 | 1.732 ms, 38.7 GB/s (58.1) | 5.701 ms, 11.8 GB/s |
+
+Also: the basefold encoder's own `bench_batch_coset_dft` (64 × 2^21 → 2^22 through `TaskScope`) 22.61 ms
+(`notes/X3.md`). One-time init on a cold shader cache: 14 NTT PSOs 206 ms plus CPU tables 32–34 ms (about
+616 ms for the first `sppark_init` of a fresh binary); 1.5 ms PSO work once the OS cache is warm (X3 review,
+`rp_init_cost`, `rp_init_breakdown`).
+
+### W1.13 Basic kernels (K1) and the challenger (X5)
+
+K1 kernels, release, exclusive `gpu-run` (K1 review, `scratch/sp1/W1/K1/review-perf-r1/run1.log`; the
+256 MiB blit copy on the same run: 1.591 ms):
+
+| Kernel and shape | Time | GB/s |
+|---|---|---|
+| `add_koala_bear_kernel` 2^26 / `add_assign_koala_bear_kernel` 2^26 | 2.179 / 1.452 ms | 369.6 / 369.7 |
+| Tiled transposes (u32, KB, ext; 8192² or 4096²) | 1.460–1.474 ms | 364–368 |
+| Digest transpose 4096 × 2048 rows | 2.190 ms | 245.2 |
+| `koala_bear_sum_partial_block_reduce` 2^26 / ext 2^24 | 0.726 / 0.713 ms | 369.9 / 376.6 |
+| `koala_bear_sum_block_reduce` 2^26 with 65,536 blocks (CAS on one word; off the prover's path) | 140.1 ms | 1.9 |
+| `partial_lagrange_tiled` ext dim 24 / naive | 0.877 / 9.762 ms | 306.2 / 27.5 |
+| `mle_fold` base 2^26 → 2^25 / ext 2^24 → 2^23 | 1.095 / 1.098 ms | 367.6 / 366.8 |
+| `fix_last_variable` felt-ext h 2^25−1 | 1.248 ms | 322.7 |
+
+K1 memory: `largest_tier` peak 3,222,286,336 B (3.00 GiB) GPU-resident (`notes/K1.md`).
+
+X5 challenger, one threadgroup, median of 9 (X5 review, `scratch/sp1/W1/X5/review-perf-r2/rt-1.log`,
+`rt-2.log`): steady state per round warp 27.7–27.8 µs, duplex 55.2–55.4 µs, MultiField32 989–992 µs; one round
+per launch (the live pattern): warp 183.5–186.1 µs, duplex 363.4–363.6 µs. Cold PSO of the live MultiField32
+round with one call site 2.89–2.94 s, against 34.0–34.3 s for CUDA's four-call shape (`notes/X5.md`).
+
+### W1.14 CPU reference of the T2′ fixtures (gate run)
+
+`t2p.sh cpu fib|zkop` with `T2P_DET=1`, `gpu-run --huge`, threshold 2^27 on both paths (**gate**,
+`scratch/sp1/W1/GATE-W1b/t2p/`):
+
+| Fixture | Setup | Prove (2 runs) | Replay | Events | Peak RSS |
+|---|---|---|---|---|---|
+| fib (2^20 cycles) | 0.41–0.43 s | 9.02–9.04 s | 0.25 s | 43,037 | 6.63 GiB |
+| zkop-mix shard 0 | 0.41–0.42 s | 13.50 s | 0.25 s | 42,791 | 16.53 GiB |
+
+These are the CPU numbers the first Metal proof (I6) compares with.

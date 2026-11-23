@@ -877,3 +877,168 @@ The plan body above is unchanged.
   - The item target dirs of the merged items are deleted.
   - `deps/sp1-wt-H1b/target` (12 GB) is kept for H1b's fix round.
   - `deps/sp1-metal/target-merge` (50 GB) is kept for W1b merges.
+
+## Errata after Wave 1b (2026-11-23)
+
+The W1→W2 gate was run again on 2026-11-23 on `zkminer/metal` at `726d0fe9e` (the T2′ merge; the gate's own
+commits after it change docs only), after the W1b continuation of E-W1-3. **Verdict: PASS for W2 kernel
+work. C1 is OWNER-BLOCKED** (the Linux Docker and Windows builds cannot run on this Mac); it does not block
+W2 kernel items, but it must be green before anything is pushed or shipped. The plan body above is unchanged.
+
+All 23 W1 items are merged: the 14 of the first gate, then H1b (`b336d57a8`), H1c (`d8278cf65`), X3
+(`c35b7ac72`), X1 (`9e6c75c34`), K1 (`fd581ca59`), T3 (`27e8a5437`, fix `91499a93c`), X2 (`86bb56d44`, fix
+`9a4663586`), X4 (`0385ab409`), X5 (`b5c426782`) and T2′ (`726d0fe9e`). The W2 item G0 is also merged
+(`197210d3b`). **No W1 item is unmerged.** Gate logs: `scratch/sp1/W1/GATE-W1b/`. Per-item merge logs:
+`scratch/sp1/W1/merge-<ID>.log`. Numbers: `BASELINES-SP1.md` W1.8–W1.14. PARITY rows: `PARITY.md` §1 (W1b
+item tables) and §2 ("Added at the W1b gate").
+
+**Gate bullets, as checked at this gate** (release builds, `CARGO_TARGET_DIR=target-merge`, memguard running)
+
+| Bullet | Verdict | Evidence |
+|---|---|---|
+| All runtime fns and 7 entry points; H2 coverage green | **PASS** | `SP1_METAL_ABI_STRICT=1 … --test metal_kernel_table`: 11/11; abi_coverage: 333 required, 333 defined, 0 missing (45 off-path SNARK entry points deferred to W5/W7, 18 not required). `gen_kernel_table.py --check`: current, 273 getters; `--coverage` OK (177 live); generator self-tests 17/17 (`h2-strict.log`, `h2-gen.log`). |
+| HAL tests green | **PASS** | Full `cargo test --release -p sp1-gpu-sys` under `gpu-run --light`: 242 passed, 0 failed, 25 ignored by design, 25 binaries (`sys-tests.log`). Named tests: `fifty_dispatches_then_read_without_flush`, `pool_reuse_across_streams_is_ordered`, `cross_stream_event_ordering`, `cudart_callback_future_protocol` (plus sp1-gpu-cudart 18/18 in T3), `the_budget_refuses_early_without_allocating`, `the_struct_pointer_probe_passes_with_no_use_resource`, `the_debug_check_catches_a_non_resident_buffer`, `oversize_launches_are_rejected_and_nothing_runs`. CUDA's `free_live_blocks` passes under exclusive `gpu-run` (`free-live-blocks.log`). |
+| V1′ Setup under the trace-buffer cap; 16 GB refuses cleanly | **PASS** | `metal_sizing` 11/11 (light) plus `metal_startup_trace_buffers` (exclusive): 3,238,002,688 B (3.02 GiB) measured = predicted, 3.14 GiB with the shrink buffer, 24 GB tier 1.01 GiB; `child_refuses` passes at 10.7 GiB and at one byte under the 14 GiB floor (`v1p-*.log`). Still the builder-pool model, not the worker builder (V2 measures the real Setup). |
+| H3 grep test | **PASS** | `metal_policy_arms` 2/2: **64 sites, 64 armed** (58 at the first gate; the W1b items added 6, all armed) (`h3-grep.log`). |
+| Every W1 kernel passes §7; T3 status list published | **PASS, with recorded gaps** | K1, X1–X5 merged with G-REV. At this gate: `make metal-gates` 22/22 PASS plus the `prod` step run by hand on the cargo-built `sp1_gpu.metallib` (80 kernels, 0 findings, byte-identical to the O2 library) (`metal-gates.log`, `metal-gates-prod.log`); one G-VAL run (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`) of metal_k1, metal_ntt, metal_poseidon2_kb, metal_launch, sp1-gpu-merkle-tree and sp1-gpu-challenger: all pass, no validation or pointer reports (`gval-*.log`). **`T3-status.md` rewritten** from a full run at `726d0fe9e`: 442 rows, **339 pass, 0 fail**, 62 unported, 41 ignored. Gaps: E-W1b-8. |
+| T2′ fixtures plus CPU-vs-CPU self-check in deterministic-grind mode | **PASS** | Fixtures `~/zkminer/fixtures/sp1/t2p/{fib,zkop}`. `T2P_DET=1 t2p.sh cpu fib` and `… zkop`: 2 runs each, transcripts and proof bytes equal, equal to the stored golden, 15/15 positive controls name their stage; `t2p.sh unit` 9/9 (`t2p/`). |
+| C1 green | **OWNER-BLOCKED** | Mac preflight at `fd342fbf3`: lockfile pass; audit pass (205 files, 0 vendor, 65 shared listed); `cargo check` cuda/hip/sycl pass in 34/35/34 s (`c1-preflight/summary.txt`). The Linux and Windows builds have never run: E-W1b-1. |
+
+**What the owner must run for C1**
+- **E-W1b-1.** On an x86_64 Linux host with Docker and buildx, with the zk-miner branch `item/C1` (worktree
+  `~/zkminer/zk-miner-wt-C1`, at `2e24904`) and this fork checked out side by side:
+  ```sh
+  scripts/ci/sp1-fork-check.sh --fork ../sp1-metal --rev zkminer/metal linux
+  ```
+  Hours on a cold cache. It writes a log per target and `summary.txt`. Windows has no local route: after
+  the owner pushes the `zkminer/metal` tip to `hemilabs/sp1` and `item/C1` to `hemilabs/zk-miner`,
+  ```sh
+  scripts/ci/sp1-fork-check.sh --fork ../sp1-metal --rev zkminer/metal --ref item/C1 ci --dispatch
+  ```
+  dispatches, for the pushed commit `<sha>`:
+  `gh workflow run build-docker.yml --repo hemilabs/zk-miner --ref item/C1 -f targets="dist-sp1-server dist-sp1-server-hip dist-sp1-server-sycl" -f sp1_server_rev=<sha>`
+  and
+  `gh workflow run build-windows.yml --repo hemilabs/zk-miner --ref item/C1 -f sp1_server_only=true -f sp1_server_rev=<sha> -f build_nvidia=true -f build_amd=true -f build_intel=true`.
+  Without `--dispatch` the script prints these two commands. Dispatching Windows cancels a Windows run
+  already in progress on that branch. Ungated fork changes that the builds must still compile:
+  X4's `println!`→`eprintln!` in two merkle benches, X2's unconditional `grind_pow` call sites in
+  `slop-basefold-prover` and `sp1-hypercube`, X1's merkle test, G0's `debug_assert` (PARITY §2).
+
+**What changes for W2**
+- **E-W1b-2. The first kernels W2 must port (T3).** The 62 unported tests stop at:
+  `generate_col_index` (12 tests: commit, basefold, jagged-tracegen, logup-gkr, the merkle tracegen test,
+  and the T2′ Metal run); `jagged_fold_metadata_kernel` (11); `jagged_eval_kernel_chunked_felt` (3);
+  `riscv_global_search_offsets_kernel` (2); then single tests on zerocheck, jagged, scan and the riscv and
+  recursion tracegen kernels. `generate_col_index` is one of I1's five stacking kernels in
+  `sys/src/kernels.rs` (`generate_col_index`, `generate_start_indices`, `fill_buffer`,
+  `count_and_add_kernel`, `sum_to_trace_kernel`), so **I1 unblocks the most tests and the first Metal
+  proof**, and should start first with I3b. `jagged_fold_metadata_kernel` is I4b's. The recursion and
+  Global device tracegen tests stay unported until PAR1/PAR2 (G0 routes production to the host).
+- **E-W1b-3. Counts.** 273 getters declared, **177 live**, 65 ported, **128 live unported**; the strict ABI
+  is 333 symbols. The live count moved from 175 because X2 added 2 Metal-only `_min` getters (Live) and X5
+  4 test-only replay getters. Every item that adds getters starts from 177 and updates `EXPECTED` in both
+  `gen_kernel_table.py` and `tests/metal_kernel_table.rs`. The generator's `cfg(test)` cut was fixed by T3;
+  every table regenerated after `91499a93c` classifies `riscv_add_lookup_counts_kernel_ptr` as Live.
+  `kernels/table.rs` is generated: on a merge conflict regenerate it, never merge it by hand. H3's scan
+  covers 64 sites.
+- **E-W1b-4. Measured numbers that change sizing** (BASELINES W1.8–W1.13):
+  - Through `cuda_launch_kernel`, one launch costs 0.263 µs of host time and one readback about 145 µs, so a
+    readback costs about 550 launches. I2b (host GKR rounds) must record its readback count per round with
+    `SP1_METAL_PROFILE`; at about 145 µs each, a few hundred host rounds per shard cost tens of ms.
+  - Commit building blocks: coset DFT 64 × 2^21 → 2^22 in 22.6 ms (47.5 GB/s of output, bit-reversed);
+    KoalaBear Merkle commit 64 × 2^22 in 55.1 ms (0.685 G perms/s). A 64-column 2^21 commit stage (I1) is
+    therefore about 80 ms of GPU time before stacking and transfers. Natural-order DFT output is about 4×
+    slower and is off the prover's path.
+  - Every Merkle commit pays a floor of about 0.23 ms in the serial top layers; proofs with many small
+    commits (recursion) pay it each time (O-item candidate).
+  - BN254 Merkle (wrap): 301 ms for 64 × 2^20, compression latency-bound on small trees.
+  - Bandwidth kernels (K1) run at 364–377 GB/s, the blit ceiling; `blockSum` with many blocks is 100× slower
+    and must stay off large heights.
+  - Cold PSO costs land at start-up, not per proof: first BN254 `CudaTcsProver::new()` 17.0 s on a cold OS
+    shader cache (X4 builds all Merkle PSOs there); X3 init about 616 ms; X5's live MultiField32 round
+    2.9 s, and **34 s if a kernel inlines CUDA's four-call shape** (use X5's single-site helper); X5's
+    test-only replay kernels add 10.4 s to `SP1_METAL_PREWARM`. O8 (offline archive) and a test-metallib
+    split (H1d) are needed before ZS9 measures start-up.
+- **E-W1b-5. Cross-stream pool reuse has a false dependency** (H1b review). A block freed on stream A and
+  taken on stream B makes B wait for all of A's work up to the take, not just up to the free (28.4 ms
+  against 3.5 ms with 20 queued 1 ms dispatches), and each such take commits A's open command buffer
+  (about 17 µs host). With 64 tasks this can serialize tasks. W2 stage code should free and reallocate on
+  the same stream where it can; W6 owns the fix (record the free point). Synchronous `cuda_free` drains
+  every stream: use `cuda_free_async` on the prover path (H1c hand-off).
+- **E-W1b-6. H1c hand-offs that W2 stages inherit.**
+  - Stage code must call `profile::set_stage` for per-stage counters.
+  - `SP1_METAL_PROFILE` does not count the wait inside `cuda_stream_destroy`, the 48-command-buffer
+    back-pressure wait or the settle waits. An I-item that uses the counter as its host-wait metric must
+    state this or fix it first.
+  - Release builds do not resolve `DevPtr` arguments (only `SP1_METAL_DEBUG=1` does). This deviates from
+    PLAN 3.3 and **needs the owner's sign-off**; until then G-VAL (debug mode) is the only pointer check.
+  - Pageable-upload staging is bounded per command buffer (64 MiB), not per stream: up to 3 GiB per stream
+    outside the allocator budget. G-BUD runs at the 24 GB-tier budget must use pinned (shared) uploads or
+    watch for it until the W6 staging ring lands.
+  - With `SP1_METAL_PROFILE=1`, multi-threaded launches cost about 3× more; do not compare timings taken
+    with and without the profile.
+- **E-W1b-7. Kernel-item rules added by W1b.**
+  - Use `SP1_GRID_INDEX_ARGS` (K1) for kernels that do not use the SIMD group; `SP1_KERNEL_INDEX_ARGS`
+    fails `metal_audit`'s simd32 rule at -O0.
+  - `cg::reduce` instantiated with `kb31_extension_t` fails G-IR (tier S at auto-O0, lane-unproven at -O2).
+    Its `loops_reviewed.txt` entry does not make it safe. An I-item that reduces ext values in a tile must
+    not use it until F3 fixes it.
+  - `make metal-gates` reports 3 stale `loops_reviewed.txt` entries for `compat.h` (K1's, now covered by
+    X1's inline markers); the next item that touches the registry prunes them.
+  - The challenger: I4b must instantiate and test `observe_exts_sample_ext(c0,c1,c2)` on MultiField32, and
+    I2c the 4-argument overload, which no TU compiles yet (X5 review).
+  - The `prod` step of `make metal-gates` SKIPs unless `SP1_METALLIB` (or `CARGO_TARGET_DIR`) points at the
+    cargo-built library; kernel items must set it so the shipped metallib is scanned.
+- **E-W1b-8. Gaps in the W1 kernel gates, to close in the first W2 item that touches each.**
+  - G-MEM: X1, X2 and X4 recorded allocator bytes only, no `phys_footprint` and (X4) no per-phase peak.
+    K1's `zz_memory_report` shows how. W2 items record both.
+  - G-DET: X1 ran 20×20 commits but no `run_stress.sh` family, although its kernels keep a 16-word private
+    state in non-unrolled loops (R17 shape). I1 adds the X1 family to `metal_stress.rs`.
+  - G-BX coverage: X1's shipped tests stop at stored tree height 12 for full trees (a reviewer test at
+    h 13–17 passes); X3 has no multi-iteration grid-stride case in-tree (a reviewer test passes).
+  - Test flake: `metal_residency_heap::the_device_budget_evicts_whole_heaps_only` failed 5/10 at the base
+    in the X1 review; it passed at this gate. H1e (or the allocator owner) fixes it before G-BUD work in
+    heap mode.
+- **E-W1b-9. T2′ as W2's transcript oracle.**
+  - In race mode the Metal acceptance compares only up to the first grind (event 569 of about 43,000),
+    then only the verdict. Stage-level comparison (I1–I5) must use `T2P_DET=1`.
+  - The fixtures pin threshold 2^27 on both paths (E-W1-5). CPU references at this gate: fib prove 9.0 s,
+    peak RSS 6.63 GiB; zkop shard 0 prove 13.5 s, peak 16.53 GiB (`t2p.sh cpu` runs as `--huge`; never
+    alongside another heavy SP1 process).
+  - A verdict with a newline (a caught `assert_eq!` panic) breaks the stored `transcript-*.txt` format, so
+    `t2p_compare` panics on it. Fix before W2 stores Metal transcripts that can panic.
+  - No end-to-end run has exercised the Metal acceptance check yet; the first W2 item that produces a Metal
+    proof confirms it.
+- **E-W1b-10. G0 hand-offs to I6/V4.** The host tracegen path through `HostMainTracegenJob::run` /
+  `host_preprocessed_tracegen` and `update_global_dependencies` on a host-made Global trace are read in
+  code, not run end to end. On Metal the recursion and Global chips write full-width traces into the reused
+  pinned buffer, and `InputStager::new` does not assert `total_size <= buffer_len` (the slice is built
+  with `from_raw_parts_mut`). I6 and V4 must assert or measure this. "Panics with the kernel name on first
+  launch" for an unported chip listed in `SP1_METAL_GPU_TRACEGEN` is true now that H1c launches through
+  `launchable_kernel`.
+- **E-W1b-11. Owner decisions recorded by W1b, still to be signed off.** H1c's release-mode `DevPtr`
+  deviation (PLAN 3.3); X2's deterministic-grind deviations from the PLAN 3.0 wording (atomic minimum
+  across threadgroups, `_min` getters in the production metallib, ungated `grind_pow` call sites); T2′'s
+  macOS-only `serde` dev-dependency (an existing crate, no new lockfile package); shared-file edits by
+  X1 (`compat.h`, `sys/Cargo.toml`), X3 (`metal/mod.rs`, `table.rs`, `sys/Cargo.toml`) and X4
+  (`sys/src/lib.rs`, ungated benches). The only external crate added in W1 is still `metal` 0.29.
+
+**Process and environment**
+- **E-W1b-12. Gate and merge commands on this Mac.**
+  - With `SP1_GPU_BACKEND` unset, `build.rs` selects Metal on aarch64 macOS, so a "non-Metal" check needs
+    `SP1_GPU_BACKEND=none` or a cross-target `cargo +1.97.1 check --target x86_64-unknown-linux-gnu`.
+  - `--all-targets` and crate tests that use `test-artifacts` need `SP1_SKIP_PROGRAM_BUILD=true` plus
+    `sp1-gpu/tools/metal/t3/prepare_elfs.sh <target dir>` (placeholders are in `target-merge`).
+  - `c1-preflight.sh` refuses the tree while `target-merge/` is untracked. This gate passed it with a
+    per-process exclude (`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile
+    GIT_CONFIG_VALUE_0=scratch/sp1/W1/GATE/excludes`). A `.gitignore` entry is still owed (C1).
+  - Commands longer than 10 minutes are moved to the background by the harness (`make metal-gates` took
+    about 11 minutes); split them or budget for it.
+- **E-W1b-13. P1-M14 is still pending** (E-W1-16 unchanged): no owner results for M1–M4 or macOS 26.
+  I2c's fence pattern and I4b's ticketed look-back default wait on it.
+- **E-W1b-14. Disk and worktrees at the gate.** 119 GiB free on `/System/Volumes/Data` after the gate runs
+  (148 GiB at the first gate). Every item target dir is deleted. `deps/sp1-metal/target-merge` holds
+  71 GB. The 26 item worktrees `deps/sp1-wt-*` (about 100 MB each) are all merged and can be removed with
+  `git worktree remove` (branches kept). P1-BUILD and P1-PROF have uncommitted W0 instrumentation, saved as
+  `scratch/sp1/W0/P1-BUILD/stub-metal-backend.patch` and `scratch/sp1/W0/P1-PROF/instrumentation.patch`, so
+  they need `--force`.
