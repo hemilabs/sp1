@@ -7931,6 +7931,7 @@ dependencies = [
  "slop-algebra 6.8.1",
  "slop-bn254 6.8.1",
  "slop-koala-bear 6.8.1",
+ "slop-symmetric 6.8.1",
  "sp1-core-executor",
  "sp1-core-machine",
  "sp1-hypercube",

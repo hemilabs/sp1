@@ -28,6 +28,9 @@ slop-algebra = { workspace = true }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 sp1-hypercube = { workspace = true }
 slop-bn254 = { workspace = true }
+# X1's Poseidon2 KoalaBear-16 test (tests/metal_poseidon2_kb.rs) checks the MSL permutation and
+# Merkle kernels against Plonky3's permutation, sponge and compressor (p3-symmetric's traits).
+slop-symmetric = { workspace = true }
 
 [build-dependencies]
 sp1-core-executor = { workspace = true }
