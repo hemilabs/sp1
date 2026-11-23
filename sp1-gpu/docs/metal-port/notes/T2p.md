@@ -22,11 +22,11 @@ The plan's draft idea, a recording challenger inside each prover, does not work 
 A Fiat-Shamir transcript is a function of the proof, though: the verifier observes exactly the prover's messages in the prover's order and samples the same challenges. So T2′ records each prover's transcript by replaying its proof through the **unchanged CPU verifier**, which is generic over `IopCtx`:
 - `RecordingGC`: `SP1GlobalContext` with `Challenger = RecordingChallenger` (same F, EF, digest, hasher, compressor). Proof and vk are re-typed through their serialized form (the context types are unit structs).
 - `RecordingChallenger`: wraps the prover's `DuplexChallenger<KoalaBear, Poseidon2, 16, 8>`; every API is built from the inner base-field `observe`/`sample` as Plonky3 composes them, and logs `observe v`, `sample v` (an extension sample is 4 of them), `sample_bits bits element value`, a `grind bits` marker before each witness check, and `fork child` on clone.
-- Stages: the replay drives `verify_shard`'s public steps one at a time: `vk` (`observe_into`), `header` (public values, main commitment, chip heights and names), `logup_gkr` (`LogUpGkrVerifier::verify_logup_gkr`), `zerocheck` (`ShardVerifier::verify_zerocheck`), `pcs` (`JaggedPcsVerifier::verify_trusted_evaluations`: jagged sumcheck, jagged eval, stacked basefold, FRI, PoW, queries). A round is a run of observes followed by its run of samples inside a stage (one sumcheck/GKR/FRI round).
-- Guards on every replay: (1) the staged replay records the same operations as one full `verify_shard` call with the same verdict (it is ~60 lines that mirror `verify_shard`; a drift fails); (2) the plain verifier with the plain challenger gives the same verdict and ends in the same sponge/input/output state as the recording one.
-- Divergence kinds: `Mismatch`, `Length` (one verifier stopped there), `GrindWitness` (the observed witness right after equal `grind` markers differs: allowed outside the deterministic-grind mode, everything after it differs).
+- Stages: the replay drives `verify_shard`'s public steps one at a time: `vk` (`observe_into`), `header` (public values, main commitment, chip heights and names), `logup_gkr` (`LogUpGkrVerifier::verify_logup_gkr`), `zerocheck` (`ShardVerifier::verify_zerocheck`), `pcs` (`JaggedPcsVerifier::verify_trusted_evaluations`: jagged sumcheck, jagged eval, stacked basefold, FRI, PoW, queries). A *transcript run* is a run of observes followed by its run of samples inside a stage. It is close to a protocol round but counted differently (the GKR stage's PoW, per-layer messages and openings are runs too: the control on GKR `round_proofs[0]` lands in transcript run 13, the verifier's "round 0"), so reports say "transcript run", never "round" (fix round 1).
+- Guards on every replay. The full `verify_shard` call runs **first** and is the reference (fix round 1). (1) `merge_replays`: on an accepted proof the staged replay (~60 lines mirroring `verify_shard`) records exactly the full call's operations and accepts too; on a rejected proof only the operations both recorded must agree, because the staged replay leaves out `verify_shard`'s shape checks (public-values length and zero tail, degree length per chip, two opening rounds, chip set and order, GKR opening shapes, the row/column-count check after the PCS step) and may observe more or panic in verifier code that assumes a valid shape (the panic is caught with `catch_unwind`; the release profile unwinds). The transcript is then the full call's operations, labelled with the staged stages, and the verdict reads `shape: <verify_shard error> (verify_shard stopped after event N in stage S; the staged replay recorded M events and <accepted / rejected it: ... / panicked: ...>)`. A drift on the common operations still fails. (2) The plain verifier with the plain challenger gives the same verdict and ends in the same sponge/input/output state as the recording one.
+- Divergence kinds: `Mismatch`, `Length` (one verifier stopped there), `GrindWitness` (the observed witness right after equal `grind` markers differs: allowed outside the deterministic-grind mode, everything after it differs), `Verdict` (every operation equal, verdicts differ: a check that observes nothing, such as the post-PCS row/column-count check; added in fix round 1).
 
-Consequence: a Metal run that does not produce a proof gives no transcript. Today it stops at the first unported kernel (an abort, see below); once W2 produces proofs, wrong ones are localised by stage and round. If a W2 item needs the transcript of a Metal prover that crashes mid-shard, a prover-side recorder for the Metal prover only (the GPU prover is generic over `GC`; it needs `DeviceGrindingChallenger`, `FromChallenger`, `FromHostChallengerSync` impls for the wrapper and a state-based realignment after device segments) is the follow-up; it was not needed for this gate.
+Consequence: a Metal run that does not produce a proof gives no transcript. Today it stops at the first unported kernel (an abort, see below); once W2 produces proofs, wrong ones (wrong values or wrong shapes) are localised by stage and transcript run. If a W2 item needs the transcript of a Metal prover that crashes mid-shard, a prover-side recorder for the Metal prover only (the GPU prover is generic over `GC`; it needs `DeviceGrindingChallenger`, `FromChallenger`, `FromHostChallengerSync` impls for the wrapper and a state-based realignment after device segments) is the follow-up; it was not needed for this gate.
 
 ### Fixtures (E-W0-1, E-W1-5)
 
@@ -35,8 +35,8 @@ Consequence: a Metal run that does not produce a proof gives no transcript. Toda
 | `fib` | `fibonacci-sp1-guest`, 208000 | 1,044,966 cycles, 1 record | the whole run | 42,234,176 |
 | `zkop` | `zkop-mix-sp1-guest`, 200 (the worker's warm-up input) | 3,289,451 cycles, 2 records | 2,492,826 CPU events, Global 16,672 rows | 133,906,320 |
 
-- Both pin `sharding_threshold.element_threshold = 134217728` (2^27) and `shard_size = 2^24` in the `SP1CoreOpts` the record is executed with (the GPU worker's `try_local_gpu_opts` shape, with the fixture's threshold instead of the tier's 2^28: the CPU path at 2^28 would need more host memory than one heavy slot allows). The provers then prove that one record, so `ELEMENT_THRESHOLD`/`SP1_GPU_ELEMENT_THRESHOLD` cannot differ between them. The Metal prover's trace buffers come from its tier (2^28 elements), larger than the shard.
-- **Two records of one shard.** The CPU prover needs `global_dependencies_opt = false` (the Global chip's byte lookups are counted in `generate_dependencies`, `crates/core/machine/src/global/mod.rs:101`); the GPU prover needs `true` (its tracegen counts them, `jagged_tracegen::update_global_dependencies`, G0 note). A record proven by the wrong prover would have wrong Byte multiplicities. Capture executes both and checks they are the same shard (cycle count, public values, and hashes of the global-interaction, add, memory init/finalize, local memory, instruction fetch and precompile events).
+- Both pin `sharding_threshold.element_threshold = 134217728` (2^27) and `shard_size = 2^24` in the `SP1CoreOpts` the record is executed with (the GPU worker's `try_local_gpu_opts` shape, with the fixture's threshold instead of the tier's 2^28: the CPU path at 2^28 would need more host memory than one heavy slot allows). The provers then prove that one record. Since fix round 1 `t2p.sh` also exports `ELEMENT_THRESHOLD` and `SP1_GPU_ELEMENT_THRESHOLD` at the fixture value (both echoed in every log, E-W1-5); the harness asserts both are unset or equal to it, `t2p_metal` requires `SP1_GPU_ELEMENT_THRESHOLD`, and it asserts that `sp1_gpu_prover::local_gpu_opts()` (the Metal prover's trace-buffer sizing) returns 134217728, so the Metal prover's buffers are sized for the fixture instead of its 2^28 tier default (the assert passed in `metal-fib-det-20261123T103544.log`: the run got past it to setup).
+- **Two records of one shard.** The CPU prover needs `global_dependencies_opt = false` (the Global chip's byte lookups are counted in `generate_dependencies`, `crates/core/machine/src/global/mod.rs:101`); the GPU prover needs `true` (its tracegen counts them, `jagged_tracegen::update_global_dependencies`, G0 note). A record proven by the wrong prover would have wrong Byte multiplicities. Capture executes both and checks they are the same shard. Since fix round 1 the summary hashes **every** `ExecutionRecord` field (all 26 per-opcode event lists, memory and page-protection init/finalize and local events, syscall, global-interaction, instruction fetch/decode, trap, bump events, precompile events by syscall code, shape, global cumulative sum, public values, counters and timestamps; 54 entries) except `byte_lookups`/`byte_lookup_counts` (differ by construction), `program` (covered by the ELF sha256) and `global_dependencies_opt`. The destructuring is exhaustive, so a new record field fails to compile until it is placed. Hash maps are hashed in sorted order (the old summary hashed `precompile_events` in `HashMap` order; empty in both fixtures, so it never mattered). Both fixtures were re-captured with it (`capture-fib-race-20261123T102908.log`, `capture-zkop-race-20261123T102933.log`): CPU and GPU records agree on all 54, and the 9 hashes the old summary had are unchanged (old manifests kept in `scratch/sp1/W1/T2p/fix-r1/old-manifests/`).
 - **The record is not stored.** `ExecutionRecord::byte_lookups` is a `HashMap` with struct keys, which JSON cannot hold, and bincode is not a dependency here. Every run re-executes the guest (0.2-0.3 s) and asserts the manifest's ELF sha256, input, threshold, shard and record summary. Capture runs the execution twice more and checks it is deterministic.
 - `restore.sh <worktree>` rebuilds the manifests and the CPU goldens.
 
@@ -44,7 +44,7 @@ Consequence: a Metal run that does not produce a proof gives no transcript. Toda
 
 | Run | Result |
 |---|---|
-| unit tests (`t2p.sh unit`): `recording_challenger_is_transparent` (200 random programs over observe, digest observe, ext observe, sample, ext sample, sample_bits, check_witness, variable-length slices: same outputs and final state as the plain challenger), `recording_grind_matches_plain_grind_check`, `recording_clones_are_forks`, `divergence_reports_stage_round_and_kind` (stage, round, kind, report, text round trip) | 4/4 pass |
+| unit tests (`t2p.sh unit`): `recording_challenger_is_transparent` (200 random programs over observe, digest observe, ext observe, sample, ext sample, sample_bits, check_witness, variable-length slices: same outputs and final state as the plain challenger), `recording_grind_matches_plain_grind_check`, `recording_clones_are_forks`, `divergence_reports_stage_run_and_kind` (stage, transcript run, kind incl. `Verdict`, report, text round trip), and since fix round 1 `merge_replays_reports_shape_rejections` (shape stop inside the header with a staged panic, staged replay stopping first, equal ops with a post-PCS rejection, same stop), `merge_replays_catches_drift_on_rejected_proofs`, `merge_replays_catches_a_staged_panic_on_accepted_proofs` | 7/7 pass (`unit-fib-race-20261123T103338.log`) |
 | `capture fib`, `capture zkop` | pass; CPU and GPU records agree; re-execution deterministic |
 | **CPU-vs-CPU, deterministic-grind mode, fib** (`T2P_DET=1 t2p.sh cpu fib`) | 2 runs: transcripts equal, proof bytes equal; replay guards pass; 7/7 positive controls; golden written. Then `T2P_REPEAT=3`: equal to each other and to the stored golden |
 | **G-DET, fib, 20 runs** (`T2P_DET=1 T2P_REPEAT=20`) | 20/20 transcripts and proof bytes identical, equal to the stored golden (`cpu-fib-det-20261123T095256.log`, 193.7 s) |
@@ -52,7 +52,7 @@ Consequence: a Metal run that does not produce a proof gives no transcript. Toda
 | CPU, first-wins grind (race) mode, fib | 2 runs: first divergence at event 569, `GrindWitness`, stage `logup_gkr` (the GKR PoW, 12 bits); proof bytes differ. As expected (E1) |
 | `compare` race golden vs det golden | first divergence at event 569 (`GrindWitness`): race witness 72826921, deterministic witness 77 (the smallest) |
 | Metal, fib, deterministic mode (`t2p.sh metal fib`) | stops in setup (preprocessed jagged tracegen) at the first unported kernel: "Metal kernel `generate_col_index` ... is not ported to MSL yet" (abort, exit 134). Expected until the W2 items port it; the harness is ready for the comparison |
-| Metal under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1` | same stop, no validation message, no pointer/residency report before it |
+| Metal under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1` | same stop, no validation message, no pointer/residency report before it. The first log did not show the `MTL_*` variables (the echo filter missed them); rerun in fix round 1 with `MTL_` and `GPU_RUN` in both filters: `metal-fib-det-20261123T103544.log` echoes `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`, both thresholds, and shows "Metal API Validation Enabled" / "Metal GPU Validation Enabled", then the same `generate_col_index` stop |
 
 Transcript shapes (both deterministic goldens; 3 grind checks each: LogUp-GKR, basefold batch, FRI):
 
@@ -61,17 +61,25 @@ Transcript shapes (both deterministic goldens; 3 grind checks each: LogUp-GKR, b
 | fib | 32 | 536 | 32,845 | 7,633 | 1,991 | 43,037 |
 | zkop | 32 | 496 | 32,603 | 7,389 | 2,271 | 42,791 |
 
-Positive controls (proof mutated in one field; the harness must name that stage, the mutated proof must fail, and the later zerocheck round must diverge later). fib, all pass:
+Positive controls (proof mutated in one field or one shape; the harness must name that stage (and, for the shape controls, the kind), the mutated proof must fail, and the later zerocheck round must diverge later). fib (`cpu-fib-det-20261123T103402.log`), 13/13 pass; zkop (`cpu-zkop-det-20261123T103446.log`) 13/13 pass with the same stages and kinds:
 
-| Mutation | First divergence | Verdict of the mutated proof |
+| Mutation | First divergence (event, stage, transcript run, kind) | Verdict of the mutated proof |
 |---|---|---|
-| `main_commitment[3] += 1` | event 222, `header`, round 0 (Mismatch) | logup_gkr: invalid proof of work witness |
-| GKR `round_proofs[0].numerator_1` | event 17253, `logup_gkr`, round 13 (Length) | inconsistent evaluation at round 0 |
-| GKR `round_proofs[mid].numerator_1` | event 20793, `logup_gkr`, round 188 | inconsistent evaluation at round 10 |
-| zerocheck `univariate_polys[0]` | event 33425, `zerocheck`, round 1 | inconsistency with claimed sum |
-| zerocheck `univariate_polys[3]` | event 33497, `zerocheck`, round 4 | sumcheck round inconsistency |
-| jagged sumcheck `univariate_polys[2]` | event 41122, `pcs`, round 3 | sumcheck round inconsistency |
-| jagged `merkle_tree_commitments[1]` | event 41090, `pcs`, round 1 | incorrect table sizes |
+| `main_commitment[3] += 1` | 222, `header`, run 0, Mismatch | logup_gkr: invalid proof of work witness |
+| GKR `round_proofs[0].numerator_1` | 17253, `logup_gkr`, run 13, Length | inconsistent evaluation at round 0 |
+| GKR `round_proofs[mid].numerator_1` | 20793, `logup_gkr`, run 188, Length | inconsistent evaluation at round 10 |
+| zerocheck `univariate_polys[0]` | 33425, `zerocheck`, run 1, Length | inconsistency with claimed sum |
+| zerocheck `univariate_polys[3]` | 33497, `zerocheck`, run 4, Length | sumcheck round inconsistency |
+| jagged sumcheck `univariate_polys[2]` | 41122, `pcs`, run 3, Length | sumcheck round inconsistency |
+| jagged `merkle_tree_commitments[1]` | 41090, `pcs`, run 1, Length | incorrect table sizes |
+| shape: `public_values[last] += 1` (past `num_pv_elts`) | 32, `header`, run 0, Length | shape: public values verification failed (verify_shard stopped after event 32 in stage vk; staged replay went on to 571 events) |
+| shape: first chip's `degree` one coordinate longer (leading zero) | 228, `header`, run 0, Length | shape: invalid shape (stopped after event 228 in stage header; staged replay went on to 26487) |
+| shape: `row_counts_and_column_counts` one round short | 568, `logup_gkr`, run 0, Length | shape: invalid shape (stopped after the header; staged replay went on to 41046) |
+| shape: main row count of the first table + 1 | 41090, `pcs`, run 1, Length | pcs: incorrect table sizes (the jagged PCS verifier's own check; both stop together) |
+| shape: GKR `chip_openings` one chip short | 568, `logup_gkr`, run 0, Length | shape: invalid shape (stopped after the header; staged replay went on to 26353) |
+| shape: `opened_values` one chip short | 227, `header`, run 0, Mismatch (chip count) | shape: invalid shape (stopped after event 561 in the header) |
+
+Before fix round 1 the shape cases made the harness panic with "the staged replay drifted from verify_shard" and no report (review experiment `scratch/sp1/W1/T2p/review-tests-r1/logs/exp-shape.log`). In none of the six real shape controls did the staged replay panic (it rejected the proof each time); the caught-panic path is covered by the `merge_replays_*` unit tests only. No real mutation reached the `Verdict` kind (a proof failing only the post-PCS row/column-count check needs row counts the jagged PCS verifier accepts); it is unit-tested.
 
 Harness mutation: removing the main-commitment observe from the staged replay is caught by guard 1 ("the staged replay drifted from verify_shard", `scratch/sp1/W1/T2p/mutation/`). Reverted.
 
@@ -79,8 +87,10 @@ Harness mutation: removing the main-commitment observe from the staged replay is
 
 | Fixture | CPU setup | CPU prove (shard) | replay + guards | peak RSS |
 |---|---|---|---|---|
-| fib (2^20 cycles) | 0.41-0.43 s | 8.66-9.01 s | 0.24-0.28 s | 6.63-6.68 GiB |
-| zkop shard 0 | 0.41-0.42 s | 13.30-13.55 s | 0.25 s | 16.65 GiB (`ru_maxrss`; `/usr/bin/time` 17.88 GB) |
+| fib (2^20 cycles) | 0.41-0.43 s | 8.66-9.20 s | 0.24-0.28 s | 6.63-6.68 GiB |
+| zkop shard 0 | 0.41-0.43 s | 13.30-13.55 s | 0.25-0.29 s | 16.61-16.65 GiB (`ru_maxrss`; `/usr/bin/time` 17.88 GB) |
+
+(Fix-round-1 runs fall in these ranges: fib 9.02-9.20 s prove, zkop 13.34-13.49 s, peaks 6.63 and 16.61 GiB.)
 
 No GPU-resident numbers: no Metal run gets past setup yet (G-MEM for the Metal path belongs to the first run that does).
 
@@ -94,7 +104,7 @@ No GPU-resident numbers: no Metal run gets past setup yet (G-MEM for the Metal p
 | G-VAL | Metal run under the validation layers: clean up to the unported kernel |
 | G-IR, G-BUD, G-PERF | not applicable (no kernel, no E2E); numbers above are recorded, not asserted |
 | G-MEM | CPU peaks recorded; Metal path not reachable yet |
-| G-REG | `cargo +1.97.1 fmt -p sp1-gpu-shard-prover`; `cargo clippy --release -p sp1-gpu-shard-prover --no-deps --all-targets -- -D warnings -A incomplete-features` clean (without `--no-deps` the run stops on the pre-existing `slop-whir` lint, as in X2/X5); no allow attribute added. The test file is macOS-only, the new dev-dependencies are in a macOS target table and no manifest enables a feature; `sp1-gpu/scripts/c1-preflight.sh` on the committed tree: see "C1 preflight" below. Docker CUDA/HIP/SYCL/Windows: C1 at the gate |
+| G-REG | fix round 1: same commands rerun on the new tree, clean, and `c1-preflight.sh` pass (`scratch/sp1/W1/T2p/c1-preflight3/`: lockfile, audit 205 files, check cuda/hip/sycl). Round 0: `cargo +1.97.1 fmt -p sp1-gpu-shard-prover`; `cargo clippy --release -p sp1-gpu-shard-prover --no-deps --all-targets -- -D warnings -A incomplete-features` clean (without `--no-deps` the run stops on the pre-existing `slop-whir` lint, as in X2/X5); no clippy allow attribute added (round 0 had a rustc `#[allow(non_camel_case_types)]` on the hand-written `getrusage` FFI; fix round 1 renamed the structs to `Rusage`/`Timeval` and removed it). The test file is macOS-only, the new dev-dependencies are in a macOS target table and no manifest enables a feature; `sp1-gpu/scripts/c1-preflight.sh` on the committed tree: see "C1 preflight" below. Docker CUDA/HIP/SYCL/Windows: C1 at the gate |
 
 ### C1 preflight
 
@@ -115,14 +125,14 @@ No GPU-resident numbers: no Metal run gets past setup yet (G-MEM for the Metal p
 
 ## Hand-offs
 
-- **Every W2 IOP item (I1, I2a-c, I3a-b, I4a-b, I5) and I6/V4/V5**: after porting, run `T2P_DET=1 sp1-gpu/tools/metal/t2p/t2p.sh metal fib` (then `zkop`). The report names the first divergence by stage and round against `cpu-det`; in deterministic mode the proof bytes must equal `cpu-det/proof.bin`. The Metal run currently stops at `generate_col_index` (jagged tracegen in setup; the T3 list has it under `generate_col_index (kernels)`).
+- **Every W2 IOP item (I1, I2a-c, I3a-b, I4a-b, I5) and I6/V4/V5**: after porting, run `T2P_DET=1 sp1-gpu/tools/metal/t2p/t2p.sh metal fib` (then `zkop`). The report names the first divergence by stage and transcript run (an observe-then-sample run inside the stage; map it to the protocol round from the event context the report prints) against `cpu-det`, also for wrongly shaped proofs (`shape: ...` verdict); in deterministic mode the proof bytes must equal `cpu-det/proof.bin`. The Metal run currently stops at `generate_col_index` (jagged tracegen in setup; the T3 list has it under `generate_col_index (kernels)`).
 - **V5 / recursion**: the harness covers the core `RiscvAir` shard; compress/shrink/wrap need their own `CoreSC` equivalent (the `RecordingGC` pattern carries over for the KoalaBear contexts; wrap needs a MultiField32 recording challenger).
 - **I2c** (device GKR rounds) and **I4b** (device jagged assist): their device-side observes are invisible to the prover but fully visible to this harness through the proof.
 - **P1-ELF/ZS5**: the fixtures depend on the CI ELFs in `~/zkminer/fixtures/sp1/elf` (sha256 checked at every run; artifact expiry E-W0-16).
 
 Verified vs assumed:
-- Verified: recording challenger transparency (unit test and, on every replay, final-state equality with the plain verifier); staged replay equals `verify_shard`; determinism of the CPU prover in the deterministic-grind mode (20 runs); CPU and GPU records of each fixture describe the same shard (summary hashes).
-- Assumed: that every divergence of the Metal prover's internal transcript shows in its proof (true for Fiat-Shamir: the verifier recomputes every challenge from the proof); that the summary fields cover every event list the two records could disagree on (they differ only in the Global byte lookups by construction).
+- Verified: recording challenger transparency (unit test and, on every replay, final-state equality with the plain verifier); staged replay equals `verify_shard` on accepted proofs and agrees on the common prefix on rejected ones (11 value and shape controls per fixture exercise the rejected path, 6 of them through a shape check the staged replay lacks); determinism of the CPU prover in the deterministic-grind mode (20 runs); CPU and GPU records of each fixture describe the same shard (hashes of every record field except the byte lookups, program and `global_dependencies_opt`).
+- Assumed: that every divergence of the Metal prover's internal transcript shows in its proof (true for Fiat-Shamir: the verifier recomputes every challenge from the proof); that the excluded fields (byte lookups, dependency counts) are the only ones the two records may legitimately differ in (they are filled by dependency generation, which differs by construction); that the staged replay's caught panics (if a future shape triggers one) leave no state behind that matters (the replay's log is per call; the verifier holds no global state).
 
 ## How to rerun
 
@@ -135,3 +145,17 @@ T2P_DET=1 T2P_REPEAT=20 sp1-gpu/tools/metal/t2p/t2p.sh cpu fib   # G-DET
 T2P_DET=1 sp1-gpu/tools/metal/t2p/t2p.sh metal fib
 T2P_A=.../cpu-det/transcript.txt T2P_B=.../metal-det/transcript-0.txt sp1-gpu/tools/metal/t2p/t2p.sh compare fib
 ```
+
+## Fix round 1 (review findings)
+
+| Finding | Fix |
+|---|---|
+| major (x2): a shape-invalid proof panicked the harness ("the staged replay drifted from verify_shard" / "staged Ok vs full Err") with no report | full `verify_shard` first; `merge_replays` (prefix rule on rejected proofs, caught staged panic, `shape: ...` verdict naming where it stopped); six shape controls; `Verdict` divergence kind |
+| minor: no `MTL_*` in the log env echo | `MTL_` and `GPU_RUN` in the `t2p.sh` and `env_echo` filters; validation rerun logged |
+| minor: thresholds not exported (E-W1-5) | `t2p.sh` exports both at the fixture value; harness asserts them and the Metal prover's `local_gpu_opts()` |
+| minor: `record_summary` comment overstated coverage | it now hashes every field (exhaustive destructuring); fixtures re-captured |
+| minor: `#[allow(non_camel_case_types)]` | CamelCase structs, attribute removed (`libc` not added) |
+| minor: `bytes[0]` compared for every Metal run | `bytes[i]` |
+| minor: "round" meant transcript run | renamed throughout (`transcript_runs`, `Divergence::run`, report text says "transcript run ... not a protocol round"); deriving the protocol round per stage was not done |
+
+Gates rerun: unit 7/7; capture fib and zkop; CPU-vs-CPU deterministic-grind fib and zkop (2 runs each equal, equal to the stored goldens, 13/13 controls); Metal fib under the validation layers (same unported-kernel stop, env now echoed); fmt, clippy (`-D warnings`, with and without the deterministic-grind feature), C1 preflight. G-DET 20-run not repeated (prover unchanged; the two-run and golden comparisons passed).
