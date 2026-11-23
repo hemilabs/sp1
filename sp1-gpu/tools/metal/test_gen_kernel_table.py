@@ -373,6 +373,36 @@ class GeneratorTests(unittest.TestCase):
                                           "[[max_total_threads_per_threadgroup(48)]]"),
                               "not a multiple of 32")
 
+    def test_compat_macros(self):
+        """compat.h's (F3) launch-bounds macro sets max_tg, and its parameter macros are not
+        CUDA arguments."""
+        macros = "constant P& p [[buffer(0)]], SP1_FAULT_ARG, SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS"
+        self.fx.write("crates/sys/metal/kernels/k.metal",
+                      self.kernel("args=ptr,u32 simd32", macros, "SP1_LAUNCH_BOUNDS(256)"))
+        self.assertEqual(self.fx.run()[0], 0)
+        self.assertIn("max_tg: 256,", (self.fx.root / g.TABLE_REL).read_text())
+        self.assert_gen_error(self.kernel("args=ptr,u32 max_tg=128", macros,
+                                          "SP1_LAUNCH_BOUNDS( 256 )"),
+                              "max_tg=128 but kernel add_kernel has")
+        self.assert_gen_error(self.kernel("args=ptr,u32 simd32", macros, "SP1_LAUNCH_BOUNDS(48)"),
+                              "not a multiple of 32")
+        # A kernel without CUDA arguments may still take the compat parameters.
+        self.fx.write("crates/sys/metal/kernels/k.metal",
+                      self.kernel("args=", "SP1_FAULT_ARG, SP1_KERNEL_INDEX_ARGS"))
+        self.assertEqual(self.fx.run()[0], 0)
+        # Any other bare macro is still a buffer parameter.
+        self.assert_gen_error(self.kernel("args=ptr,u32", macros + ", SP1_OTHER_ARG"),
+                              "one struct")
+        self.assert_gen_error(self.kernel("args=", "SP1_OTHER_ARG"), "args= is empty")
+        # A template's SP1_LAUNCH_BOUNDS is inherited by its host_name instantiation.
+        templ = KERNEL_METAL.replace("[[max_total_threads_per_threadgroup(512)]]",
+                                     "SP1_LAUNCH_BOUNDS(512)")
+        self.assertNotEqual(templ, KERNEL_METAL)
+        self.fx.write("crates/sys/metal/kernels/k.metal", templ)
+        self.assertEqual(self.fx.run()[0], 0)
+        table = (self.fx.root / g.TABLE_REL).read_text()
+        self.assertRegex(table, r'(?s)name: "mul_kernel",(?:(?!name:).)*max_tg: 512,')
+
     def coverage(self, defs, strict=False, include_off_path=False):
         saved = [(d, dict(d)) for d in (g.EXPECTED, g.OWNERS, g.OFF_PATH_OWNERS)]
         g.EXPECTED.clear()
