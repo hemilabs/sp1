@@ -1064,6 +1064,7 @@ fn metal_backend_selected() -> bool {
 /// - `SP1_METAL_CACHE_DIR`: the library cache, `~/Library/Caches/sp1-gpu/metal` by default; `off`
 ///   disables it.
 /// - `SP1_METAL_DEBUG_SOURCES=1`: record sources and line tables in the library.
+/// - `NUM_JOBS` (set by cargo): how many `metal` compiles run at once.
 fn build_metal_backend() {
     println!("cargo:rustc-cfg=metal_backend");
     for var in [
@@ -1106,6 +1107,8 @@ fn build_metal_backend() {
         cache_dir,
         macos_min: macos_min.clone(),
         debug_sources: env::var("SP1_METAL_DEBUG_SOURCES").is_ok_and(|v| v == "1"),
+        // cargo's `-j` (it does not change the result, so it is not a rerun trigger).
+        jobs: env::var("NUM_JOBS").ok().and_then(|v| v.parse().ok()),
     };
     let built = build.build(&toolchain).unwrap_or_else(|e| panic!("{e}"));
     // Inputs outside metal/ (a header reached by a relative include) are tracked one by one.

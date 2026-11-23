@@ -14,6 +14,11 @@
 //! A key equal to the one in `OUT_DIR` reuses that library. A key found in the cache directory
 //! copies the cached library. Otherwise the kernels are compiled and the cache is filled.
 //!
+//! Every reuse is checked against the library's SHA-256: the `OUT_DIR` key file records it, and a
+//! cache entry starts with it. Before a new library is written to `OUT_DIR`, the old key file and
+//! record are removed, and the key file is written last, so an interrupted or failed build never
+//! leaves a key beside a library built from other sources.
+//!
 //! The minimum macOS goes into the flags, the key and the `.buildinfo` record. Before a library is
 //! used, the AIR target triples it embeds are checked against that minimum (E14 and P1-R0MIN: a
 //! default compile records the SDK's macOS 27.2 and AIR v29).
@@ -35,7 +40,9 @@ const METAL_OPT: &str = "-O2";
 /// The minimum macOS when `ZKMINER_MACOS_MIN` is unset: the zk-miner kit's (`assemble-macos.sh`).
 const DEFAULT_MACOS_MIN: &str = "26.0";
 /// Changes whenever the key's layout changes, so an old cache entry never matches.
-const KEY_FORMAT: &str = "sp1-gpu-metal-build-v1";
+const KEY_FORMAT: &str = "sp1-gpu-metal-build-v2";
+/// The first line of a cache entry. The second is the SHA-256 of the library that follows.
+const CACHE_MAGIC: &str = "sp1-gpu-metallib-cache-v1";
 
 /// The minimum macOS the kernels are built for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,8 +248,12 @@ pub struct MetalBuild {
     /// The minimum macOS.
     pub macos_min: MacosMin,
     /// Records sources and line tables in the library (`-frecord-sources -gline-tables-only`) for
-    /// GPU debugging and profiling.
+    /// GPU debugging and profiling. The recorded paths are absolute, so the key then includes the
+    /// crate directory and another checkout never reuses the library.
     pub debug_sources: bool,
+    /// How many `metal` processes run at once (cargo's `NUM_JOBS`). `None` means the available
+    /// parallelism, at most 16.
+    pub jobs: Option<usize>,
 }
 
 /// What [`MetalBuild::build`] produced.
@@ -350,6 +361,10 @@ impl MetalBuild {
         add("tools", tc.fingerprint.as_bytes());
         add("sdk", format!("{} {}", tc.sdk, tc.sdk_version).as_bytes());
         add("macos_min", self.macos_min.label().as_bytes());
+        if self.debug_sources {
+            let crate_dir = canonical(&self.crate_dir)?;
+            add("debug_crate_dir", crate_dir.to_string_lossy().as_bytes());
+        }
         for flag in self.flags() {
             add("flag", flag.as_bytes());
         }
@@ -377,38 +392,48 @@ impl MetalBuild {
         let buildinfo = self.out_dir.join(format!("{METALLIB_NAME}.buildinfo"));
 
         let cached = self.cache_dir.as_ref().map(|dir| dir.join(format!("{key}.metallib")));
-        let origin = if metallib.is_file()
-            && buildinfo.is_file()
-            && fs::read_to_string(&key_file).is_ok_and(|k| k == key)
-        {
-            let bytes =
-                fs::read(&metallib).map_err(|e| format!("reading {}: {e}", metallib.display()))?;
+        // OUT_DIR is reused only when its key file names this key and the hash of the library that
+        // is there now.
+        let record = if buildinfo.is_file() { fs::read_to_string(&key_file).ok() } else { None };
+        let reusable = record
+            .filter(|record| record.lines().next() == Some(key.as_str()))
+            .and_then(|record| {
+                let bytes = fs::read(&metallib).ok()?;
+                (record.lines().nth(1) == Some(sha256_hex(&bytes).as_str())).then_some(bytes)
+            });
+        let (origin, bytes) = if let Some(bytes) = reusable {
             self.check_targets(&bytes, &metallib)?;
-            Origin::OutDir
-        } else if let Some(cached) = cached.as_ref().filter(|p| p.is_file()) {
-            let bytes =
-                fs::read(cached).map_err(|e| format!("reading {}: {e}", cached.display()))?;
-            self.check_targets(&bytes, cached)?;
-            write_atomically(&metallib, &bytes)?;
-            Origin::Cache
+            (Origin::OutDir, bytes)
         } else {
-            let bytes = self.compile(tc, &sources)?;
-            self.check_targets(&bytes, &metallib)?;
-            write_atomically(&metallib, &bytes)?;
-            if let Some(cached) = &cached {
-                if let Some(dir) = cached.parent() {
-                    fs::create_dir_all(dir)
-                        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+            // The old key and record go first: from here until the new key is written, OUT_DIR
+            // holds no key at all, so a build that stops in between is never reused.
+            for stale in [&key_file, &buildinfo] {
+                match fs::remove_file(stale) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("removing {}: {e}", stale.display())),
                 }
-                write_atomically(cached, &bytes)?;
             }
-            Origin::Compiled
+            match cached.as_ref().and_then(|p| Some((read_cache_entry(p)?, p))) {
+                Some((bytes, path)) => {
+                    self.check_targets(&bytes, path)?;
+                    write_atomically(&metallib, &bytes)?;
+                    (Origin::Cache, bytes)
+                }
+                None => {
+                    let bytes = self.compile(tc, &sources)?;
+                    self.check_targets(&bytes, &metallib)?;
+                    write_atomically(&metallib, &bytes)?;
+                    if let Some(cached) = &cached {
+                        write_cache_entry(cached, &bytes)?;
+                    }
+                    (Origin::Compiled, bytes)
+                }
+            }
         };
         if origin != Origin::OutDir {
-            let bytes =
-                fs::read(&metallib).map_err(|e| format!("reading {}: {e}", metallib.display()))?;
             write_atomically(&buildinfo, self.buildinfo(tc, &key, &sources, &bytes).as_bytes())?;
-            write_atomically(&key_file, key.as_bytes())?;
+            write_atomically(&key_file, format!("{key}\n{}\n", sha256_hex(&bytes)).as_bytes())?;
         }
         Ok(MetalBuildOutput { metallib, buildinfo, key, inputs, origin })
     }
@@ -418,11 +443,12 @@ impl MetalBuild {
         let flags = self.flags();
         let air_dir = self.out_dir.join("air");
         let _ = fs::remove_dir_all(&air_dir);
-        let jobs = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 16)
-            .min(sources.len());
+        let jobs = self
+            .jobs
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16)
+            })
+            .clamp(1, sources.len().max(1));
         let queue = std::sync::Mutex::new(sources.iter().collect::<VecDeque<_>>());
         let failures = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -594,6 +620,26 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("renaming to {}: {e}", path.display()))
+}
+
+/// Reads the cache entry at `path`: [`CACHE_MAGIC`], the SHA-256 of the library, and the library.
+/// A missing, truncated or corrupt entry is `None`, a miss, and the compile that follows replaces
+/// it.
+fn read_cache_entry(path: &Path) -> Option<Vec<u8>> {
+    let entry = fs::read(path).ok()?;
+    let rest = entry.strip_prefix(CACHE_MAGIC.as_bytes())?.strip_prefix(b"\n")?;
+    let (hash, bytes) = (rest.get(..64)?, rest.get(64..)?.strip_prefix(b"\n")?);
+    (sha256_hex(bytes).as_bytes() == hash).then(|| bytes.to_vec())
+}
+
+/// Stores `bytes` as the cache entry at `path` (see [`read_cache_entry`]).
+fn write_cache_entry(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let mut entry = format!("{CACHE_MAGIC}\n{}\n", sha256_hex(bytes)).into_bytes();
+    entry.extend_from_slice(bytes);
+    write_atomically(path, &entry)
 }
 
 /// The distinct AIR target triples (`air64_v28-apple-macosx26.0.0`) that `bytes` contains.

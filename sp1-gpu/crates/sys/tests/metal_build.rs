@@ -3,7 +3,9 @@
 //! - the cache key follows the sources, recursively included headers, unrelated files and the
 //!   minimum macOS;
 //! - the AIR target triples and the build record;
-//! - reuse from `OUT_DIR` and from the cache.
+//! - reuse from `OUT_DIR` and from the cache, and that a failed build, a corrupt library or a
+//!   corrupt cache entry is never reused;
+//! - the `foreign-types-macros` pin in `Cargo.lock`.
 //!
 //! Needs the Metal toolchain on PATH or in `METAL_TC`. That always holds in a Metal build, which is
 //! the only build this test is compiled into.
@@ -64,6 +66,7 @@ fn tree(root: &Path) -> MetalBuild {
         cache_dir: Some(root.join("cache")),
         macos_min: MacosMin::parse(None).unwrap(),
         debug_sources: false,
+        jobs: Some(2),
     }
 }
 
@@ -192,12 +195,120 @@ fn key_follows_sources_includes_and_min_macos() {
 
     // Debug sources are another key too.
     let dbg = MetalBuild { debug_sources: true, ..build.clone() };
-    assert_ne!(dbg.build(&tc).unwrap().key, first.key);
+    let dbg_key = dbg.build(&tc).unwrap().key;
+    assert_ne!(dbg_key, first.key);
 
-    // The same sources in another directory get the same key (paths are crate-relative).
+    // The same sources in another directory get the same key (paths are crate-relative), except
+    // with debug sources, whose library records absolute paths into its own checkout.
     let other = fresh_dir("key-copy");
-    let copy = tree(&other);
-    assert_eq!(MetalBuild { cache_dir: None, ..copy }.build(&tc).unwrap().key, first.key);
+    let copy = MetalBuild { cache_dir: None, ..tree(&other) };
+    assert_eq!(copy.build(&tc).unwrap().key, first.key);
+    assert_ne!(MetalBuild { debug_sources: true, ..copy }.build(&tc).unwrap().key, dbg_key);
+}
+
+fn kernel_v(n: u32) -> String {
+    format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n\
+         kernel void kv{n}(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) \
+         {{ o[i] = {n}; }}\n"
+    )
+}
+
+fn contains(bytes: &[u8], name: &str) -> bool {
+    bytes.windows(name.len()).any(|w| w == name.as_bytes())
+}
+
+/// A build that fails after the new library is in `OUT_DIR` (here: the cache cannot be written)
+/// must not leave the old key beside it. Going back to the old sources then compiles again instead
+/// of reusing the other sources' library (review finding, round 1).
+#[test]
+fn failed_build_is_never_reused() {
+    let tc = toolchain();
+    let root = fresh_dir("failed");
+    let kernel = root.join("kernels/a.metal");
+    write(&kernel, &kernel_v(1));
+    fs::create_dir_all(root.join("include")).unwrap();
+    let build = MetalBuild {
+        crate_dir: root.clone(),
+        kernels_dir: root.join("kernels"),
+        include_dirs: vec![root.join("include")],
+        out_dir: root.join("out"),
+        cache_dir: Some(root.join("cache")),
+        macos_min: MacosMin::parse(None).unwrap(),
+        debug_sources: false,
+        jobs: Some(2),
+    };
+    let v1 = build.build(&tc).unwrap();
+    assert_eq!(v1.origin, Origin::Compiled);
+
+    write(&kernel, &kernel_v(2));
+    fs::write(root.join("notadir"), "x").unwrap();
+    let broken = MetalBuild { cache_dir: Some(root.join("notadir/sub")), ..build.clone() };
+    let err = broken.build(&tc).unwrap_err();
+    assert!(err.contains("notadir"), "{err}");
+    assert!(!root.join("out/sp1_gpu.metallib.key").exists(), "a key survived the failed build");
+    assert!(!root.join("out/sp1_gpu.metallib.buildinfo").exists());
+
+    write(&kernel, &kernel_v(1));
+    let back = MetalBuild { cache_dir: None, ..build }.build(&tc).unwrap();
+    assert_eq!((back.origin, &back.key), (Origin::Compiled, &v1.key));
+    let lib = fs::read(&back.metallib).unwrap();
+    assert!(contains(&lib, "kv1") && !contains(&lib, "kv2"));
+}
+
+/// A library in `OUT_DIR` or a cache entry whose bytes no longer match its recorded hash is not
+/// used, even when it still embeds a valid AIR triple.
+#[test]
+fn corrupt_libraries_are_not_reused() {
+    let tc = toolchain();
+    let root = fresh_dir("corrupt");
+    let build = tree(&root);
+    let first = build.build(&tc).unwrap();
+    let good = fs::read(&first.metallib).unwrap();
+
+    // OUT_DIR: one flipped byte, triples intact. The good copy comes back from the cache.
+    let mut bad = good.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xff;
+    assert!(!air_targets(&bad).is_empty());
+    fs::write(&first.metallib, &bad).unwrap();
+    let again = build.build(&tc).unwrap();
+    assert_eq!(again.origin, Origin::Cache);
+    assert_eq!(fs::read(&again.metallib).unwrap(), good);
+
+    // The cache: a truncated entry is a miss, and the compile that follows repairs it.
+    let entry = root.join(format!("cache/{}.metallib", first.key));
+    let full = fs::read(&entry).unwrap();
+    fs::write(&entry, &full[..full.len() - 16]).unwrap();
+    let fresh = MetalBuild { out_dir: root.join("out2"), ..build.clone() };
+    assert_eq!(fresh.build(&tc).unwrap().origin, Origin::Compiled);
+    let fresh = MetalBuild { out_dir: root.join("out3"), ..build };
+    let repaired = fresh.build(&tc).unwrap();
+    assert_eq!(repaired.origin, Origin::Cache);
+    assert_eq!(
+        fs::read(&repaired.metallib).unwrap(),
+        fs::read(root.join("out2/sp1_gpu.metallib")).unwrap()
+    );
+}
+
+/// `foreign-types-macros` 0.2.4 (from `metal` 0.29 through foreign-types 0.5) pulls in syn 3;
+/// 0.2.3, risc0's version, uses syn 2. No manifest can hold the pin without naming a new direct
+/// dependency, so this test holds it: a `cargo update` that moves it fails here.
+#[test]
+fn cargo_lock_keeps_foreign_types_macros_pin() {
+    let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Cargo.lock");
+    let lock = fs::read_to_string(&lock).unwrap_or_else(|e| panic!("{}: {e}", lock.display()));
+    let versions = |name: &str| -> Vec<String> {
+        let header = format!("name = \"{name}\"\n");
+        lock.split("[[package]]\n")
+            .filter_map(|p| p.strip_prefix(&header))
+            .filter_map(|p| p.lines().next()?.strip_prefix("version = \"")?.strip_suffix('"'))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(versions("foreign-types-macros"), ["0.2.3"]);
+    let syn = versions("syn");
+    assert!(syn.iter().all(|v| !v.starts_with("3.")), "syn 3 in Cargo.lock: {syn:?}");
 }
 
 #[test]
