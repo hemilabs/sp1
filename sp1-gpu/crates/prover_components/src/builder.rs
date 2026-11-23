@@ -66,8 +66,9 @@ fn separate_recursion_stream() -> bool {
 /// the compress prover has its own stream (rsp-compressed -2.4 s on top of it on an RTX 5090);
 /// without it, more workers made no measurable difference.
 ///
-/// Never on Metal: gnark-ffi's `host_memory::available()` is `None` on macOS (E-W0-10), and the
-/// Metal tier sets the core worker count itself (`MetalTier::num_core_workers`).
+/// Never on Metal (E-W0-10): the Metal tier sets the core worker count itself
+/// (`MetalTier::num_core_workers`), whatever `host_memory::available()` says (on Metal, the
+/// working-set budget's figure, [`metal_host_memory_available`]).
 fn more_core_workers(separate_recursion_stream: bool) -> bool {
     !is_metal()
         && separate_recursion_stream
@@ -121,6 +122,81 @@ pub fn check_gpu_sizing() -> Result<(), MetalSizingError> {
         metal_sizing()?;
     }
     Ok(())
+}
+
+/// Metal: the memory this process can still use, as gnark-ffi's `host_memory::available()` reports
+/// it once [`register_metal_host_memory`] has run (E-W0-10; it is `None` on macOS otherwise). A
+/// Mac's GPU and host share one pool, so it is taken from the working-set budget: the smaller of
+/// - the budget's free bytes (`cuda_mem_get_info`: the budget less the GPU allocator's bytes in use
+///   and the host reserve), and
+/// - the budget less this process's `phys_footprint` (the pages it has touched: its heap, the
+///   executor's records and the shared buffers it has written),
+///
+/// since the allocator counts buffers it has not touched yet and the footprint counts the heap.
+/// `None` without a Metal device. The final wrap's choices read it: they give back the core
+/// shards' recycled event buffers below 64 GiB (so always on a Mac below 96 GB), limit the CPU
+/// Groth16 helper's Go heap below 18 GiB, and check the host memory of a forced GPU wrap and of
+/// prestarting its helper (never chosen on Metal: `groth16_gpu` is false).
+pub fn metal_host_memory_available() -> Option<u64> {
+    let (free, total) = cuda_memory_info().ok()?;
+    let by_budget = free as u64;
+    Some(match phys_footprint() {
+        Some(footprint) => by_budget.min((total as u64).saturating_sub(footprint)),
+        None => by_budget,
+    })
+}
+
+/// This process's `phys_footprint` (what Activity Monitor and memguard count), from
+/// `proc_pid_rusage`.
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> Option<u64> {
+    /// `struct rusage_info_v0` (`<sys/resource.h>`).
+    #[repr(C)]
+    struct RusageInfoV0 {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
+    }
+    const RUSAGE_INFO_V0: i32 = 0;
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: plain data, filled in by the call below.
+    let mut info: RusageInfoV0 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a `rusage_info_v0`, the struct the flavor asks for, valid for writes.
+    let rc = unsafe {
+        proc_pid_rusage(
+            std::process::id() as i32,
+            RUSAGE_INFO_V0,
+            (&mut info as *mut RusageInfoV0).cast(),
+        )
+    };
+    (rc == 0).then_some(info.phys_footprint)
+}
+
+/// Elsewhere unused: the query is registered on Metal only.
+#[cfg(not(target_os = "macos"))]
+fn phys_footprint() -> Option<u64> {
+    None
+}
+
+/// On Metal, makes gnark-ffi's `host_memory::available()` answer with
+/// [`metal_host_memory_available`] for the rest of the process (E-W0-10), so that the final wrap's
+/// host-memory choices (see there) are made from the working-set budget, not from "unknown". Called
+/// by [`try_cuda_worker_builder_with_machine`]; does nothing on CUDA, HIP and SYCL.
+pub fn register_metal_host_memory() {
+    #[cfg(target_os = "macos")]
+    if is_metal() {
+        sp1_recursion_gnark_ffi::host_memory::set_unified_memory_query(metal_host_memory_available);
+    }
 }
 
 /// [`metal_sizing`] for the helpers that run after [`check_gpu_sizing`]: a caller that skipped the
@@ -404,6 +480,8 @@ pub async fn try_cuda_worker_builder_with_machine(
 ) -> Result<SP1WorkerBuilder<SP1CudaProverComponents>, MetalSizingError> {
     check_gpu_sizing()?;
     let metal = if is_metal() { Some(metal_sizing()?) } else { None };
+    // Before anything reads `host_memory::available()` (the worker config below, the final wrap).
+    register_metal_host_memory();
 
     // gnark's Groth16 prover runs its quotient polynomial and MSMs on this GPU where the build has
     // them (HIP and SYCL; SP1_GROTH16_GPU=0 keeps them on the CPU).
@@ -681,7 +759,9 @@ pub async fn try_cuda_worker_builder_with_machine(
                 config.prover_config.core_prover_config.num_core_workers = GPU_NUM_CORE_WORKERS;
             }
             // `SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE` still overrides.
+            // Not on Metal, where the tier sets the cache (below).
             if std::env::var("SP1_WORKER_NORMALIZE_PROGRAM_CACHE_SIZE").is_err()
+                && !is_metal()
                 && sp1_recursion_gnark_ffi::host_memory::available()
                     .is_some_and(|bytes| bytes >= GPU_NORMALIZE_PROGRAM_CACHE_MIN_AVAILABLE_RAM)
             {

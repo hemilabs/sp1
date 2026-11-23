@@ -117,6 +117,16 @@ fn metal_sizing_cases() {
     );
 }
 
+/// E-W0-10: the final wrap's host-memory choices are made from the working-set budget on Metal.
+#[test]
+fn metal_host_memory_query() {
+    if !metal() || is_child() {
+        return;
+    }
+    run_child("child_host_memory", &[]);
+    run_child("child_host_memory", &[("SP1_METAL_MAX_WORKING_SET_BYTES", "16G")]);
+}
+
 /// The parent of the allocation test, separate so that it can run under an exclusive gpu-run: it
 /// allocates the start-up trace buffers of this Mac's tier (about 3 GiB of shared buffers).
 #[test]
@@ -228,15 +238,65 @@ fn child_startup_buffers() {
         "{bytes} {expected}"
     );
     assert!(bytes <= 4 * GIB, "start-up trace buffers {bytes} bytes");
+    // The shrink program's setup at engine start (`ShrinkProver::new`) takes one shrink buffer from
+    // the lazy pool, which then grows it: what Setup holds once the engine has started. This is a
+    // model of the builder's pools (the real builder needs H1b's TaskScope); T3/V2 re-measure on
+    // the real Setup.
+    let shrink_setup = trace_buffers::<u32>(sizes.shrink, 1, false);
+    let with_setup = in_use() - before;
+    assert!(
+        with_setup >= bytes + sizes.shrink as u64 * 4
+            && with_setup <= bytes + sizes.shrink as u64 * 4 + 16384,
+        "{with_setup} {bytes}"
+    );
+    assert!(with_setup <= 4 * GIB, "start-up trace buffers with the shrink setup {with_setup}");
     // CUDA's sizing on this Mac: 402,653,184 elements and 4 eager buffers per prover.
     let cuda_sizes =
         sp1_gpu_prover::metal_tier::TraceBufferSizes { core: 402_653_184 + (1 << 21), ..sizes };
     let cuda = startup_trace_buffer_bytes(cuda_sizes, 4, false);
     eprintln!(
         "start-up trace buffers: {bytes} bytes ({:.2} GiB) measured, {expected} predicted; \
-         CUDA sizing on this Mac would allocate {cuda} bytes ({:.2} GiB)",
+         {with_setup} bytes ({:.2} GiB) with the shrink setup's buffer; CUDA sizing on this Mac \
+         would allocate {cuda} bytes ({:.2} GiB)",
         bytes as f64 / GIB as f64,
+        with_setup as f64 / GIB as f64,
         cuda as f64 / GIB as f64
     );
-    drop((core, recursion, shrink, wrap));
+    drop((core, recursion, shrink, wrap, shrink_setup));
+}
+
+/// gnark-ffi's `host_memory::available()` is unknown on macOS until the Metal prover registers its
+/// query, then the working-set budget's figure: the budget's free bytes, less what this process
+/// allocates or touches.
+#[test]
+fn child_host_memory() {
+    if !is_child() {
+        return;
+    }
+    use sp1_recursion_gnark_ffi::host_memory;
+    assert_eq!(host_memory::available(), None, "unknown on macOS before the registration");
+    sp1_gpu_prover::register_metal_host_memory();
+    let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    let a0 = host_memory::available().expect("registered");
+    assert_eq!(host_memory::available_on_any_host().map(|a| a <= a0 + GIB), Some(true));
+    assert!(a0 <= free as u64, "{a0} {free}");
+    // What the final wrap decides from it (sp1-prover's `release_recycled_event_buffers_if_short`
+    // below 64 GiB; gnark-ffi's CPU helper heap limit below 18 GiB).
+    assert!(a0 < 64 * GIB);
+    // A shared buffer the allocator holds counts, touched or not (512 MiB: a --light run).
+    let held = trace_buffers::<u32>(1 << 27, 1, false);
+    let a1 = host_memory::available().unwrap();
+    assert!(a1 + GIB / 2 <= a0 + 16384, "{a0} -> {a1} after a 512 MiB buffer");
+    // So does heap memory this process touches (its phys_footprint).
+    let heap = vec![1u8; 1 << 29];
+    let a2 = host_memory::available().unwrap();
+    assert!(a2 <= (total as u64).saturating_sub(GIB / 2), "{a2} {total}");
+    eprintln!(
+        "host memory available: {a0} bytes ({:.2} GiB) of a {total}-byte budget; {a1} with a \
+         512 MiB buffer; {a2} with 512 MiB of heap touched besides; CPU helper heap limit below 18 \
+         GiB: {}",
+        a0 as f64 / GIB as f64,
+        if a0 < 18 * GIB { "yes" } else { "no" }
+    );
+    drop((held, heap));
 }

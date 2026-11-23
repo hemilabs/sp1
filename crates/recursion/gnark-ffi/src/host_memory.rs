@@ -8,12 +8,34 @@ use std::path::Path;
 /// workers), host RAM says nothing about what this process may use. Page cache the kernel can drop
 /// counts as available, as it does in `MemAvailable`: a prover reads ~7.5 GB of circuit files each
 /// Groth16 proof, which its cgroup is charged for.
+///
+/// On macOS, where there is no `/proc`, it is what [`set_unified_memory_query`] registered (the
+/// Metal prover registers one; docs/metal-port/PLAN.md E-W0-10), and unknown without one.
 pub fn available() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    if let Some(query) = UNIFIED_MEMORY_QUERY.get() {
+        return query();
+    }
     available_from(
         std::fs::read_to_string("/proc/meminfo").ok().as_deref(),
         std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
         Path::new("/sys/fs/cgroup"),
     )
+}
+
+/// [`set_unified_memory_query`]'s query.
+#[cfg(target_os = "macos")]
+static UNIFIED_MEMORY_QUERY: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// macOS only: makes [`available`] (and so the final wrap's choices: giving back the recycled event
+/// buffers, the CPU helper's heap limit, the GPU wrap's host-memory check, prestarting) ask `query`
+/// for the rest of the process. A Mac's GPU shares the host's memory, so the Metal prover answers
+/// from its working-set budget (docs/metal-port/PLAN.md E-W0-10). The first registration wins.
+/// Nothing registers one on other hosts, nor on a Mac without the Metal prover, where [`available`]
+/// stays unknown, as before.
+#[cfg(target_os = "macos")]
+pub fn set_unified_memory_query(query: fn() -> Option<u64>) {
+    let _ = UNIFIED_MEMORY_QUERY.set(query);
 }
 
 /// [`available`], or on Windows, where that is unknown, the physical memory the system reports

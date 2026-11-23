@@ -24,7 +24,8 @@
 //!   and the system allocator below that;
 //! - on macOS (the Metal prover) the system allocator, whatever the RAM: mimalloc's retention and
 //!   [`keep_warm`] were measured on Linux CUDA hosts only, and a Mac's GPU shares the host's memory
-//!   (docs/metal-port/PLAN.md V1′, E-W0-10; parity item PAR8);
+//!   (docs/metal-port/PLAN.md V1′, E-W0-10; parity item PAR8). A forced mimalloc gets no
+//!   large-block cache there, as before;
 //! - with mimalloc, `SP1_HOST_LARGE_BLOCK_MIB` sets the large-block size (`0` turns the cache
 //!   off) and `SP1_HOST_LARGE_BLOCK_CACHE_GIB` the cache size (at most a quarter of the RAM).
 //!
@@ -179,7 +180,11 @@ fn decide(large_pages: bool) -> u8 {
             let cache =
                 env_usize(c"SP1_HOST_LARGE_BLOCK_CACHE_GIB").map_or(LARGE_BLOCK_CACHE, |g| g << 30);
             let ram = host_ram_bytes().min(usize::MAX as u64) as usize;
-            large::CACHE_LIMIT.store(cache.min(ram / 4), Ordering::Relaxed);
+            // macOS (mimalloc only when SP1_HOST_ALLOCATOR forces it): no large-block cache, as
+            // before `host_ram_bytes` knew a Mac's RAM. It was tuned on Linux CUDA hosts, and on a
+            // Mac it would keep up to a quarter of the memory the GPU shares (E-W0-10, PAR8).
+            let cap = if cfg!(target_os = "macos") { 0 } else { ram / 4 };
+            large::CACHE_LIMIT.store(cache.min(cap), Ordering::Relaxed);
             large::MIN_SIZE.store(min, Ordering::Relaxed);
         }
     }
@@ -490,6 +495,35 @@ mod tests {
             assert_eq!(host_allocator_name(), "system");
             assert!(!keep_warm());
         }
+    }
+
+    /// A forced mimalloc on macOS keeps no large-block cache, as before `host_ram_bytes` read
+    /// `hw.memsize` (it would otherwise be a quarter of the RAM). In a child process, since the
+    /// choice is made once per process.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_forced_mimalloc_keeps_no_large_block_cache() {
+        const CHILD: &str = "SP1_HOST_ALLOC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(host_allocator_name(), "mimalloc");
+            assert_eq!(large::CACHE_LIMIT.load(Ordering::Relaxed), 0);
+            assert!(!keep_warm());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::macos_forced_mimalloc_keeps_no_large_block_cache",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("SP1_HOST_ALLOCATOR", "mimalloc")
+            .env("SP1_HOST_LARGE_BLOCK_CACHE_GIB", "4")
+            .env_remove("SP1_HOST_KEEP_WARM")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     #[test]

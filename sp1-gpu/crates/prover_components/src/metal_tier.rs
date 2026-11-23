@@ -178,7 +178,9 @@ pub struct MetalSizingError {
 
 impl fmt::Display for MetalSizingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let gib = |b: u64| b as f64 / GIB as f64;
+        // Rounded down to hundredths, so that a budget just under the minimum never prints as
+        // equal to it (14 GiB - 1 byte reads 13.99).
+        let gib = |b: u64| (b as f64 / GIB as f64 * 100.0).floor() / 100.0;
         write!(
             f,
             "Metal GPU working-set budget {:.2} GiB ({} bytes) is below the SP1 Metal prover's \
@@ -248,6 +250,10 @@ mod tests {
             assert!(msg.contains("below the SP1 Metal prover's minimum"), "{msg}");
             assert!(msg.contains("SP1_METAL_MAX_WORKING_SET_BYTES"), "{msg}");
         }
+        // One byte under the floor never reads as the floor itself.
+        let msg = metal_tier(METAL_MIN_BUDGET - 1).unwrap_err().to_string();
+        assert!(msg.starts_with("Metal GPU working-set budget 13.99 GiB"), "{msg}");
+        assert!(msg.contains("minimum of 14.00 GiB"), "{msg}");
     }
 
     #[test]
