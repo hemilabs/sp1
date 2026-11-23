@@ -609,3 +609,130 @@ Assumptions:
 | Wave renumbering: W5 Groth16 (was optional W8), W6 optimisation, W7 parity (absorbs old W5 tracegen), W8 shared crate (was W7) | §6 | Owner D1/D3/X4 |
 | Estimates: W0 0.5 day; W1 3–4 days (23 items); W2 5–7 days (12); W3 3–4 days (9); correct E2E 12–16 days (51 items, was 8–12/47); beta-ready 16–21 days (64, was 12–16/~60); W5 4–5 days; W7 8–12 days; full parity optimised ~6–9 weeks (~95 items) | §9 | CRITIQUE §4 plus the new mainline scope |
 | Section 12 split into resolved (dated) and open decisions | §12 | Owner decisions 2026-11-22 |
+
+---
+
+## Errata after Wave 0 (2026-11-22)
+
+The W0 gate was checked on 2026-11-22. **Verdict: PASS.**
+- The P1-BUILD blocker list is filed in `notes/P1-BUILD.md`.
+- The 7 ELFs are in `~/zkminer/fixtures/sp1/elf`, and `shasum -c SHA256SUMS` passes.
+- P1-ZKOP completed within its 30 GiB bound, peaking at 22.98 GiB. That run needed the settings correction E-W0-1.
+
+Measured numbers are in `BASELINES-SP1.md` §0. The item notes are `notes/P1-*.md`. The plan body above is
+unchanged; these errata are what the W0 measurements change for W1 and later waves.
+
+**Settings and sizing**
+- **E-W0-1. `SP1_GPU_ELEMENT_THRESHOLD` has no effect on the CPU prover.**
+  - The CPU prover reads `ELEMENT_THRESHOLD` (`crates/core/executor/src/opts.rs:146`, default 402,653,184).
+    Only `prover_components/src/builder.rs:171` reads the GPU variable.
+  - Consequence for §1 "CPU baseline" and §8 "CPU floor": the 31.5M-cycle "134M tier" row (148.5 s, 24.9 GB)
+    actually ran at 402M.
+  - With the P1-ZKOP settings as written in the item, the CPU prover went past 30 GiB within 31 s.
+  - Every later CPU-path run must set `ELEMENT_THRESHOLD`. That covers T2′ fixture capture, V2's CPU compress
+    and any CPU reference run.
+  - V1′'s tier table must state which variable it sets on each path and test that the value takes effect.
+- **E-W0-2. New CPU reference for §8.**
+  - Measured: `zkop-mix` compressed took 441.398 s `stark_secs`, which is 0.113 M c/s. That run used
+    `ELEMENT_THRESHOLD=134217728`, `TRACE_CHUNK_SLOTS=2`, 1 core worker and 8 recursion workers. Peak group
+    footprint was 22.98 GiB.
+  - Derived from that figure:
+    - the plan's "≈ 5× CPU" for M-2 (1.0 M c/s) becomes about 8.8×;
+    - "≈ 13× CPU" for M-3 (2.7 M c/s) becomes about 23.9×;
+    - against the CPU floor, M-1 means beating 441 s on `zkop-mix`.
+  - The 0.21 M c/s figure is from shorter or core-mode runs and is not the `stark_secs` reference.
+- **E-W0-3. Compress is on the scoring path, as R2 assumed.**
+  - Compress is 38.8 % of `stark_secs` on the CPU (30.2 % not overlapped with core).
+  - Normalize (lift) is 75 % of compress time.
+  - Each normalize step recommits the normalize program's preprocessed trace: 0.67 s of a 5.3 s step, which
+    reduce does not pay.
+  - **New O-item candidate (W6):** a fixed or cached normalize pk (`SP1_WORKER_USE_FIXED_PK` or equivalent). It
+    is a config probe plus a parity check, not a kernel.
+- **E-W0-4. V2 memory.**
+  - The CPU compress path with 8 recursion workers held about 23 GiB of `phys_footprint` on the CPU prover.
+  - In V2 (hybrid: Metal core plus CPU compress), both share the one unified pool, so V2 runs with 1 recursion
+    worker. Its budget run counts CPU compress memory together with GPU-resident bytes.
+
+**Build and ABI (from P1-BUILD; these change H0, H1d, H2, H3, V1′ and ZS5)**
+- **E-W0-5. A Go toolchain is required to `cargo check` or build `sp1-gpu-server` at all.**
+  - Cause: `server/Cargo.toml:17` always enables `native-gnark`, and gnark-ffi's `build.rs:69-84` runs `go build`.
+  - Every server-building item (H0, H2, H3, T3, V0 onward) needs Go 1.24 or newer on `PATH`.
+  - A Go 1.26.11 toolchain is kept at `scratch/sp1/W0/P1-BUILD/go-toolchain` (259 MB, plus a 89 MB `gopath`).
+    **H0 owns** moving it to a shared tools location (or documenting it in `env.sh`) and adding a Go check to
+    `find_metal_toolchain()`-style preflight.
+  - Z18/ZS5 already list Go for the kit. This confirms that it is required for builds, not only for packaging.
+- **E-W0-6. The runtime ABI has 4 extern statics in addition to 49 functions and 7 entry points.**
+  - The statics are `CUDA_SUCCESS_CSL`, `CUDA_OUT_OF_MEMORY` and `CUDA_ERROR_NOT_READY_SLOP` (`runtime.rs:10,12,14`)
+    and `DEFAULT_STREAM` (`runtime.rs:111`).
+  - **H1d** exports them as `#[no_mangle] pub static`.
+  - **H2's coverage test** includes `extern static`s, which makes 49 + 7 + 4.
+- **E-W0-7. `sp1_hip_arena_bytes`, `sp1_hip_arena_scatters` and `sp1_hip_wave64` are called on every backend.**
+  - Call sites: `builder.rs:135,341`, `zerocheck/src/prover.rs:1361`, `logup_gkr/src/sumcheck.rs:83`.
+  - **H1d** implements them to return 0 on Metal.
+  - **H3** adds explicit Metal arms at the zerocheck and logup_gkr sites.
+  - **V1′** adds them at the `builder.rs` sites, because H3 does not own `builder.rs`.
+- **E-W0-8. H0 link and flag details.**
+  - The Metal branch of `sys/build.rs` must not emit the CUDA/HIP `stdc++`/`dl`/`gomp` links (`sys/build.rs:569-572`)
+    and must link `Metal` and `Foundation`.
+  - `BACKEND` must read `"metal"` under `cfg(metal_backend)` (`sys/src/lib.rs:16-22`). Today it reads `"cuda"`, so
+    every `== "cuda"` site would take the CUDA arm.
+  - The groth16/R1CS hooks already return `None` for non-HIP/SYCL cfgs, so that part of H0 needs no change.
+- **E-W0-9. Deployment-target mismatch (E14 extended to C and Go objects).**
+  - There are 36 `ld` warnings: objects built for macOS 27.2 and linked for 11.0 (ring 21, gnark-ffi 13,
+    mimalloc 1, blake3 1).
+  - **H0** (in-repo builds) and **ZS5** (kit) set the 26.0 minimum for `cc` and cgo objects and for the Rust
+    link, derived from `ZKMINER_MACOS_MIN` (never `MACOSX_DEPLOYMENT_TARGET`).
+  - The gate is zero deployment-target warnings in the server link.
+- **E-W0-10. macOS host-memory queries return nothing today, which changes policy silently.**
+  - gnark-ffi `host_memory::available()` returns `None` on macOS. That turns off `more_core_workers` and the
+    normalize cache (`builder.rs:62,530`) and changes the wrap and Groth16 decisions.
+  - `host_alloc::host_ram_bytes()` returns 0, which forces the system allocator and turns off `keep_warm`.
+  - The integration plan puts S10 in V2. **V1′** must instead set these knobs explicitly on Metal from the
+    working-set budget, not take them from `None` or 0. Each knob gets a PARITY.md row.
+- **E-W0-11. Coverage.** The debug server binary references 150 of the 175 live getters. H2 still covers all 175.
+  There were no compile errors anywhere in the dependency graph on aarch64-apple-darwin, so S6 (portable
+  executor) needs verification only.
+
+**Tracegen and profile**
+- **E-W0-12. §11 claim resolved: CPU tracegen feeds 2.7 M c/s.**
+  - "The CPU tracegen fallback can feed more than 1 M c/s on 18 cores" is now measured, in a replay of the CPU
+    stages.
+  - The worst measured case ran at 10.3 M c/s: Global on the host, T=1, K=1, 8 busy cores.
+  - The executor runs at 201–280 M c/s and splicing at 146–174 M c/s.
+  - PAR3's condition for a Metal-default GPU ALU tracegen is **not met**. PAR3 stays a parity-only item.
+  - O1 must confirm this inside the real server: the replay leaves out bincode and artifact hops, H2D staging and
+    unified-memory bandwidth contention.
+- **E-W0-13. W2 risk and W6 ranking from CPU shares** (CPU shares are not GPU estimates).
+  - LogUp-GKR is 50.7 % of a core shard and 34.8 % of a compress STARK.
+  - Merkle (Poseidon2 KB16) is 72 % of commit, which makes the X1 kernel about 3× as important as the X3 NTT on
+    the CPU profile.
+  - The FRI commit phase costs about 0.57 s per shard at any shard size. That favours full shards and a fused
+    fold+hash kernel (W6).
+  - PoW is at most 4 ms per core shard and at most 10 ms per recursion shard. It is not a W6 target.
+
+**Probes, ELFs and process**
+- **E-W0-14. P1-M14 is partial.**
+  - The pack is built and has passed on the M5 Max (17/17).
+  - The owner's M1–M4 and macOS 26 runs are pending, so the §11 claim about residency and look-back stays
+    unverified on those chips.
+  - Until the per-chip table in `BASELINES-SP1.md` §1 has entries, H1e and I4b treat any chip other than M5 as
+    unknown. The heap fallback and `SP1_METAL_LOOKBACK=multipass` must work and be tested, not just exist.
+  - This does not block W1, as the plan says.
+- **E-W0-15. P1-R0MIN passed.** The kit's risc0 metallibs (531 AIR triples) are all `air64_v28-apple-macosx26.0.0`,
+  with minos 26.0. No zk-miner issue is needed. H0 copies the kit's `BUILDINFO` convention.
+- **E-W0-16. ELF artifact expiry.**
+  - CI artifact 14751200811 expires on 2026-11-29 (`retention-days: 7`). The fixtures on disk are the copy of
+    record until then.
+  - ZS5/ZS7 need a durable source: `inputs.retention_days`, or a release asset.
+  - The toolchain mismatch (sp1up 6.0.1 builds with Succinct rustc 1.93; guest library 6.8.1) is not a Metal
+    blocker. Do not rebuild the ELFs for the Mac alone.
+  - The beta worktree's local branch is `rebase/metal-3.1-full` at `4d61d56`. It has no `metal-3.1-v2` ref.
+- **E-W0-17. Measurement logs echo their env.** Every benchmark or measurement log prints the relevant env
+  (`env | grep -E 'THRESHOLD|SLOTS|WORKER|SP1_'`) at the top. Two P1-ZKOP runs had to be reconstructed from
+  the implementer's report.
+- **E-W0-18. Disk and worktrees at the gate.**
+  - 211 GiB free on `/System/Volumes/Data`.
+  - No W0 target dirs are left.
+  - `deps/sp1-wt-P1-BUILD` keeps the uncommitted stub, and `deps/sp1-wt-P1-PROF` keeps the uncommitted
+    profiling patch. Neither is merged. H0 may start from `scratch/sp1/W0/P1-BUILD/stub-metal-backend.patch`.
+  - C1 does not apply at W0, because there is no fork code change.
