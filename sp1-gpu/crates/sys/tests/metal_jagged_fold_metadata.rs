@@ -320,6 +320,73 @@ fn child_fold_suite_multipass() {
     println!("I4B CHILD DONE");
 }
 
+/// The look-back modes' cost by tile count (PARITY / BASELINES-SP1: the ticketed chain is serial
+/// in the tiles, the multi-pass fallback is three launches). Launches `K` folds back to back on
+/// the default stream (each with its own zeroed scratch, the callers' launch shape), waits once,
+/// and prints the best of 5 batches per launch, in this process's mode. Ignored: run once per
+/// mode with `SP1_METAL_LOOKBACK=ticketed` / `multipass` under `gpu-run --light`.
+#[test]
+#[ignore = "timing; run once per SP1_METAL_LOOKBACK mode"]
+fn fold_timing_by_mode() {
+    const K: usize = 200;
+    let mode = lookback::mode();
+    let mut rng = Rng(9);
+    for n in [1160usize, 3000, 8000, 20_000, 41_640, 1 << 20] {
+        let h = heights(&mut rng, n);
+        let (want_h, want_s, _) = model(&h);
+        let tiles = n.div_ceil(SECTION).max(1);
+        let input = Dev::upload(&h);
+        let new_h = Dev::filled(4 * n, 0xa5);
+        let new_s = Dev::filled(4 * (n + 1), 0xa5);
+        let words = 1 + 2 * (tiles + 1);
+        let scratch = Dev::filled(4 * words * K, 0);
+        let zeros = vec![0u32; words * K];
+        let n32 = n as u32;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            // SAFETY: the scratch holds `words * K` words.
+            ok(unsafe {
+                cuda_mem_copy_host_to_device(scratch.ptr, zeros.as_ptr().cast(), 4 * words * K)
+            });
+            sync();
+            let start = std::time::Instant::now();
+            for k in 0..K {
+                // SAFETY: inside the scratch allocation.
+                let counter = unsafe { scratch.ptr.cast::<u32>().add(k * words) };
+                // SAFETY: inside the scratch allocation.
+                let (flags, scan) = unsafe { (counter.add(1), counter.add(2 + tiles)) };
+                let mut args = [
+                    arg(&input.ptr),
+                    arg(&n32),
+                    arg(&new_h.ptr),
+                    arg(&new_s.ptr),
+                    arg(&counter),
+                    arg(&flags),
+                    arg(&scan),
+                ];
+                // SAFETY: `args` points to locals that outlive the call; device pointers.
+                ok(unsafe {
+                    cuda_launch_kernel(
+                        kernels::jagged_fold_metadata_kernel(),
+                        Dim3::new(tiles as u32, 1, 1),
+                        Dim3::new(BLOCK, 1, 1),
+                        args.as_mut_ptr(),
+                        0,
+                        DEFAULT_STREAM,
+                    )
+                });
+            }
+            sync();
+            best = best.min(start.elapsed().as_secs_f64() * 1e6 / K as f64);
+        }
+        assert_same(&format!("n={n} new_column_heights"), &new_h.download(n), &want_h);
+        assert_same(&format!("n={n} new_start_indices"), &new_s.download(n + 1), &want_s);
+        println!(
+            "I4b fold {mode:?} n={n} tiles={tiles}: {best:.2} us per launch (best of 5 x {K})"
+        );
+    }
+}
+
 #[test]
 #[ignore = "child process of invalid_mode_is_refused_naming_the_values"]
 fn child_invalid_mode() {

@@ -109,6 +109,22 @@ unsafe impl<F: Field, EF: ExtensionField<F>>
     }
 }
 
+/// The device address of a rho point for `branching_program_kernel`.
+///
+/// Metal arm (docs/metal-port/PLAN.md H3; I4b, G-VAL): an empty point (the current-prefix-sum rho
+/// in phase 1 and in the first phase-2 round, the next-prefix-sum rho in round 0) is a
+/// zero-capacity `Buffer` whose address is a small dangling `NonNull`, which the
+/// `SP1_METAL_DEBUG` residency check reports as unresolved. The kernel never reads a point of
+/// dimension 0, so on Metal it gets null, which the check accepts. CUDA, HIP and SYCL pass the
+/// buffer's address as before.
+fn point_ptr<EF>(point: &Point<EF, TaskScope>) -> *const EF {
+    if sp1_gpu_cudart::sys::BACKEND == "metal" && point.dimension() == 0 {
+        std::ptr::null()
+    } else {
+        point.as_ptr()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn branching_program_and_sample<
     F: Field,
@@ -156,9 +172,9 @@ where
             z_row_device.dimension(),
             z_index_device.as_ptr(),
             z_index_device.dimension(),
-            current_prefix_sum_rho_device.as_ptr(),
+            point_ptr(current_prefix_sum_rho_device),
             current_prefix_sum_rho_device.dimension(),
-            next_prefix_sum_rho_device.as_ptr(),
+            point_ptr(next_prefix_sum_rho_device),
             next_prefix_sum_rho_device.dimension(),
             num_columns,
             round_num,

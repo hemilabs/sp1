@@ -135,9 +135,14 @@ fn cases() -> Vec<Case> {
         }
         out.push(Case::new(&mut rng, name, counts));
     }
-    // Many columns: more than 1024 round threadgroups (the round kernels' grid clamp).
+    // Many columns: more than 1024 threadgroups of `bp_cached_round2` (64 columns each), the
+    // round kernels' grid clamp, so its grid-stride loop runs.
     let counts = (0..70_000).map(|_| rng.gen_range(0..64usize)).collect();
     out.push(Case::new(&mut rng, "70000 columns", counts));
+    // More than 1024 threadgroups of the v1 round kernel `bp_cached_round` (256 columns each:
+    // over 262,144 columns), so that its grid-stride loop runs too (SP1_GPU_BP_ROUND2=0).
+    let counts = (0..300_001).map(|_| rng.gen_range(0..4usize)).collect();
+    out.push(Case::new(&mut rng, "300001 columns", counts));
     out
 }
 
@@ -323,8 +328,14 @@ fn repeated_runs_are_identical() {
     .unwrap();
 }
 
-/// G-MEM / timing at the T2' fixtures' scale (threshold 2^27): about 3000 columns whose heights
-/// sum to about 2^27, the default path. Ignored: run with plain `gpu-run`.
+/// G-MEM / timing at the T2' fixtures' scale (threshold 2^27), the default path: chips of 1 to 39
+/// columns of one power-of-two height (2^4 to 2^21) until the heights sum to at least
+/// 2^27 - 2^21 (seed 27: 1160 columns, 185,889,952 rows, since the last chip can add up to
+/// 39 x 2^21). Prints the wall time of the second run, the allocator's peak GPU-resident bytes
+/// over it (the binding G-MEM figure, E-W1b-8), `sp1-gpu-cudart`'s live-byte peak and
+/// `phys_footprint`. With `SP1_METAL_PROFILE=1` the exit report's stage `"jagged_eval"` holds the
+/// counters of both runs (the warm-up and the timed one; the test sets another stage after each).
+/// Ignored: run with plain `gpu-run`.
 #[test]
 #[ignore = "fixture scale; run under plain gpu-run"]
 fn stage_at_fixture_scale() {
@@ -350,19 +361,25 @@ fn stage_at_fixture_scale() {
     sp1_gpu_cudart::run_sync_in_place(|t| {
         // Warm the pipelines, then time.
         let _ = metal_proof::<DuplexGC, DuplexChallenger<F, TaskScope>>(&t, &case);
+        sp1_gpu_cudart::sys::metal_profile_stage("i4b_test");
         let footprint_before = phys_footprint();
         sp1_gpu_cudart::vram_reset_peak();
+        sp1_gpu_cudart::sys::metal_alloc_begin_phase("i4b_jagged_eval");
         let start = std::time::Instant::now();
         let (got, next) = metal_proof::<DuplexGC, DuplexChallenger<F, TaskScope>>(&t, &case);
         let elapsed = start.elapsed();
+        sp1_gpu_cudart::sys::metal_profile_stage("i4b_test");
+        let alloc_peak = sp1_gpu_cudart::sys::metal_alloc_phase_peak_resident_bytes();
         let (cur_mib, peak_mib) = sp1_gpu_cudart::vram_snapshot_mib();
         let footprint_after = phys_footprint();
         assert_same("fixture scale", &got, &want);
         assert_eq!(next, want_next, "fixture scale: challenger");
         eprintln!(
-            "I4b fixture-scale jagged eval: {:.3} ms wall; live-byte peak {peak_mib} MiB, \
-             current {cur_mib} MiB; phys_footprint {footprint_before} B before, {footprint_after} B after",
+            "I4b fixture-scale jagged eval: {:.3} ms wall; allocator peak GPU-resident {} B; \
+             live-byte peak {peak_mib} MiB, current {cur_mib} MiB; phys_footprint \
+             {footprint_before} B before, {footprint_after} B after",
             elapsed.as_secs_f64() * 1e3,
+            alloc_peak.unwrap_or_default(),
         );
     })
     .unwrap();

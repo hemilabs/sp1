@@ -299,6 +299,10 @@ where
         + DeviceSumKernel<EF>
         + DeviceTransposeKernel<F>,
 {
+    // The Metal backend's SP1_METAL_PROFILE stage of the jagged evaluation (docs/metal-port I4b,
+    // E-W1b-6): the rounds run on the device with no host round trip (one host wait per stage).
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage("jagged_eval");
     // Create sumcheck poly sync
     let jagged_eval_sc_poly =
         new_jagged_eval_sumcheck_poly_sync::<F, EF, HostChallenger, DeviceChallenger>(
