@@ -988,7 +988,11 @@ fn child_tiny_cap() {
 fn unported_getter_aborts_with_its_name() {
     let (okay, out) = run_child("child_unported_getter", &[]);
     assert!(!okay, "the child succeeded:\n{out}");
-    assert!(out.contains("add_koala_bear_kernel") && out.contains("not ported"), "{out}");
+    assert!(
+        out.contains("mle_fix_last_variable_koala_bear_base_base_constant_padding")
+            && out.contains("not ported"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -997,7 +1001,8 @@ fn child_unported_getter() {
     assert!(is_child());
     // SAFETY: a getter; the launch aborts before reading any argument.
     unsafe {
-        let k = sp1_gpu_sys::algebra::add_koala_bear_kernel();
+        // Declared in Rust with no CUDA definition, so it stays unported (K1 note).
+        let k = sp1_gpu_sys::kernels::mle_fix_last_variable_koala_bear_base_base_constant_padding();
         sp1_gpu_sys::runtime::cuda_launch_kernel(
             k,
             Dim3::x(1),

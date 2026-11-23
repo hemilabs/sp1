@@ -27,8 +27,9 @@ Inputs
 
     The compat layer's macros (``metal/include/compat.h``, item F3) are read as what they expand
     to: ``SP1_LAUNCH_BOUNDS(N)`` is ``[[max_total_threads_per_threadgroup(N)]]``, and the
-    parameter macros ``SP1_KERNEL_INDEX_ARGS``, ``SP1_FAULT_ARG`` (the fault word at buffer 30,
-    bound by the runtime) and ``SP1_SMEM_ARG`` are not parameters of the CUDA argument list.
+    parameter macros ``SP1_KERNEL_INDEX_ARGS``, ``SP1_GRID_INDEX_ARGS`` (K1: the same without the
+    SIMD lane and width), ``SP1_FAULT_ARG`` (the fault word at buffer 30, bound by the runtime) and
+    ``SP1_SMEM_ARG`` are not parameters of the CUDA argument list.
 
 Output
   ``sp1-gpu/crates/sys/src/metal/kernels/table.rs``: ``KERNELS`` (one ``KernelDesc`` per declared
@@ -715,7 +716,8 @@ MAX_TG_ATTR_RE = re.compile(r"\[\[\s*max_total_threads_per_threadgroup\s*\(\s*(\
                             r"|\bSP1_LAUNCH_BOUNDS\s*\(\s*(\d+)\s*\)")
 # Kernel parameters from compat.h (F3) that are not CUDA arguments: the index attributes, the
 # fault word (buffer 30, bound by the runtime on every dispatch) and the dynamic threadgroup memory.
-COMPAT_PARAM_MACROS = {"SP1_KERNEL_INDEX_ARGS", "SP1_FAULT_ARG", "SP1_SMEM_ARG"}
+COMPAT_PARAM_MACROS = {"SP1_KERNEL_INDEX_ARGS", "SP1_GRID_INDEX_ARGS", "SP1_FAULT_ARG",
+                       "SP1_SMEM_ARG"}
 
 
 def max_tg_of(attr: re.Match | None) -> int | None:
