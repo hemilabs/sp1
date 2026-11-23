@@ -593,7 +593,11 @@ unsafe extern "C" fn noop_callback(_: *mut c_void) {}
 fn profile_counts_host_callbacks_and_waits() {
     let s = new_stream();
     let h = into_handle(Arc::clone(&s));
+    let n = 1u32 << 20;
+    let a = DeviceMem::new(n as usize * 4);
     let before = profile::snapshot();
+    // A kernel first, so that the synchronize below certainly blocks.
+    must(add(a.addr(), n, 1, &s));
     // SAFETY: a live handle and a callback that does nothing.
     ok(unsafe { cuda_launch_host_function(h, Some(noop_callback), std::ptr::null()) });
     ok(unsafe { cuda_stream_synchronize(h) });
@@ -666,6 +670,27 @@ fn child_fault_word() {
     let mut v = vec![0u32; 4];
     let e =
         err_of(unsafe { sp1_gpu_sys::metal::copy::copy_d2h(v.as_mut_ptr() as _, a.ptr, 16, &s2) });
+    assert!(e.contains("h1c_fault"), "{e}");
+    clear_device_error();
+    // At a readback that finds the stream idle already: the GPU has signaled the faulting
+    // command buffer, whose status may still lag; the readback must not return its data.
+    for trial in 0..100 {
+        must(fault_launch(&k, &a, n, 2, &s2));
+        let Ok(value) = s2.flush() else { panic!("flush failed") };
+        while s2.completed_value() < value {
+            std::hint::spin_loop();
+        }
+        let e = err_of(unsafe {
+            sp1_gpu_sys::metal::copy::copy_d2h(v.as_mut_ptr() as _, a.ptr, 16, &s2)
+        });
+        assert!(e.contains("h1c_fault"), "trial {trial}: {e}");
+        clear_device_error();
+    }
+    // At an event synchronize.
+    let ev = sp1_gpu_sys::metal::event::Event::new(false);
+    must(fault_launch(&k, &a, n, 3, &s2));
+    must(ev.record(&s2));
+    let e = err_of(ev.synchronize());
     assert!(e.contains("h1c_fault"), "{e}");
     clear_device_error();
     // The pages are returned once checked.
@@ -747,6 +772,215 @@ fn child_dispatch_cap() {
     assert_eq!(profile::snapshot().full_flushes, 2);
     must(s.synchronize());
     assert!(a.read_u32(256).iter().all(|&x| x == 10));
+}
+
+/// `SP1_METAL_PROFILE`'s host waits are exact: one blocking wait counts once (however many
+/// layers wait inside it), with the time of that one interval, and a wait that does not block
+/// (an idle stream) does not count. In a process of its own: the counters are process-wide.
+#[test]
+fn host_wait_counts_are_exact() {
+    let (okay, out) = run_child("child_exact_wait_counts", &[("SP1_METAL_PROFILE", "1")]);
+    assert!(okay, "child failed:\n{out}");
+    // The report is registered by the first counted event and written at exit.
+    assert!(out.contains("sp1-gpu (Metal) profile, stage \"readback\""), "{out}");
+}
+
+/// Long enough that the stream is busy when the host reaches its wait: 8 passes over 16 MiB.
+fn busy(a: &DeviceMem, s: &Arc<Stream>) {
+    let n = (a.bytes / 4) as u32;
+    for _ in 0..8 {
+        must(add(a.addr(), n, 1, s));
+    }
+}
+
+#[test]
+#[ignore = "child process of host_wait_counts_are_exact"]
+fn child_exact_wait_counts() {
+    use sp1_gpu_sys::metal::event::Event;
+    assert!(is_child());
+    let a = DeviceMem::new(16 << 20);
+    a.write_u32(&vec![0; 4 << 20]);
+    let mut v = vec![0u32; 1024];
+    let s = new_stream();
+    let h = into_handle(Arc::clone(&s));
+    let delta = |f: &mut dyn FnMut()| {
+        let w = profile::snapshot();
+        let t = Instant::now();
+        f();
+        let wall = t.elapsed().as_nanos() as u64;
+        let d = profile::snapshot().since(&w);
+        assert!(d.host_wait_nanos <= wall, "wait time {} > wall {wall}: {d:?}", d.host_wait_nanos);
+        d
+    };
+
+    // One readback into pageable memory on a busy stream: one wait, of kind copy.
+    profile::set_stage("readback");
+    busy(&a, &s);
+    let d = delta(&mut || {
+        ok(unsafe { cuda_mem_copy_device_to_host_async(v.as_mut_ptr() as _, a.ptr, 4096, h) })
+    });
+    assert_eq!(
+        (d.host_waits, d.copy_waits, d.stream_sync_waits, d.readbacks),
+        (1, 1, 0, 1),
+        "{d:?}"
+    );
+    assert!(d.host_wait_nanos > 0, "{d:?}");
+    // The same readback on the now idle stream: no wait, still a readback.
+    let d = delta(&mut || {
+        ok(unsafe { cuda_mem_copy_device_to_host_async(v.as_mut_ptr() as _, a.ptr, 4096, h) })
+    });
+    assert_eq!((d.host_waits, d.host_wait_nanos, d.readbacks), (0, 0, 1), "{d:?}");
+
+    // A synchronous readback with the default stream busy: one wait (its copy waits, the
+    // synchronize after it finds the stream idle; the whole call is one wait).
+    profile::set_stage("sync copy");
+    busy(&a, Stream::default_stream());
+    let d = delta(&mut || {
+        ok(unsafe { cuda_mem_copy_device_to_host(v.as_mut_ptr() as _, a.ptr, 4096) })
+    });
+    assert_eq!((d.host_waits, d.copy_waits, d.stream_sync_waits), (1, 1, 0), "{d:?}");
+    // A synchronous memset (a blit, then the stream's synchronize): one wait.
+    let d = delta(&mut || ok(unsafe { cuda_mem_set(a.ptr, 0, 64) }));
+    assert_eq!((d.host_waits, d.copy_waits), (1, 1), "{d:?}");
+
+    // Synchronizes of an idle stream are not waits.
+    profile::set_stage("idle");
+    let d = delta(&mut || {
+        for _ in 0..100 {
+            ok(unsafe { cuda_stream_synchronize(h) });
+        }
+    });
+    assert_eq!((d.host_waits, d.host_wait_nanos), (0, 0), "{d:?}");
+    // A synchronize of a busy one is one.
+    busy(&a, &s);
+    let d = delta(&mut || ok(unsafe { cuda_stream_synchronize(h) }));
+    assert_eq!((d.host_waits, d.stream_sync_waits), (1, 1), "{d:?}");
+
+    // A device synchronize with 4 busy streams of 10: one wait, of kind device.
+    profile::set_stage("device");
+    let mems: Vec<DeviceMem> = (0..4).map(|_| DeviceMem::new(4 << 20)).collect();
+    let streams: Vec<Arc<Stream>> = (0..10).map(|_| new_stream()).collect();
+    ok(unsafe { cuda_device_synchronize() });
+    for (m, st) in mems.iter().zip(&streams) {
+        busy(m, st);
+    }
+    let d = delta(&mut || ok(unsafe { cuda_device_synchronize() }));
+    assert_eq!((d.host_waits, d.device_sync_waits, d.stream_sync_waits), (1, 1, 0), "{d:?}");
+    // ... and with every stream idle, none.
+    let d = delta(&mut || ok(unsafe { cuda_device_synchronize() }));
+    assert_eq!(d.host_waits, 0, "{d:?}");
+
+    // An event synchronize on busy work is one wait of kind event; on done work none.
+    profile::set_stage("event");
+    let e = Event::new(false);
+    busy(&a, &s);
+    must(e.record(&s));
+    let d = delta(&mut || must(e.synchronize()));
+    assert_eq!((d.host_waits, d.event_sync_waits), (1, 1), "{d:?}");
+    let d = delta(&mut || must(e.synchronize()));
+    assert_eq!(d.host_waits, 0, "{d:?}");
+
+    // A synchronous allocation that drains a busy stream is one wait of kind alloc (H1a's
+    // synchronize_all); whether a given cuda_malloc drains depends on the allocator's state,
+    // so only the kind of any wait it makes is checked.
+    profile::set_stage("alloc");
+    busy(&a, &s);
+    let d = delta(&mut || drop(DeviceMem::new(1 << 20)));
+    assert_eq!(d.host_waits, d.alloc_waits, "{d:?}");
+    must(s.synchronize());
+
+    // The per-stage table has the waits of each stage, and the staged uploads, fills and
+    // launches too.
+    let stages = profile::stage_report();
+    let get = |name: &str| stages.iter().find(|(k, _)| k == name).map(|(_, c)| *c).unwrap();
+    assert_eq!(get("readback").host_waits, 1);
+    assert_eq!(get("readback").launches, 8);
+    assert_eq!(get("sync copy").fills, 1);
+    assert_eq!(get("device").device_sync_waits, 1);
+    assert_eq!(get("event").event_sync_waits, 1);
+    // SAFETY: the handle holds one count.
+    drop(unsafe { Arc::from_raw(h.0 as *const Stream) });
+}
+
+/// Staged uploads into one uncommitted command buffer commit it once they reach
+/// `STAGING_FLUSH_BYTES`, and the data arrive in order.
+#[test]
+fn staged_uploads_commit_at_the_byte_cap() {
+    let (okay, out) = run_child("child_staging_flush", &[]);
+    assert!(okay, "child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of staged_uploads_commit_at_the_byte_cap"]
+fn child_staging_flush() {
+    use sp1_gpu_sys::metal::copy::{STAGING_FLUSH_BYTES, STAGING_MAX_BYTES};
+    assert!(is_child());
+    let chunk = STAGING_MAX_BYTES as usize;
+    let per_cb = (STAGING_FLUSH_BYTES / STAGING_MAX_BYTES) as usize;
+    let a = DeviceMem::new(16 << 20);
+    let dst = DeviceMem::new(chunk);
+    let s = new_stream();
+    let h = into_handle(Arc::clone(&s));
+    busy(&a, &s);
+    let open = s.pending_value();
+    let w = profile::snapshot();
+    for i in 0..per_cb {
+        if i > 0 {
+            // Not committed yet, so the GPU cannot have signaled it.
+            assert!(s.completed_value() < open, "committed before the cap, at upload {i}");
+        }
+        let src = pattern(chunk, i as u8);
+        ok(unsafe { cuda_mem_copy_host_to_device_async(dst.ptr, src.as_ptr() as _, chunk, h) });
+    }
+    let d = profile::snapshot().since(&w);
+    assert_eq!(d.staged_uploads, per_cb as u64, "{d:?}");
+    // The upload that reached the cap committed the command buffer: it completes with no flush
+    // or sync.
+    let start = Instant::now();
+    while s.completed_value() < open {
+        assert!(start.elapsed().as_secs() < 10, "the staged command buffer was not committed");
+        std::thread::yield_now();
+    }
+    let src = pattern(chunk, 200);
+    ok(unsafe { cuda_mem_copy_host_to_device_async(dst.ptr, src.as_ptr() as _, chunk, h) });
+    ok(unsafe { cuda_stream_synchronize(h) });
+    // SAFETY: shared memory of `chunk` bytes, read after the sync.
+    let got = unsafe { std::slice::from_raw_parts(dst.host(), chunk) };
+    assert!(got == &src[..], "the last upload must win");
+    // SAFETY: the handle holds one count.
+    drop(unsafe { Arc::from_raw(h.0 as *const Stream) });
+}
+
+/// With a dispatch cap of 1, threads racing on one stream fill each command buffer between
+/// another thread's flush and its retry: every launch must still succeed and run once.
+#[test]
+fn launches_under_contention_with_a_tiny_cap() {
+    let (okay, out) = run_child("child_tiny_cap", &[("SP1_METAL_DISPATCHES_PER_CB", "1")]);
+    assert!(okay, "child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of launches_under_contention_with_a_tiny_cap"]
+fn child_tiny_cap() {
+    assert!(is_child());
+    assert_eq!(dispatches_per_command_buffer(), 1);
+    let k = kernel("h1c_count", &[ArgKind::Ptr], false);
+    let c = DeviceMem::new(4);
+    c.write_u32(&[0]);
+    let s = new_stream();
+    let (threads, per) = (8u32, 400u32);
+    let addr = c.addr();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                for _ in 0..per {
+                    must(launch(&k, Dim3::x(1), Dim3::x(32), &[p(&addr)], 0, &s));
+                }
+            });
+        }
+    });
+    must(s.synchronize());
+    assert_eq!(c.read_u32(1)[0], threads * per);
 }
 
 /// A getter whose kernel is not ported aborts the process, naming the kernel (PLAN 3.2).

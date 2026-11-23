@@ -37,22 +37,29 @@
 //!   the command buffer completes, [`check_faults`] reads the page; a non-zero word becomes the
 //!   process-wide sticky device error (as a device fault poisons a CUDA context), naming the
 //!   kernel, the stream and the fault bits. The pages are checked at every host wait the runtime
-//!   makes (stream and device synchronize, query, copies that wait) and whenever a command buffer
-//!   takes a new page, so in release mode a fault is reported at the next stage boundary. With
-//!   `SP1_METAL_DEBUG=1` every launch commits and waits for its command buffer and then checks
-//!   its word, so the failing launch itself returns the error.
+//!   makes (stream, event and device synchronize, stream and event query, copies that wait,
+//!   including a copy that finds its stream idle, which first settles the stream's last command
+//!   buffers) and whenever a command buffer takes a new page, so in release mode a fault is
+//!   reported at the next stage boundary. With `SP1_METAL_DEBUG=1` every launch commits and
+//!   waits for its command buffer and then checks its word, so the failing launch itself
+//!   returns the error.
 //! - **Debug pointer check** (H1e, PLAN 3.3). With `SP1_METAL_DEBUG=1` every device pointer
 //!   packed into the parameters (the `Ptr` arguments, and every 8-byte word of a
 //!   `Bytes { ptrs: true }` argument) must resolve in the address map and be resident, and in
 //!   heap mode be covered by the encoder's declaration ([`residency::check_pointers`]). A
 //!   failure is an error naming the kernel, the argument and the pointer; nothing is encoded.
 //!   Lengths are not known from the arguments, so the check is for the address only
-//!   (E-W1-7).
+//!   (E-W1-7). **Deviation from PLAN 3.3:** in release mode no pointer is resolved (the
+//!   pointers are not even collected); an unmapped non-null pointer is packed and dispatched as
+//!   CUDA would, and its kernel reads whatever the GPU address holds. The interval-map lookup
+//!   per pointer is a lock and a search per argument on the hot path; the debug mode is the
+//!   check.
 //!
 //! The `SP1_METAL_PROFILE` counters (host waits, readbacks, host callbacks; PLAN 3.1
 //! "Profiling", E11) live in [`profile`].
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use metal::foreign_types::ForeignTypeRef;
@@ -132,6 +139,9 @@ pub fn parse_dispatches(value: Option<&str>) -> u32 {
 pub struct CommandBufferState {
     page: Option<Arc<FaultPage>>,
     encoder: EncoderState,
+    /// Bytes of pageable uploads staged into this command buffer (`copy.rs`): it is committed
+    /// once they reach [`super::copy::STAGING_FLUSH_BYTES`].
+    pub(crate) staged_bytes: u64,
 }
 
 /// What the open compute encoder has bound and declared.
@@ -329,16 +339,23 @@ pub fn pending_fault_pages() -> usize {
 // ---------------------------------------------------------------------------------------------
 
 /// A packed `Params` struct, 16-byte aligned as Metal's `setBytes` data may be read.
+/// Only its first `len` bytes are initialized (zeroed, then the arguments copied in), so a
+/// launch does not clear all 4,096.
 #[repr(C, align(16))]
 pub struct Params {
-    bytes: [u8; MAX_PARAMS_BYTES],
+    bytes: [MaybeUninit<u8>; MAX_PARAMS_BYTES],
     len: usize,
 }
 
 impl Params {
     /// The packed bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        // SAFETY: the first `len` bytes were initialized by `pack`.
+        unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const u8, self.len) }
+    }
+
+    fn word(&self, offset: usize) -> u64 {
+        u64::from_ne_bytes(self.as_bytes()[offset..offset + 8].try_into().unwrap())
     }
 }
 
@@ -371,6 +388,21 @@ pub unsafe fn pack(
     args: *const *mut c_void,
     ptrs: &mut Vec<(usize, u64)>,
 ) -> Result<Params, String> {
+    // SAFETY: the caller's contract.
+    unsafe { pack_into(name, kinds, args, Some(ptrs)) }
+}
+
+/// [`pack`], collecting the device pointers only when `ptrs` is given (`SP1_METAL_DEBUG`).
+///
+/// # Safety
+///
+/// As [`pack`].
+unsafe fn pack_into(
+    name: &str,
+    kinds: &[ArgKind],
+    args: *const *mut c_void,
+    mut ptrs: Option<&mut Vec<(usize, u64)>>,
+) -> Result<Params, String> {
     let (offsets, size) = layout(kinds);
     if size > MAX_PARAMS_BYTES {
         return Err(format!(
@@ -381,7 +413,9 @@ pub unsafe fn pack(
     if !kinds.is_empty() && args.is_null() {
         return Err(format!("kernel {name}: null argument array for {} parameters", kinds.len()));
     }
-    let mut params = Params { bytes: [0; MAX_PARAMS_BYTES], len: size };
+    let mut params = Params { bytes: [MaybeUninit::uninit(); MAX_PARAMS_BYTES], len: size };
+    // SAFETY: `size` <= MAX_PARAMS_BYTES (checked). Zeroed so that padding bytes are defined.
+    unsafe { std::ptr::write_bytes(params.bytes.as_mut_ptr(), 0, size) };
     for (i, (kind, &offset)) in kinds.iter().zip(&offsets).enumerate() {
         // SAFETY: `args` has `kinds.len()` entries (the caller's contract).
         let src = unsafe { *args.add(i) } as *const u8;
@@ -391,20 +425,17 @@ pub unsafe fn pack(
         let n = kind.size();
         // SAFETY: the caller's contract; the destination is inside `bytes` (size checked).
         unsafe {
-            std::ptr::copy_nonoverlapping(src, params.bytes.as_mut_ptr().add(offset), n);
+            std::ptr::copy_nonoverlapping(src, params.bytes.as_mut_ptr().add(offset) as *mut u8, n);
         }
+        let Some(ptrs) = ptrs.as_deref_mut() else { continue };
         match kind {
-            ArgKind::Ptr => {
-                let word = u64::from_ne_bytes(params.bytes[offset..offset + 8].try_into().unwrap());
-                ptrs.push((i, word));
-            }
+            ArgKind::Ptr => ptrs.push((i, params.word(offset))),
             ArgKind::Bytes { ptrs: true, size, .. } => {
                 let start = offset.next_multiple_of(8);
                 let end = offset + *size as usize;
                 let mut w = start;
                 while w + 8 <= end {
-                    let word = u64::from_ne_bytes(params.bytes[w..w + 8].try_into().unwrap());
-                    ptrs.push((i, word));
+                    ptrs.push((i, params.word(w)));
                     w += 8;
                 }
             }
@@ -523,7 +554,7 @@ enum Encoded {
     /// Encoded; the command buffer now has this many dispatches.
     Done(u32),
     /// The command buffer's fault page is full (other threads launched on the stream between
-    /// this thread's last launch and its flush): flush and retry.
+    /// this thread's last launch and its flush): flush and retry, as often as it takes.
     Full,
 }
 
@@ -565,18 +596,22 @@ pub unsafe fn launch_pipeline(
         }
         Err(e) => return Err(status::error(format!("sp1-gpu (Metal): {e}"))),
     }
+    let debug = residency::debug_enabled();
+    // Release mode resolves no pointer (PLAN 3.3 deviation, see the module documentation).
     let mut ptrs = Vec::new();
     // SAFETY: the caller's contract.
-    let params = unsafe { pack(name, desc.args, args, &mut ptrs) }
+    let params = unsafe { pack_into(name, desc.args, args, debug.then_some(&mut ptrs)) }
         .map_err(|e| status::error(format!("sp1-gpu (Metal): {e}")))?;
-    let debug = residency::debug_enabled();
     let cap = dispatches_per_command_buffer();
     let tg_len = dynamic_tg_bytes(shmem);
     let groups = MTLSize::new(grid.x.into(), grid.y.into(), grid.z.into());
     let threads = MTLSize::new(block.x.into(), block.y.into(), block.z.into());
     let pso_key = pipeline.state.as_ptr() as usize;
     let stream_id = stream.id();
-    for attempt in 0..2 {
+    // A full page means other threads filled the command buffer since this thread's last look:
+    // flush and try again until the launch is encoded (each flush opens a new page; a stream
+    // error ends the loop through `flush` or `encode_compute`).
+    loop {
         let encoded = stream.encode_compute(|pass| -> Result<Encoded, CudaRustError> {
             let enc = pass.encoder;
             let st = &mut *pass.launch;
@@ -642,16 +677,12 @@ pub unsafe fn launch_pipeline(
                 }
                 return Ok(());
             }
-            Encoded::Full if attempt == 0 => {
+            Encoded::Full => {
                 profile::count_full_flush();
                 stream.flush()?;
             }
-            Encoded::Full => break,
         }
     }
-    Err(status::error(format!(
-        "sp1-gpu (Metal): kernel {name}: the stream's command buffer stayed full after a flush"
-    )))
 }
 
 /// The pipeline of kernel `id` (`desc`), created once through H1d's PSO cache and then kept per
@@ -710,12 +741,14 @@ pub unsafe extern "C" fn cuda_launch_kernel(
 /// Metal, 106–154 µs per round trip whatever the mechanism), readbacks into pageable memory, host
 /// callbacks, and what the launch and copy paths did.
 ///
-/// The counters are always kept (relaxed atomics). With `SP1_METAL_PROFILE=1` the host waits,
-/// readbacks and host callbacks are also added to the current **stage** ([`set_stage`]; `""`
-/// until one is set), and the table is written to stderr by `sp1_profile_flush` and at process
-/// exit. Stage code (W2) calls [`set_stage`] at its boundaries, or diffs [`snapshot`]s.
+/// The counters are always kept (relaxed atomics). With `SP1_METAL_PROFILE=1` every counter is
+/// also added to the current **stage** ([`set_stage`]; `""` until one is set), and the table is
+/// written to stderr by `sp1_profile_flush` and at process exit (both registered by the first
+/// counted event or [`set_stage`] call). Stage code (W2) calls [`set_stage`] at its boundaries, or diffs [`snapshot`]s.
 pub mod profile {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::marker::PhantomData;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
@@ -750,6 +783,11 @@ pub mod profile {
         Copy,
         /// `SP1_METAL_DEBUG`: the wait after every launch.
         Debug,
+        /// `cuda_event_synchronize`.
+        EventSync,
+        /// The allocator's synchronous drains (`cuda_malloc` / `cuda_free` reusing memory that
+        /// a stream may still use, H1a's `synchronize` and `synchronize_all`).
+        Alloc,
     }
 
     /// The counters.
@@ -768,6 +806,8 @@ pub mod profile {
         pub device_sync_waits: u64,
         pub copy_waits: u64,
         pub debug_waits: u64,
+        pub event_sync_waits: u64,
+        pub alloc_waits: u64,
         /// Copies into pageable host memory (each waits for its stream), and their bytes.
         pub readbacks: u64,
         pub readback_bytes: u64,
@@ -813,6 +853,8 @@ pub mod profile {
                 (&mut self.device_sync_waits, o.device_sync_waits),
                 (&mut self.copy_waits, o.copy_waits),
                 (&mut self.debug_waits, o.debug_waits),
+                (&mut self.event_sync_waits, o.event_sync_waits),
+                (&mut self.alloc_waits, o.alloc_waits),
                 (&mut self.readbacks, o.readbacks),
                 (&mut self.readback_bytes, o.readback_bytes),
                 (&mut self.small_readbacks, o.small_readbacks),
@@ -851,6 +893,8 @@ pub mod profile {
         device_sync_waits,
         copy_waits,
         debug_waits,
+        event_sync_waits,
+        alloc_waits,
         readbacks,
         readback_bytes,
         small_readbacks,
@@ -873,8 +917,9 @@ pub mod profile {
     static STAGES: Mutex<Stages> =
         Mutex::new(Stages { current: String::new(), table: BTreeMap::new() });
 
-    /// Adds `delta` to the totals and, when [`enabled`], to the current stage.
-    fn record(delta: Counters, staged: bool) {
+    /// Adds `delta` to the totals and, when [`enabled`], to the current stage. The first call
+    /// reads `SP1_METAL_PROFILE` (and registers the report).
+    fn record(delta: Counters) {
         let t = &TOTALS;
         let pairs = [
             (&t.launches, delta.launches),
@@ -886,6 +931,8 @@ pub mod profile {
             (&t.device_sync_waits, delta.device_sync_waits),
             (&t.copy_waits, delta.copy_waits),
             (&t.debug_waits, delta.debug_waits),
+            (&t.event_sync_waits, delta.event_sync_waits),
+            (&t.alloc_waits, delta.alloc_waits),
             (&t.readbacks, delta.readbacks),
             (&t.readback_bytes, delta.readback_bytes),
             (&t.small_readbacks, delta.small_readbacks),
@@ -904,15 +951,23 @@ pub mod profile {
                 atomic.fetch_add(v, Ordering::Relaxed);
             }
         }
-        if staged && enabled() {
-            let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
-            let key = s.current.clone();
-            s.table.entry(key).or_default().add(&delta);
+        if enabled() {
+            let mut guard = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+            let s = &mut *guard;
+            match s.table.get_mut(s.current.as_str()) {
+                Some(c) => c.add(&delta),
+                None => {
+                    let mut c = Counters::default();
+                    c.add(&delta);
+                    s.table.insert(s.current.clone(), c);
+                }
+            }
         }
     }
 
     /// Makes `name` the current stage of the per-stage table.
     pub fn set_stage(name: &str) {
+        enabled();
         let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
         name.clone_into(&mut s.current);
     }
@@ -927,7 +982,8 @@ pub mod profile {
     pub fn report() -> String {
         fn line(label: &str, c: &Counters) -> String {
             format!(
-                "{label}: host_waits={} ({:.3} ms; stream {} device {} copy {} debug {}) \
+                "{label}: host_waits={} ({:.3} ms; stream {} device {} copy {} debug {} event {} \
+                 alloc {}) \
                  readbacks={} ({} small, {} B) host_callbacks={} launches={} full_flushes={} \
                  staged_uploads={} ({} B) cpu_copies={} ({} B) blits={} ({} B) fills={} faults={}",
                 c.host_waits,
@@ -936,6 +992,8 @@ pub mod profile {
                 c.device_sync_waits,
                 c.copy_waits,
                 c.debug_waits,
+                c.event_sync_waits,
+                c.alloc_waits,
                 c.readbacks,
                 c.small_readbacks,
                 c.readback_bytes,
@@ -985,20 +1043,50 @@ pub mod profile {
         unsafe { atexit(write_report_at_exit) };
     }
 
-    /// Times one host wait; it is counted when dropped.
+    thread_local! {
+        /// The [`HostWait`]s open on this thread.
+        static DEPTH: Cell<u32> = const { Cell::new(0) };
+        /// The outermost open [`HostWait`] blocked for the GPU or a host callback.
+        static WAITED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Times one host wait. Only the outermost `HostWait` of a thread counts (a copy that
+    /// synchronizes its stream, or a device synchronize over every stream, is one wait), and only
+    /// when something inside it actually blocked ([`mark_waited`]): a synchronize of an idle
+    /// stream is not a host wait. It is counted, with the time of the outermost interval, when
+    /// dropped. Not `Send`: the nesting is per thread.
     pub struct HostWait {
         kind: WaitKind,
         start: Instant,
+        outermost: bool,
+        _thread: PhantomData<*const ()>,
     }
 
     impl HostWait {
         pub fn start(kind: WaitKind) -> Self {
-            Self { kind, start: Instant::now() }
+            let depth = DEPTH.with(|d| d.replace(d.get() + 1));
+            let outermost = depth == 0;
+            if outermost {
+                WAITED.with(|w| w.set(false));
+            }
+            Self { kind, start: Instant::now(), outermost, _thread: PhantomData }
+        }
+    }
+
+    /// The thread is about to block for work that was not done yet (the stream's timeline, a
+    /// host callback, a dropped stream's work): the open [`HostWait`], if any, is a real wait.
+    pub(crate) fn mark_waited() {
+        if DEPTH.with(Cell::get) > 0 {
+            WAITED.with(|w| w.set(true));
         }
     }
 
     impl Drop for HostWait {
         fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get() - 1));
+            if !self.outermost || !WAITED.with(|w| w.replace(false)) {
+                return;
+            }
             let mut d = Counters {
                 host_waits: 1,
                 host_wait_nanos: self.start.elapsed().as_nanos() as u64,
@@ -1009,60 +1097,59 @@ pub mod profile {
                 WaitKind::DeviceSync => d.device_sync_waits = 1,
                 WaitKind::Copy => d.copy_waits = 1,
                 WaitKind::Debug => d.debug_waits = 1,
+                WaitKind::EventSync => d.event_sync_waits = 1,
+                WaitKind::Alloc => d.alloc_waits = 1,
             }
-            record(d, true);
+            record(d);
         }
     }
 
     pub(crate) fn count_launch() {
-        record(Counters { launches: 1, ..Default::default() }, false);
+        record(Counters { launches: 1, ..Default::default() });
     }
 
     pub(crate) fn count_empty_launch() {
-        record(Counters { empty_launches: 1, ..Default::default() }, false);
+        record(Counters { empty_launches: 1, ..Default::default() });
     }
 
     pub(crate) fn count_full_flush() {
-        record(Counters { full_flushes: 1, ..Default::default() }, false);
+        record(Counters { full_flushes: 1, ..Default::default() });
     }
 
     pub(crate) fn count_fault() {
-        record(Counters { faults: 1, ..Default::default() }, true);
+        record(Counters { faults: 1, ..Default::default() });
     }
 
     /// A `cuda_launch_host_function` call (H1b's).
     pub(crate) fn count_host_callback() {
-        record(Counters { host_callbacks: 1, ..Default::default() }, true);
+        record(Counters { host_callbacks: 1, ..Default::default() });
     }
 
     pub(crate) fn count_readback(bytes: u64) {
         let small = u64::from(bytes <= SMALL_READBACK_BYTES);
-        record(
-            Counters {
-                readbacks: 1,
-                readback_bytes: bytes,
-                small_readbacks: small,
-                cpu_copies: 1,
-                cpu_copy_bytes: bytes,
-                ..Default::default()
-            },
-            true,
-        );
+        record(Counters {
+            readbacks: 1,
+            readback_bytes: bytes,
+            small_readbacks: small,
+            cpu_copies: 1,
+            cpu_copy_bytes: bytes,
+            ..Default::default()
+        });
     }
 
     pub(crate) fn count_staged_upload(bytes: u64) {
-        record(Counters { staged_uploads: 1, staged_bytes: bytes, ..Default::default() }, false);
+        record(Counters { staged_uploads: 1, staged_bytes: bytes, ..Default::default() });
     }
 
     pub(crate) fn count_cpu_copy(bytes: u64) {
-        record(Counters { cpu_copies: 1, cpu_copy_bytes: bytes, ..Default::default() }, false);
+        record(Counters { cpu_copies: 1, cpu_copy_bytes: bytes, ..Default::default() });
     }
 
     pub(crate) fn count_blit(bytes: u64) {
-        record(Counters { blit_copies: 1, blit_bytes: bytes, ..Default::default() }, false);
+        record(Counters { blit_copies: 1, blit_bytes: bytes, ..Default::default() });
     }
 
     pub(crate) fn count_fill() {
-        record(Counters { fills: 1, ..Default::default() }, false);
+        record(Counters { fills: 1, ..Default::default() });
     }
 }

@@ -18,11 +18,13 @@
 //!   copied by the CPU straight into the destination (shared memory; nothing on the stream can
 //!   still touch it). Otherwise, up to [`STAGING_MAX_BYTES`], they are copied into a new shared
 //!   staging buffer (`newBufferWithBytes`) and blitted from it in stream order, with no wait: the
-//!   command buffer retains the staging buffer until it completes. Larger uploads wait for the
-//!   stream and then copy on the CPU.
+//!   command buffer retains the staging buffer until it completes, and is committed once
+//!   [`STAGING_FLUSH_BYTES`] are staged into it. Larger uploads wait for the stream and then
+//!   copy on the CPU.
 //! - **Into pageable memory** (D2H): CUDA returns once the data has landed. The stream is
-//!   synchronized (a host wait, counted by `SP1_METAL_PROFILE`), then the CPU copies out of the
-//!   shared source.
+//!   synchronized (a host wait, counted once by `SP1_METAL_PROFILE`), then the CPU copies out
+//!   of the shared source. A stream that is idle already has its last command buffers settled
+//!   instead, so that a fault of the kernel that wrote the source fails the copy.
 //! - **Host to host**: a blit when both ends are mapped, otherwise the CPU copies after the stream
 //!   is idle (SYCL waits as well, `sycl/runtime.cpp:1029-1036`).
 //! - The **synchronous** variants (`cuda_mem_set`, `cuda_mem_copy_{h2d,d2h,d2d}`) run the
@@ -48,6 +50,12 @@ use crate::runtime::{CudaRustError, CudaStreamHandle};
 /// The largest upload from pageable memory that goes through a staging buffer without waiting
 /// for the stream; larger ones wait and copy on the CPU.
 pub const STAGING_MAX_BYTES: u64 = 4 << 20;
+
+/// Staged bytes after which the command buffer holding them is committed: staging buffers are
+/// outside the allocator's budget and live until their command buffer completes, so a run of
+/// staged uploads into one uncommitted command buffer (blits do not count toward the dispatch
+/// cap) must not grow without bound.
+pub const STAGING_FLUSH_BYTES: u64 = 64 << 20;
 
 fn err(message: String) -> CudaRustError {
     status::error(format!("sp1-gpu (Metal): {message}"))
@@ -105,18 +113,27 @@ fn blit_copy(
     Ok(())
 }
 
-/// Whether nothing submitted to `stream` is still pending (GPU work or host callbacks).
-fn is_idle(stream: &Stream) -> bool {
+/// Whether nothing submitted to `stream` is still pending (GPU work or host callbacks): the
+/// timeline value that covers it all, when the GPU has signaled it.
+fn idle_value(stream: &Stream) -> Option<u64> {
     let pending = stream.pending_value();
-    stream.completed_value() >= pending
+    (stream.completed_value() >= pending).then_some(pending)
 }
 
-/// Makes the stream idle: nothing when it is, otherwise a counted synchronize. Then the fault
-/// words are checked and the device error, if any, is returned.
+fn is_idle(stream: &Stream) -> bool {
+    idle_value(stream).is_some()
+}
+
+/// Makes the stream idle: a synchronize (a host wait for `SP1_METAL_PROFILE`, counted once)
+/// when it is not. When it is, its last command buffers are settled: a command buffer reports
+/// its status a moment after its last signal, and [`launch::check_faults`] reads only pages of
+/// completed command buffers, so a fault of a kernel that just finished is not missed. Then the
+/// fault words are checked and the device error, if any, is returned.
 fn quiesce(stream: &Stream) -> Result<(), CudaRustError> {
-    if !is_idle(stream) {
-        let _wait = profile::HostWait::start(profile::WaitKind::Copy);
-        stream.synchronize()?;
+    let _wait = profile::HostWait::start(profile::WaitKind::Copy);
+    match idle_value(stream) {
+        Some(value) => stream.settle(value),
+        None => stream.synchronize()?,
     }
     launch::check_faults();
     stream::device_error().map_or(Ok(()), Err)
@@ -146,10 +163,15 @@ pub unsafe fn copy_h2d(
             n,
             MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked,
         );
-        stream.encode_blit(|enc| {
-            enc.copy_from_buffer(&staging, 0, dst.buffer(), dst.buffer_offset(), n)
+        let full = stream.encode_blit_with(|enc, cb| {
+            enc.copy_from_buffer(&staging, 0, dst.buffer(), dst.buffer_offset(), n);
+            cb.staged_bytes += n;
+            cb.staged_bytes >= STAGING_FLUSH_BYTES
         })?;
         profile::count_staged_upload(n);
+        if full {
+            stream.flush()?;
+        }
         return Ok(());
     }
     quiesce(stream)?;
@@ -256,10 +278,11 @@ pub unsafe fn fill(
 /// Runs `f` on the default stream and synchronizes it (the synchronous variants).
 fn on_default_and_wait(f: impl FnOnce(&Stream) -> Result<(), CudaRustError>) -> CudaRustError {
     let stream: &Arc<Stream> = Stream::default_stream();
-    let result = f(stream).and_then(|()| {
+    let result = {
+        // One host wait for the whole call (a copy inside `f` may wait too).
         let _wait = profile::HostWait::start(profile::WaitKind::Copy);
-        stream.synchronize()
-    });
+        f(stream).and_then(|()| stream.synchronize())
+    };
     status::from_result(result)
 }
 

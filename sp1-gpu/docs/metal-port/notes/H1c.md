@@ -14,13 +14,13 @@ PLAN §6 W1 row H1c, §3.1 "Launch", "Copies / memset", "Device info" (device sy
 | Barrier policy "always, free" | `launch::barrier` | `memoryBarrierWithScope:MTLBarrierScopeBuffers` before every dispatch after the first in an encoder (hand-written `objc` message: metal-rs 0.29 has no binding). Not separately measured; encode cost per launch including it is below. |
 | Flush rules | `launch_pipeline` | commit after `SP1_METAL_DISPATCHES_PER_CB` dispatches (default 2,048, range 1..=65,536, invalid values panic). Never per launch (E-W1-6). The other flushes are H1b's (record, query, sync, host callback) and the copies that wait. |
 | Per-launch checks | `launch::check_launch` | block ≤ PSO `maxTotalThreadsPerThreadgroup`; `simd32` → block a multiple of the PSO `threadExecutionWidth`; PSO static + dynamic (rounded up to 16) ≤ min(32 KiB, device limit); grid × block per dimension ≤ 2^32 (`thread_position_in_grid` is `uint`); zero block dimension is an error. Each error names the kernel; nothing is encoded. An empty grid encodes nothing and succeeds (SYCL's rule). |
-| Fault word | `launch::{FaultPage, check_faults}` | every dispatch binds a word of its own at `[[buffer(30)]]` (F3): one page of `cap` zeroed words per command buffer, word n for its n-th launch. Pages are read after their command buffer completes: at every stream synchronize and successful query (two lines added to H1b's `stream.rs`), device synchronize, every copy that waits, and whenever a command buffer takes a new page. A non-zero word becomes the sticky device error: `kernel <name> (launch <n> of its command buffer on stream <id>) raised fault word 0x4 (index clamped)`. With `SP1_METAL_DEBUG=1` each launch commits and waits and the failing launch returns the error. |
-| Debug pointer check (H1e) | `launch_pipeline` → `residency::check_pointers` | with `SP1_METAL_DEBUG=1` every packed pointer (and every 8-byte word of a `bytes:…:ptrs` argument) is checked against the address map, residency, and in heap mode the encoder's declaration. Length is 0 (E-W1-7: lengths are not in the arguments). |
+| Fault word | `launch::{FaultPage, check_faults}` | every dispatch binds a word of its own at `[[buffer(30)]]` (F3): one page of `cap` zeroed words per command buffer, word n for its n-th launch. Pages are read after their command buffer completes: at every stream synchronize and successful query (two lines added to H1b's `stream.rs`), event synchronize and successful event query (fix round 1, H1b's `event.rs`), device synchronize, every copy into or out of pageable memory (one that finds its stream idle settles the stream's last command buffers first, fix round 1), and whenever a command buffer takes a new page. A non-zero word becomes the sticky device error: `kernel <name> (launch <n> of its command buffer on stream <id>) raised fault word 0x4 (index clamped)`. With `SP1_METAL_DEBUG=1` each launch commits and waits and the failing launch returns the error. |
+| Debug pointer check (H1e) | `launch_pipeline` → `residency::check_pointers` | with `SP1_METAL_DEBUG=1` every packed pointer (and every 8-byte word of a `bytes:…:ptrs` argument) is checked against the address map, residency, and in heap mode the encoder's declaration. Length is 0 (E-W1-7: lengths are not in the arguments). **Release mode resolves no pointer** (deviation from PLAN 3.3's "every DevPtr resolves in the interval map"; recorded in fix round 1): the pointers are not even collected, and an unmapped non-null pointer is dispatched as CUDA would. The lookup is a lock and a search per pointer on every launch; the debug mode is the check. |
 | Heap mode `use_resident` | `launch_pipeline` | once per compute encoder (the stream resets the launch state on every new compute encoder) and again only when `Declared::is_current()` is false (E-W1-6). |
 | PSO / threadgroup length binding | `EncoderState` | set only when they change within an encoder (the validation layer flags redundant sets; risc0 Z2). |
 | Blits for memset and copies | `sys/src/metal/copy.rs` | see "Copies" below. |
 | `cuda_device_synchronize` | `copy::device_synchronize` | H1b's `synchronize_all`, then `check_faults`. |
-| `SP1_METAL_PROFILE` counters | `launch::profile` | host waits (count, total ns, by kind: stream sync, device sync, copy, debug), readbacks into pageable memory (count, bytes, small ≤ 64 KiB), host callbacks (one line added to H1b's `cuda_launch_host_function`), launches, full-buffer flushes, staged uploads, CPU copies, blits, fills, faults. Always counted (relaxed atomics); with `SP1_METAL_PROFILE=1` the waits, readbacks, callbacks and faults are also added per stage (`profile::set_stage`), and the table goes to stderr from `sp1_profile_flush` (H1d's hook) and at exit (`atexit`). |
+| `SP1_METAL_PROFILE` counters | `launch::profile` | host waits (count, total ns, by kind: stream sync, device sync, copy, debug, event sync, allocator drain; **one count per blocking wait, at the outermost wait only, and none for a wait that did not block**: fix round 1), readbacks into pageable memory (count, bytes, small ≤ 64 KiB), host callbacks (one line added to H1b's `cuda_launch_host_function`), launches, full-buffer flushes, staged uploads, CPU copies, blits, fills, faults. Always counted (relaxed atomics); with `SP1_METAL_PROFILE=1` every counter is also added per stage (`profile::set_stage`; fix round 1: before, uploads, blits, fills and launches were totals only), and the table goes to stderr from `sp1_profile_flush` (H1d's hook) and at exit (`atexit`), both registered by the first counted event or `set_stage` call. |
 | ABI | 11 functions | `cuda_launch_kernel`, `cuda_mem_set`, `cuda_mem_set_async`, `cuda_mem_copy_{host_to_device,device_to_host,device_to_device}`, `cuda_mem_copy_{device_to_device,host_to_device,device_to_host,host_to_host}_async`, `cuda_device_synchronize`. H2's coverage now reports **327 required, 327 defined, 0 missing** (was 24 missing at the W1 gate). |
 
 ### Copies
@@ -33,9 +33,9 @@ A device pointer is a GPU address, never dereferenced on the host. Each end is r
 |---|---|
 | both ends mapped (D2D, H2D/D2H with pinned host, H2H pinned↔pinned) | blit in stream order, asynchronous |
 | H2D from pageable, stream idle | CPU `memcpy` into the shared destination at once |
-| H2D from pageable, stream busy, ≤ 4 MiB | `newBufferWithBytes` staging buffer (copied at the call, so the source may be reused at once, as CUDA allows) and a blit; no wait; the command buffer retains the staging buffer |
+| H2D from pageable, stream busy, ≤ 4 MiB | `newBufferWithBytes` staging buffer (copied at the call, so the source may be reused at once, as CUDA allows) and a blit; no wait; the command buffer retains the staging buffer, and is committed once 64 MiB are staged into it (`STAGING_FLUSH_BYTES`, fix round 1) |
 | H2D from pageable, stream busy, > 4 MiB | synchronize the stream (counted host wait), then CPU `memcpy` |
-| D2H into pageable | synchronize the stream unless idle (counted), then CPU `memcpy` (CUDA returns once the data has landed) |
+| D2H into pageable | synchronize the stream unless idle (counted), else settle its last command buffers (not counted), then check the fault words, then CPU `memcpy` (CUDA returns once the data has landed) |
 | H2H with a pageable end | stream idle, then CPU `memcpy` (SYCL waits too) |
 | `cuda_mem_set(_async)` | blit `fillBuffer` at any offset and length (unaligned fills pass under the validation layer) |
 | synchronous variants | the async one on the default stream, then a synchronize of it (SYCL's default-queue model) |
@@ -64,13 +64,15 @@ H1c owns `sys/src/metal/{launch,copy}.rs`. Minimal additive changes outside them
   - `set_device_error` becomes `pub(crate)` (a fault word is a device error).
   - `Stream::synchronize` counts a host wait and calls `launch::check_faults()` before returning; `Stream::query` calls `check_faults()` before reporting success.
   - `cuda_launch_host_function` counts the callback for `SP1_METAL_PROFILE`.
+  - Fix round 1: `Stream::wait_value` and the host-callback wait in `Stream::synchronize` and `wait_for_orphans` call `profile::mark_waited()` when they are about to block (so the open host wait counts); `AllocOrder::{synchronize, synchronize_all}` open an `Alloc` host wait; `encode_blit` delegates to a new `pub(crate) encode_blit_with`, which also hands the closure the command buffer's `launch::CommandBufferState` (staged bytes).
+- `sys/src/metal/event.rs` (H1b's), fix round 1: `Event::synchronize` opens an `EventSync` host wait and calls `launch::check_faults()` after the wait; `Event::query` calls `check_faults()` before reporting success.
 - No change to `build.rs`, the kernel table, `Cargo.toml` or `PARITY.md`. No new crate.
 
 Every change is under `sys/src/metal/` (compiled only with `cfg(metal_backend)`) or in a test file gated `#![cfg(all(target_os = "macos", metal_backend))]`, so CUDA/HIP/SYCL/Windows builds are unchanged.
 
 ## Tests (`sys/tests/metal_launch.rs`, helpers in `metal_launch_common/`)
 
-23 tests plus 4 child tests and 1 measurement. Probe kernels are compiled from source at run time (no getter is ported yet) and launched through `launch::launch_pipeline`, the same path `cuda_launch_kernel` takes after the table lookup. Memory comes from `cuda_malloc`/`cuda_malloc_host`, so kernels reach it through `gpuAddress` and the residency layer as in production.
+26 tests (23 in round 0, 3 parents added in fix round 1) plus 7 child tests and 1 measurement. Probe kernels are compiled from source at run time (no getter is ported yet) and launched through `launch::launch_pipeline`, the same path `cuda_launch_kernel` takes after the table lookup. Memory comes from `cuda_malloc`/`cuda_malloc_host`, so kernels reach it through `gpuAddress` and the residency layer as in production.
 
 - W1 gate bullets: `fifty_dispatches_then_read_without_flush` (C ABI stream, 50 launches, `cuda_mem_copy_device_to_host_async` into pageable memory, no flush call) and `oversize_launches_are_rejected_and_nothing_runs` (block above the PSO limit, threadgroup memory over 32 KiB, non-multiple block of a `simd32` kernel; each names `h1c_add`, nothing encoded, the buffer is untouched, then a legal launch runs).
 - Packing: `layout_is_c_layout`, `packed_params_match_the_msl_struct`, `pack_rejects_bad_arguments` (over 4 KiB, null entry, null array, pointer-word collection).
@@ -92,6 +94,37 @@ Mutations (positive controls; source restored and compared with `cmp`, `mut/`):
 | M2: every launch binds word 0 (no per-launch word) | killed by `fault_word_fails_the_request` |
 | M3: no `check_faults` in `Stream::synchronize` | killed by `fault_word_fails_the_request` |
 | M4: no `use_resident` (heap mode) | 9 tests fail under `SP1_METAL_RESIDENCY=heap` (kernels read zeros through unresolved heap residency) |
+
+## Fix round 1 (review r1)
+
+| Review finding | Fix | Test (mutation that it kills, `fix1/mutations.log`) |
+|---|---|---|
+| major: host waits counted 2–4 times per real wait, idle syncs counted, nested time summed | `HostWait` keeps a thread-local depth; only the outermost one records, and only when something inside called `mark_waited()` (the timeline or host-callback gate not yet signaled when the wait starts, or dropped-stream work pending). The time is that one interval. `on_default_and_wait` is one wait for the whole synchronous call. | `host_wait_counts_are_exact` (child, `SP1_METAL_PROFILE=1`): busy pageable readback = 1 (copy), idle readback = 0, sync readback with busy default stream = 1, sync memset = 1, 100 idle stream syncs = 0 (0 ns), busy stream sync = 1, device sync with 4 busy of 10 streams = 1 (device), all idle = 0, event sync busy = 1, done = 0; `host_wait_nanos ≤` wall time of each call; per-stage rows. Kills R2 (count nested waits) and R3 (count non-blocking waits). |
+| minor: event sync and allocator drains not counted; no fault check at event sync | new kinds `EventSync`, `Alloc` (`event_sync_waits`, `alloc_waits`); `check_faults` in event synchronize and query | event rows of the test above; `child_fault_word` now fails at an event synchronize (kills R6, no `check_faults` there) |
+| minor: idle-path pageable readback could return a faulted kernel's data | `quiesce` settles the stream's last value (waits for `status` of the command buffers already signaled) before `check_faults` | `child_fault_word`: 100 trials of fault → flush → spin until the timeline is signaled → pageable readback; all 100 fail with `h1c_fault`. Kills R1 (no settle). |
+| minor (×2): one retry on a full page, launches failed under contention with a small cap | the launcher loops until the launch is encoded (a stream error ends it through `flush`/`encode_compute`) | `launches_under_contention_with_a_tiny_cap` (child, cap 1, 8 threads × 400 launches, exact count 3,200). Kills R4 (no retry). |
+| minor: release mode resolves no pointer | kept (cost), recorded as a deviation in the code doc, the table above and the PARITY rows | — |
+| minor: lazy report registration, staged uploads/blits/fills not per stage | every counter is per stage; `record` always reads `SP1_METAL_PROFILE` first (registers the hook and `atexit`); `set_stage` too | `host_wait_counts_are_exact` checks per-stage launches, fills, waits and that the child's exit report has the `"readback"` stage |
+| minor: staging buffers unbounded in one uncommitted command buffer | commit when the command buffer's staged bytes reach 64 MiB | `staged_uploads_commit_at_the_byte_cap` (child): 16 × 4 MiB on a busy stream, not committed before the 16th, completes without flush or sync after it, last upload wins. Kills R5 (no flush). The 4 MiB threshold is kept: the reviewer's 58 µs CPU `memcpy` was on an idle stream; on a busy stream the alternative is a host wait (≥ 106 µs plus the queued GPU work). Not re-measured as a pair. |
+| minor: per-launch host overhead | `Params` is `MaybeUninit` and only its packed bytes are zeroed; pointers are collected only with `SP1_METAL_DEBUG`. The page's `names` mutex is kept (uncontended: taken inside the stream lock). | encode cost below |
+| minor: `cuda_launch_kernel` lookup path only tested by the abort | not changed: no kernel is ported. Hand-off to K1: its first kernel test goes through `cuda_launch_kernel` (getter → `launchable_kernel` → `pipeline_for` → per-id slot). | — |
+
+Mutations R1–R6 were applied one at a time to the committed source and restored with `git checkout HEAD`; each failed its test (`fix1/mutations.log`).
+
+Fix-round gates (logs in `/Users/user/zkminer/scratch/sp1/W1/H1c/fix1/`):
+
+| Gate | Result |
+|---|---|
+| `metal_launch` under `gpu-run --light` | 26/26 (8 ignored: 7 children, 1 measurement) |
+| G-DET: the binary 20× in a row, then `SP1_METAL_RESIDENCY=heap` and `=set` (`det.log`) | 20/20, heap 26/26, set 26/26 |
+| G-VAL with and without `SP1_METAL_DEBUG=1`, `--test-threads=1` (`gval.log`, `gval-nodebug.log`) | 26/26 both, validation enabled, no validation messages |
+| All sys binaries (`sys-tests.log`) | as before (`metal_stream` 38/38, `metal_stream_fault` 1/1, …), plus the pre-existing `metal_kernel_table` 8/11 and `free_live_blocks` (light budget). `metal_residency_heap::the_device_budget_evicts_whole_heaps_only` failed once; it is flaky when the binary runs its tests in parallel, **also on the pre-fix code**: pre-fix 7/16 parallel runs pass; fixed code 10/12 parallel, 12/12 with `--test-threads=1`. It reads the device-wide `currentAllocatedSize` while other tests of the binary allocate. Hand-off to H1e (run it serially or isolate it). |
+| Clippy `-D warnings`, backends `metal` and `none` | pass, pass; no allow attributes |
+| fmt (`cargo +1.97.1 fmt -p sp1-gpu-sys -- --check`) | clean |
+| G-REG Linux check | pass |
+| Not re-run | server link, cudart per-test runs (no change to linked symbols or copy semantics they exercise beyond the above) |
+
+Encode cost after the fix (`measure.log`, release, plain `gpu-run`, load average about 2.7, 5 runs): median 0.402 (first run), then 0.257, 0.267, 0.241, 0.233 µs per launch; with GPU and sync 0.86–0.89 µs. Before the fix: 0.303–0.317 µs at load average about 4, so the comparison is not controlled. Readback after one launch 128–161 µs and idle stream synchronize 0.08 µs, unchanged.
 
 ## Gates run
 
@@ -138,14 +171,16 @@ The readback is the commit-and-wait round trip E11 and E-W1-6 measured (106–16
 
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
-| Device assert / trap / out-of-range index | aborts the kernel; sticky `cudaErrorAssert`/illegal address at the next sync | fault word per launch (buffer 30); a non-zero word becomes the sticky device error, naming the kernel, at the next host wait (stream/device sync, query, waiting copy, new command buffer); per launch with `SP1_METAL_DEBUG=1` | none (equivalent outcome: the request fails) |
+| Device assert / trap / out-of-range index | aborts the kernel; sticky `cudaErrorAssert`/illegal address at the next sync | fault word per launch (buffer 30); a non-zero word becomes the sticky device error, naming the kernel, at the next host wait (stream/event/device sync, stream/event query, pageable copy, new command buffer); per launch with `SP1_METAL_DEBUG=1` | none (equivalent outcome: the request fails) |
+| Kernel pointer arguments | not checked | not resolved in release mode (deviation from PLAN 3.3); resolved, resident and declared under `SP1_METAL_DEBUG=1` | none (debug mode is the check) |
+| Host-wait accounting | n/a | `SP1_METAL_PROFILE`: one count per blocking host wait (outermost only), by kind | none |
 | Launch with an empty grid | `cudaErrorInvalidConfiguration` | success, nothing encoded (SYCL's rule) | none |
 | Launch-configuration errors | `cudaErrorInvalidConfiguration` / `cudaErrorInvalidValue`, not sticky | error naming the kernel and the limit (block > PSO max, non-multiple for `simd32`, threadgroup memory > 32 KiB, grid > 2^32 per dimension), not sticky | none |
 | Unported kernel | n/a | `cuda_launch_kernel` panics with the kernel name; inside `extern "C"` this aborts the process | closed per kernel by K/X/I items (PAR13) |
 | `SP1_GPU_KERNEL_PROFILE` | per-kernel GPU timing written by `sp1_profile_flush` | not implemented; `sp1_profile_flush` writes the `SP1_METAL_PROFILE` counters | O-item (profiling) |
 | Pageable H2D > 4 MiB on a busy stream | `cudaMemcpyAsync` returns after the source is read (driver staging, no full stream wait) | synchronizes the stream, then CPU copy (counted host wait) | O-item (staging ring) |
 | Pageable D2H | returns once the data landed | synchronize the stream, then CPU copy (counted readback) | none (same contract) |
-| Staging buffers | driver-internal | `newBufferWithBytes` per upload ≤ 4 MiB, outside the allocator budget and the GPU-resident counters, released when its command buffer completes | none (transient) |
+| Staging buffers | driver-internal | `newBufferWithBytes` per upload ≤ 4 MiB, outside the allocator budget and the GPU-resident counters, released when its command buffer completes; the command buffer is committed once 64 MiB are staged into it | none (transient, bounded per command buffer) |
 | Copy range past the allocation | undefined / illegal address | error naming the pointer; the allocator's size-class rounding counts as addressable | none |
 | `bytes:…:ptrs` debug check | n/a | every 8-byte word of such an argument is checked as a pointer: annotate `ptrs` only on structs whose aligned 8-byte words are all pointers or null | H2 (finer annotation if a kernel needs it) |
 | `SP1_METAL_DEBUG=1` timing | n/a | every launch commits and waits (debug only) | none |

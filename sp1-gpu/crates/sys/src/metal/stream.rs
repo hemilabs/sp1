@@ -148,11 +148,14 @@ impl alloc::StreamOrder for AllocOrder {
 
     fn synchronize(&self, stream: StreamKey) {
         if let Some(stream) = find_stream(stream) {
+            // H1c: counted by `SP1_METAL_PROFILE` when it blocks.
+            let _wait = launch::profile::HostWait::start(launch::profile::WaitKind::Alloc);
             let _ = stream.drain_gpu();
         }
     }
 
     fn synchronize_all(&self) {
+        let _wait = launch::profile::HostWait::start(launch::profile::WaitKind::Alloc);
         let _ = drain_all_gpu();
     }
 }
@@ -702,6 +705,15 @@ impl Stream {
         &self,
         f: impl FnOnce(&BlitCommandEncoderRef) -> R,
     ) -> Result<R, CudaRustError> {
+        self.encode_blit_with(|enc, _| f(enc))
+    }
+
+    /// [`Stream::encode_blit`], also handing `f` the launch layer's state of the open command
+    /// buffer (H1c: the bytes staged into it).
+    pub(crate) fn encode_blit_with<R>(
+        &self,
+        f: impl FnOnce(&BlitCommandEncoderRef, &mut launch::CommandBufferState) -> R,
+    ) -> Result<R, CudaRustError> {
         let mut st = self.lock_open()?;
         let open = st.open.as_mut().expect("lock_open opens a command buffer");
         if !matches!(open.encoder, Encoder::Blit(_)) {
@@ -712,10 +724,10 @@ impl Stream {
             }
             open.encoder = Encoder::Blit(enc);
         }
-        let Encoder::Blit(enc) = &open.encoder else {
+        let Open { encoder: Encoder::Blit(enc), launch, .. } = open else {
             unreachable!("a blit encoder was just opened")
         };
-        Ok(autoreleasepool(|| f(enc)))
+        Ok(autoreleasepool(|| f(enc, launch)))
     }
 
     /// Commits the open command buffer, if any; returns the timeline value that covers all work
@@ -894,6 +906,10 @@ impl Stream {
 
     /// Blocks until the timeline reaches `value`, or a command buffer of any stream fails.
     pub fn wait_value(&self, value: u64) -> Result<(), CudaRustError> {
+        if self.timeline.signaled_value() < value {
+            // H1c: the open `SP1_METAL_PROFILE` host wait, if any, blocks for the GPU.
+            launch::profile::mark_waited();
+        }
         loop {
             self.sticky()?;
             if self.timeline.signaled_value() >= value
@@ -955,10 +971,13 @@ impl Stream {
             }
             (self.flush_locked(&mut st, false).0, st.callbacks)
         };
-        // H1c: a host wait for the `SP1_METAL_PROFILE` counters, and the fault words checked
-        // once it is over.
+        // H1c: a host wait for the `SP1_METAL_PROFILE` counters (counted once, by the outermost
+        // wait, and only when it blocks), and the fault words checked once it is over.
         let _wait = launch::profile::HostWait::start(launch::profile::WaitKind::StreamSync);
         self.wait_value(value)?;
+        if self.host_gate.signaled_value() < callbacks {
+            launch::profile::mark_waited();
+        }
         while self.host_gate.signaled_value() < callbacks {
             // The callback thread always signals the gate, also after a failure.
             wait_until_signaled(&self.host_gate, callbacks, WAIT_SLICE_MS);
@@ -1185,6 +1204,7 @@ fn wait_for_orphans() -> Result<(), CudaRustError> {
         if idle || device_error().is_some() {
             break;
         }
+        launch::profile::mark_waited();
         std::thread::sleep(Duration::from_micros(200));
     }
     device_error().map_or(Ok(()), Err)
