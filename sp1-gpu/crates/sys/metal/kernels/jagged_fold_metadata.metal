@@ -8,7 +8,8 @@
 //   (`:29-30`, the entry points `jagged_fold_metadata_{section_size,block_dim}` of
 //   `sys/src/metal/entry.rs` return the same values);
 // - `sys/lib/jagged_assist/chip_layouts.cu:11-52` jaggedChipLayouts, getter
-//   `jagged_chip_layouts_kernel`; `ChipColumnLayoutEntry` (`include/jagged_assist/chip_layouts.cuh`)
+//   `jagged_chip_layouts_kernel`; `ChipColumnLayoutEntry`
+//   (`include/jagged_assist/chip_layouts.cuh`)
 //   and `ChipLayout` (`include/zerocheck/sequential.cuh:122-127`).
 //
 // jaggedFoldMetadata: new_column_heights[i] = ceil(h[i] / 4) * 2 and new_start_indices = the
@@ -130,7 +131,7 @@ kernel void jagged_fold_metadata_kernel(constant FoldMetadataParams& p [[buffer(
     if (tid == 0) {
         uint prev = 0u;
         if (bid > 0u) {
-            // @sp1-loop: the ticketed look-back wait on one atomic flag (PLAN 4.9); no array, no call
+            // @sp1-loop: ticketed look-back wait on one atomic flag (PLAN 4.9); no array, no call
             while (atomic_load_explicit(&p.flags[bid], memory_order_relaxed) == 0u) {
             }
             atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
@@ -198,7 +199,7 @@ kernel void jagged_fold_metadata_mp_scan(constant FoldMetadataParams& p [[buffer
     }
     // Every thread keeps the running carry (the sum of the earlier chunks) in a register.
     uint carry = 0u;
-    // @sp1-loop: chunks of the tile sums; threadgroup memory, atomics and one scalar, no private array
+    // @sp1-loop: chunks of the tile sums; threadgroup memory, atomics, one scalar; no array
     for (uint start = 0; start < n_tiles; start += SECTION_SIZE) {
         const uint j0 = start + tid;
         const uint j1 = j0 + BLOCK_DIM;

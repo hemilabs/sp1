@@ -45,349 +45,21 @@
 //
 // Faults (PLAN 4.11): CUDA's `assert(false)` in getPrefixSumValue / getEqVal (unreachable: the
 // layer ranges cover every layer) raises FAULT_TRAP and yields zero.
+//
+// Layout: the helpers are in `include/jagged_assist/jagged_assist.h`; the two MultiField32
+// kernels (interpolateAndObserve_kernel_multi_field_32, bp_cached_interpolate_kernel_multi_field_32)
+// are in `jagged_assist_mf32.metal`, so that each TU's -O0 IR (each MultiField32 kernel inlines a
+// BN254 permutation) stays small enough for the G-IR scans.
 #include <metal_stdlib>
 
 #include "challenger/challenger.h"
 #include "compat.h"
 #include "fields/kb31.h"
 #include "fields/kb31_ext.h"
+#include "jagged_assist/jagged_assist.h"
 
 using namespace metal;
 using namespace sp1chal;
-
-typedef kb31_t felt_t;
-typedef kb31_extension_t ext_t;
-
-namespace i4b {
-
-// ---------------------------------------------------------------------------------------------
-// The memory states and transitions (branching_program.cuh; FAIL = 4)
-// ---------------------------------------------------------------------------------------------
-
-constant constexpr uint BIT_STATE_COUNT = 16;
-constant constexpr uint MEMORY_STATE_COUNT = 5;
-constant constexpr uint SUCCESS_STATE = 2;        // COMP_SO_FAR_1__CARRY_0
-constant constexpr uint INITIAL_MEMORY_STATE = 0;  // COMP_SO_FAR_0__CARRY_0
-
-// TRANSITIONS[bit_state][input_memory_state] (branching_program.cuh:56-73).
-constant uint TRANSITIONS[BIT_STATE_COUNT * MEMORY_STATE_COUNT] = {
-    0, 4, 2, 4, 4,  //
-    2, 4, 2, 4, 4,  //
-    4, 1, 4, 3, 4,  //
-    4, 3, 4, 3, 4,  //
-    4, 0, 4, 0, 4,  //
-    4, 0, 4, 2, 4,  //
-    0, 4, 0, 4, 4,  //
-    0, 4, 2, 4, 4,  //
-    4, 1, 4, 3, 4,  //
-    4, 3, 4, 3, 4,  //
-    1, 4, 3, 4, 4,  //
-    3, 4, 3, 4, 4,  //
-    0, 4, 0, 4, 4,  //
-    0, 4, 2, 4, 4,  //
-    4, 1, 4, 1, 4,  //
-    4, 1, 4, 3, 4,  //
-};
-
-// A vector over the four live memory states.
-struct BpVec {
-    ext_t s0, s1, s2, s3;
-};
-
-// The transition matrix of one layer; a12 = a21 = 0 (no bit state maps those states).
-struct BpMat {
-    ext_t a00, a01, a02, a03;
-    ext_t a10, a11, a13;
-    ext_t a20, a22, a23;
-    ext_t a30, a31, a32, a33;
-};
-
-SP1_FN BpVec bp_unit(uint state) {
-    const ext_t z = ext_t::zero();
-    const ext_t o = ext_t::one();
-    return BpVec{state == 0 ? o : z, state == 1 ? o : z, state == 2 ? o : z, state == 3 ? o : z};
-}
-
-SP1_FN ext_t bp_get(BpVec v, uint state) {
-    return state == 0 ? v.s0 : state == 1 ? v.s1 : state == 2 ? v.s2 : v.s3;
-}
-
-// The layer matrix of the point (p0, p1, p2, p3) = (z_row_l, z_index_l, curr_l, next_l)
-// (bp_cached.cuh bpLayerMatrix). pl[b] by CUDA's memoised chain (computePartialLagrange); the
-// entries are the sums over {b : TRANSITIONS[b][i] == o} (bit masks over b):
-//   a00 0x30c1 {0,6,7,12,13}  a01 0x0400 {10}       a02 0x0002 {1}         a03 0x0800 {11}
-//   a10 0x0030 {4,5}          a11 0xc104 {2,8,14,15} a13 0x0208 {3,9}
-//   a20 0x1040 {6,12}         a22 0x2083 {0,1,7,13}  a23 0x0c00 {10,11}
-//   a30 0x0010 {4}            a31 0x4000 {14}       a32 0x0020 {5}          a33 0x830c {2,3,8,9,15}
-SP1_FN BpMat bp_layer_matrix(ext_t p0, ext_t p1, ext_t p2, ext_t p3) {
-    const ext_t r1 = p0;
-    const ext_t r0 = ext_t::one() - p0;
-    // two[2i + 1] = v0[i] p1, two[2i] = v0[i] - two[2i + 1]
-    const ext_t t1 = r0 * p1;
-    const ext_t t0 = r0 - t1;
-    const ext_t t3 = r1 * p1;
-    const ext_t t2 = r1 - t3;
-    // three[2i + 1] = two[i] p2, three[2i] = two[i] - three[2i + 1]
-    const ext_t h1 = t0 * p2;
-    const ext_t h0 = t0 - h1;
-    const ext_t h3 = t1 * p2;
-    const ext_t h2 = t1 - h3;
-    const ext_t h5 = t2 * p2;
-    const ext_t h4 = t2 - h5;
-    const ext_t h7 = t3 * p2;
-    const ext_t h6 = t3 - h7;
-    // pl[2i + 1] = three[i] p3, pl[2i] = three[i] - pl[2i + 1]
-    const ext_t l1 = h0 * p3;
-    const ext_t l0 = h0 - l1;
-    const ext_t l3 = h1 * p3;
-    const ext_t l2 = h1 - l3;
-    const ext_t l5 = h2 * p3;
-    const ext_t l4 = h2 - l5;
-    const ext_t l7 = h3 * p3;
-    const ext_t l6 = h3 - l7;
-    const ext_t l9 = h4 * p3;
-    const ext_t l8 = h4 - l9;
-    const ext_t l11 = h5 * p3;
-    const ext_t l10 = h5 - l11;
-    const ext_t l13 = h6 * p3;
-    const ext_t l12 = h6 - l13;
-    const ext_t l15 = h7 * p3;
-    const ext_t l14 = h7 - l15;
-    BpMat a;
-    a.a00 = l0 + l6 + l7 + l12 + l13;
-    a.a01 = l10;
-    a.a02 = l1;
-    a.a03 = l11;
-    a.a10 = l4 + l5;
-    a.a11 = l2 + l8 + l14 + l15;
-    a.a13 = l3 + l9;
-    a.a20 = l6 + l12;
-    a.a22 = l0 + l1 + l7 + l13;
-    a.a23 = l10 + l11;
-    a.a30 = l4;
-    a.a31 = l14;
-    a.a32 = l5;
-    a.a33 = l2 + l3 + l8 + l9 + l15;
-    return a;
-}
-
-// A v: (A v)[i] = sum_o A[i][o] v[o].
-SP1_FN BpVec bp_mat_vec(BpMat a, BpVec v) {
-    return BpVec{a.a00 * v.s0 + a.a01 * v.s1 + a.a02 * v.s2 + a.a03 * v.s3,
-                 a.a10 * v.s0 + a.a11 * v.s1 + a.a13 * v.s3,
-                 a.a20 * v.s0 + a.a22 * v.s2 + a.a23 * v.s3,
-                 a.a30 * v.s0 + a.a31 * v.s1 + a.a32 * v.s2 + a.a33 * v.s3};
-}
-
-// v^T A: (v^T A)[o] = sum_i v[i] A[i][o].
-SP1_FN BpVec bp_vec_mat(BpVec v, BpMat a) {
-    return BpVec{v.s0 * a.a00 + v.s1 * a.a10 + v.s2 * a.a20 + v.s3 * a.a30,
-                 v.s0 * a.a01 + v.s1 * a.a11 + v.s3 * a.a31,
-                 v.s0 * a.a02 + v.s2 * a.a22 + v.s3 * a.a32,
-                 v.s0 * a.a03 + v.s1 * a.a13 + v.s2 * a.a23 + v.s3 * a.a33};
-}
-
-SP1_FN ext_t bp_dot(BpVec u, BpVec v) {
-    return u.s0 * v.s0 + u.s1 * v.s1 + u.s2 * v.s2 + u.s3 * v.s3;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Block reduction (I4a's helper: reduce.cuh partialBlockReduce with an xor butterfly)
-// ---------------------------------------------------------------------------------------------
-
-SP1_FN ext_t simd_xor(ext_t v, ushort mask) {
-    return ext_t(kb31_t(metal::simd_shuffle_xor(v.value[0].val, mask)),
-                 kb31_t(metal::simd_shuffle_xor(v.value[1].val, mask)),
-                 kb31_t(metal::simd_shuffle_xor(v.value[2].val, mask)),
-                 kb31_t(metal::simd_shuffle_xor(v.value[3].val, mask)));
-}
-
-SP1_FN ext_t simd_sum(ext_t v) {
-    const ext_t s16 = v + simd_xor(v, 16);
-    const ext_t s8 = s16 + simd_xor(s16, 8);
-    const ext_t s4 = s8 + simd_xor(s8, 4);
-    const ext_t s2 = s4 + simd_xor(s4, 2);
-    return s2 + simd_xor(s2, 1);
-}
-
-// The block's sum of `val`, valid in rank 0. `shared` holds block_size / 32 elements. Ends with a
-// barrier, so back-to-back calls are ordered (CUDA's callers put a block.sync() between them).
-SP1_FN ext_t block_sum(uint rank, uint block_size, ext_t val, threadgroup ext_t* shared) {
-    const ext_t warp_sum = simd_sum(val);
-    if ((rank & 31u) == 0) {
-        shared[rank / 32u] = warp_sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const int n = int(block_size / 32u);
-    int pow2 = 1;
-    // @sp1-loop: integer doubling, no private array, no call
-    while ((pow2 << 1) <= n) {
-        pow2 <<= 1;
-    }
-    const int r = int(rank);
-    if (pow2 < n) {
-        const int tail = n - pow2;
-        if (r < tail) {
-            const ext_t a = shared[r];
-            const ext_t b = shared[r + pow2];
-            shared[r] = a + b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    // @sp1-loop: fixed tree in threadgroup memory; the trip count depends on the block size only
-    for (int stride = pow2 / 2; stride > 0; stride /= 2) {
-        if (r < stride) {
-            const ext_t a = shared[r];
-            const ext_t b = shared[r + stride];
-            shared[r] = a + b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const ext_t total = shared[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return total;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Round polynomial (branching_program.cu interpolateQuadratic and the round update)
-// ---------------------------------------------------------------------------------------------
-
-struct Quad {
-    ext_t c0, c1, c2;
-};
-
-// The coefficients of the quadratic through (x_0, y_0), (x_1, y_1), (x_2, y_2), with CUDA's
-// operation order (interpolateQuadratic, branching_program.cu:198-268).
-SP1_FN Quad interpolate_quadratic(felt_t x_0, felt_t x_1, felt_t x_2, ext_t y_0, ext_t y_1,
-                                  ext_t y_2) {
-    const felt_t x0102 = (x_0 - x_1) * (x_0 - x_2);
-    const felt_t x1012 = (x_1 - x_0) * (x_1 - x_2);
-    const felt_t x2021 = (x_2 - x_0) * (x_2 - x_1);
-    const felt_t x0102x1012 = x0102 * x1012;
-    const felt_t denom = x0102x1012 * x2021;
-    const felt_t inv = denom.reciprocal();
-    const ext_t coeff_0 = y_0 * inv * x1012 * x2021;
-    const ext_t coeff_1 = y_1 * inv * x0102 * x2021;
-    const ext_t coeff_2 = y_2 * inv * x0102x1012;
-    const ext_t c0c1 = coeff_0 + coeff_1;
-    const ext_t c0x1 = coeff_0 * x_1;
-    const ext_t c1x0 = coeff_1 * x_0;
-    const ext_t c2x0 = coeff_2 * x_0;
-    const ext_t c0c1x2 = c0c1 * x_2;
-    const felt_t x0x1 = x_0 + x_1;
-    const ext_t t2 = c0c1 + coeff_2;
-    const ext_t t1 = coeff_2 * x0x1 + c0x1 + c1x0 + c0c1x2;
-    const ext_t t0 = (c0x1 + c1x0) * x_2 + c2x0 * x_1;
-    return Quad{t0, -t1, t2};
-}
-
-// The round polynomial through (0, y_0), (1/2, y_half), (1, y_1) (CUDA's nodes x_0, x_half, x_one).
-SP1_FN Quad round_poly(ext_t y_0, ext_t y_half, ext_t y_1) {
-    const felt_t x_half = felt_t::one() * felt_t::two().reciprocal();
-    return interpolate_quadratic(felt_t::zero(), x_half, felt_t::one(), y_0, y_half, y_1);
-}
-
-// c0 + c1 alpha + c2 alpha^2, CUDA's Horner order.
-SP1_FN ext_t eval_quad(Quad q, ext_t alpha) {
-    return (q.c2 * alpha + q.c1) * alpha + q.c0;
-}
-
-// ---------------------------------------------------------------------------------------------
-// branchingProgram helpers (branching_program.cu:10-143)
-// ---------------------------------------------------------------------------------------------
-
-// A range [start, end) of layer indices.
-struct Range {
-    int start;
-    int end;
-    SP1_FN bool in_range(int v) const thread { return v >= start && v < end; }
-};
-
-// getIthLeastSignificantVal: point[dim - i - 1], 0 when dim <= i.
-SP1_FN ext_t ith_lsv(const device ext_t* point, ulong dim, int i) {
-    return dim <= ulong(i) ? ext_t::zero() : point[dim - ulong(i) - 1];
-}
-
-// getIthLeastSignificantValFromPoints (column-major points).
-SP1_FN felt_t ith_lsv_points(const device felt_t* points, ulong dim, ulong point_idx,
-                             ulong num_points, int i) {
-    return dim <= ulong(i) ? felt_t::zero() : points[(dim - ulong(i) - 1) * num_points + point_idx];
-}
-
-// getPrefixSumValue.
-SP1_FN ext_t prefix_sum_value(int lambda_layer_idx, ext_t lambda, Range ps_range, Range rho_range,
-                              int layer_idx, ulong column_idx, ulong num_columns,
-                              const device felt_t* prefix_sum, ulong prefix_sum_length,
-                              const device ext_t* rho, ulong rho_length, sp1::fault f) {
-    if (layer_idx == lambda_layer_idx) {
-        return lambda;
-    }
-    if (ps_range.in_range(layer_idx)) {
-        return ext_t(
-            ith_lsv_points(prefix_sum, prefix_sum_length, column_idx, num_columns, layer_idx));
-    }
-    if (rho_range.in_range(layer_idx)) {
-        return ith_lsv(rho, rho_length, layer_idx);
-    }
-    SP1_TRAP(f);
-    return ext_t::zero();
-}
-
-// ---------------------------------------------------------------------------------------------
-// bp_cached.cuh helpers
-// ---------------------------------------------------------------------------------------------
-
-// `BpDims` (bp_cached.cuh:44-51; Rust `BpDims` in jagged_assist/src/sumcheck_sum_as_poly.rs).
-struct BpDims {
-    int P;  // prefix sum length
-    int L;  // number of layers = max(|z_row|, |z_index|) + 1
-    int N;  // 2P: rounds, length of rho
-    int zr_len;
-    int zi_len;
-    uint C;  // columns
-};
-
-SP1_FN ext_t bp_z(const device ext_t* z, int len, int l) {
-    return l < len ? z[len - 1 - l] : ext_t::zero();
-}
-
-SP1_FN felt_t bp_bit(const device felt_t* ps, BpDims d, uint c, int l) {
-    return l < d.P ? ps[ulong(d.P - 1 - l) * d.C + c] : felt_t::zero();
-}
-
-SP1_FN ext_t bp_alpha(const device ext_t* rho, BpDims d, int k) {
-    return rho[d.N - 1 - k];
-}
-
-// Left/Right layouts: [s * C + c] and [(l * 4 + s) * C + c].
-SP1_FN BpVec load_left(const device ext_t* left, BpDims d, uint c) {
-    const ulong C = d.C;
-    return BpVec{left[c], left[C + c], left[2 * C + c], left[3 * C + c]};
-}
-
-SP1_FN void store_left(device ext_t* left, BpDims d, uint c, BpVec v) {
-    const ulong C = d.C;
-    left[c] = v.s0;
-    left[C + c] = v.s1;
-    left[2 * C + c] = v.s2;
-    left[3 * C + c] = v.s3;
-}
-
-SP1_FN BpVec load_right(const device ext_t* right, BpDims d, int l, uint c) {
-    const ulong C = d.C;
-    const ulong base = ulong(l) * 4 * C + c;
-    return BpVec{right[base], right[base + C], right[base + 2 * C], right[base + 3 * C]};
-}
-
-// fixLastVariable's eq factor: alpha v + (1 - alpha)(1 - v), CUDA's operation order.
-SP1_FN ext_t eq_factor(ext_t alpha, felt_t value) {
-    const ext_t v(value);
-    const ext_t av = alpha * v;
-    return av + av - alpha - v + ext_t::one();
-}
-
-}  // namespace i4b
-
 using namespace i4b;
 
 // =============================================================================================
@@ -532,36 +204,6 @@ kernel void transition_kernel(constant TransitionParams& p [[buffer(0)]], SP1_GR
 // interpolateAndObserve (one thread; the round claim from the device)
 // =============================================================================================
 
-// (EF* results, Challenger challenger, EF* sampled_value, int8_t round_num, EF* sum_values,
-// const EF* claim_ptr)
-template <typename Raw>
-struct InterpolateParams {
-    device ext_t* results;
-    Raw challenger;
-    device ext_t* sampled_value;
-    char round_num;
-    device ext_t* sum_values;
-    const device ext_t* claim_ptr;
-};
-
-// The round: y_0 = results[0], y_half = results[1], y_1 = claim - y_0; sum_values[3r..3r+2];
-// observe the coefficients, sample alpha, results[0] = p(alpha).
-template <typename C, typename Raw>
-SP1_FN void interpolate_and_observe(constant InterpolateParams<Raw>& p, thread C& challenger) {
-    const ext_t claim = *p.claim_ptr;
-    const ext_t y_0 = p.results[0];
-    const ext_t y_half = p.results[1];
-    const ext_t y_1 = claim - y_0;
-    const long r = long(p.round_num);
-    p.sum_values[3 * r + 0] = y_0;
-    p.sum_values[3 * r + 1] = y_half;
-    p.sum_values[3 * r + 2] = y_1;
-    const Quad q = round_poly(y_0, y_half, y_1);
-    const ext_t alpha = challenger.observe_exts_sample_ext(q.c0, q.c1, q.c2);
-    p.sampled_value[0] = alpha;
-    p.results[0] = eval_quad(q, alpha);
-}
-
 // @sp1-kernel interpolateAndObserve_kernel_duplex args=ptr,bytes:32:8:ptrs,ptr,u8,ptr,ptr
 kernel void interpolateAndObserve_kernel_duplex(
     constant InterpolateParams<DuplexChallengerRaw>& p [[buffer(0)]], SP1_GRID_INDEX_ARGS) {
@@ -569,21 +211,6 @@ kernel void interpolateAndObserve_kernel_duplex(
         return;
     }
     DuplexChallengerDevice c = duplex_challenger(p.challenger);
-    interpolate_and_observe(p, c);
-}
-
-// @sp1-kernel interpolateAndObserve_kernel_multi_field_32 args=ptr,bytes:32:8:ptrs,ptr,u8,ptr,ptr
-kernel void interpolateAndObserve_kernel_multi_field_32(
-    constant InterpolateParams<MultiField32ChallengerRaw>& p [[buffer(0)]], SP1_FAULT_ARG,
-    SP1_GRID_INDEX_ARGS) {
-    if (blockIdx.x != 0 || blockIdx.y != 0 || threadIdx.x != 0 || threadIdx.y != 0) {
-        return;
-    }
-    const sp1::fault f = SP1_FAULT;
-    MultiField32ChallengerDevice c = multi_field32_challenger(p.challenger);
-    if (!f.check(c.valid(), sp1::FAULT_SHAPE)) {
-        return;
-    }
     interpolate_and_observe(p, c);
 }
 
@@ -729,30 +356,30 @@ kernel void bp_cached_round_kernel(constant BpRoundParams& p [[buffer(0)]],
         }
         const ext_t zc = p.z_col_eq_vals[c];
         const felt_t bit = phase2 ? bp_bit(p.curr_ps, d, c, s) : bp_bit(p.next_ps, d, c, s);
-        ext_t val0;
-        ext_t val1;
-        if (s < d.L) {
-            const BpVec rv = load_right(p.right, d, s, c);
-            const ext_t zr = bp_z(p.z_row, d.zr_len, s);
-            const ext_t zi = bp_z(p.z_index, d.zi_len, s);
-            const ext_t nv_phase2 = s < d.P ? bp_alpha(p.rho, d, s) : ext_t::zero();
-            const ext_t cbit = ext_t(bp_bit(p.curr_ps, d, c, s));
-            const ext_t l0 = p.lambdas[0];
-            const ext_t l1 = p.lambdas[1];
-            val0 = bp_dot(lv, bp_mat_vec(bp_layer_matrix(zr, zi, phase2 ? l0 : cbit,
-                                                         phase2 ? nv_phase2 : l0),
-                                         rv));
-            val1 = bp_dot(lv, bp_mat_vec(bp_layer_matrix(zr, zi, phase2 ? l1 : cbit,
-                                                         phase2 ? nv_phase2 : l1),
-                                         rv));
-        } else {
-            val0 = lv.s2;
-            val1 = lv.s2;
+        // CUDA's loop over the two lambdas (one inlined layer matrix: the loop keeps the -O0 IR of
+        // this kernel small enough for the G-IR scans).
+        // @sp1-loop: two iterations over the lambdas; by-value accumulators, inlined helpers only
+        for (uint li = 0; li < 2; li++) {
+            const ext_t lambda = p.lambdas[li];
+            ext_t val;
+            if (s < d.L) {
+                const ext_t cv = phase2 ? lambda : ext_t(bp_bit(p.curr_ps, d, c, s));
+                const ext_t nv =
+                    phase2 ? (s < d.P ? bp_alpha(p.rho, d, s) : ext_t::zero()) : lambda;
+                const BpMat a = bp_layer_matrix(bp_z(p.z_row, d.zr_len, s),
+                                                bp_z(p.z_index, d.zi_len, s), cv, nv);
+                val = bp_dot(lv, bp_mat_vec(a, load_right(p.right, d, s, c)));
+            } else {
+                val = lv.s2;
+            }
+            const ext_t eqv = li == 1 ? p.lambdas[1] : ext_t(felt_t::one() - bit);
+            const ext_t out = val * zc * (eqv * ieq);
+            if (li == 0) {
+                acc0 += out;
+            } else {
+                acc1 += out;
+            }
         }
-        const ext_t eq0 = ext_t(felt_t::one() - bit);
-        const ext_t eq1 = p.lambdas[1];
-        acc0 += val0 * zc * (eq0 * ieq);
-        acc1 += val1 * zc * (eq1 * ieq);
     }
     const uint block_size = blockDim.x * blockDim.y * blockDim.z;
     const ext_t t0 = block_sum(sp1_thread_rank, block_size, acc0, sh);
@@ -797,7 +424,7 @@ struct BpRound2Params {
 kernel void bp_cached_round2_kernel(constant BpRound2Params& p [[buffer(0)]],
                                     SP1_KERNEL_INDEX_ARGS) {
     // mats[v * 2 + bit]: v = 0 update (alpha_{r-1}), 1 lambda_0, 2 lambda_1.
-    SP1_SHARED_ARRAY(BpMat, mats, [6]);
+    SP1_SHARED_ARRAY(ext_t, mats, [6 * BP_MAT_WORDS]);
     SP1_SHARED_ARRAY(ext_t, sh, [32]);
     const BpDims d = p.d;
     const int r = p.r;
@@ -827,8 +454,9 @@ kernel void bp_cached_round2_kernel(constant BpRound2Params& p [[buffer(0)]],
                 cv = phase2 ? lambda : cb;
                 nv = phase2 ? (s < d.P ? bp_alpha(p.rho, d, s) : ext_t::zero()) : lambda;
             }
-            mats[threadIdx.x] = bp_layer_matrix(bp_z(p.z_row, d.zr_len, layer),
-                                                bp_z(p.z_index, d.zi_len, layer), cv, nv);
+            const BpMat a = bp_layer_matrix(bp_z(p.z_row, d.zr_len, layer),
+                                            bp_z(p.z_index, d.zi_len, layer), cv, nv);
+            store_mat(mats + threadIdx.x * BP_MAT_WORDS, a);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -848,8 +476,9 @@ kernel void bp_cached_round2_kernel(constant BpRound2Params& p [[buffer(0)]],
             ieq = ieq * eq_factor(a, value);
         }
         if (do_upd_left) {
-            const uint bit = pphase2 ? 0u : (bp_bit(p.curr_ps, d, c, sp) == felt_t::one() ? 1u : 0u);
-            const BpMat m = mats[bit];
+            const uint bit =
+                pphase2 ? 0u : (bp_bit(p.curr_ps, d, c, sp) == felt_t::one() ? 1u : 0u);
+            const BpMat m = load_mat(mats + bit * BP_MAT_WORDS);
             lv = bp_vec_mat(lv, m);
         }
         if (li == 0) {
@@ -859,7 +488,7 @@ kernel void bp_cached_round2_kernel(constant BpRound2Params& p [[buffer(0)]],
         ext_t val;
         if (s < d.L) {
             const uint bit = phase2 ? 0u : (bp_bit(p.curr_ps, d, c, s) == felt_t::one() ? 1u : 0u);
-            const BpMat m = mats[2 + 2 * li + bit];
+            const BpMat m = load_mat(mats + (2 + 2 * li + bit) * BP_MAT_WORDS);
             val = bp_dot(lv, bp_mat_vec(m, load_right(p.right, d, s, c)));
         } else {
             val = lv.s2;
@@ -884,20 +513,6 @@ kernel void bp_cached_round2_kernel(constant BpRound2Params& p [[buffer(0)]],
         p.partials[gridDim.x + blockIdx.x] = t1;
     }
 }
-
-// (const EF* partials, int num_partials, Challenger challenger, EF* rho, BpDims d, int round_num,
-// EF* sum_values, EF* claim)
-template <typename Raw>
-struct BpInterpolateParams {
-    const device ext_t* partials;
-    int num_partials;
-    Raw challenger;
-    device ext_t* rho;
-    BpDims d;
-    int round_num;
-    device ext_t* sum_values;
-    device ext_t* claim;
-};
 
 // Duplex: CUDA's warp path (launched with 32 threads): lane-parallel partial sums, the closed-form
 // coefficients on {0, 1/2, 1}, the warp challenger staged in threadgroup memory.
@@ -943,35 +558,4 @@ kernel void bp_cached_interpolate_kernel_duplex(
         p.rho[p.d.N - 1 - p.round_num] = alpha;
         p.claim[0] = eval_quad(q, alpha);
     }
-}
-
-// MultiField32: one thread on the device buffers (CUDA's path).
-// @sp1-kernel bp_cached_interpolate_kernel_multi_field_32 args=ptr,i32,bytes:32:8:ptrs,ptr,bytes:24:4,i32,ptr,ptr
-SP1_LAUNCH_BOUNDS(32)
-kernel void bp_cached_interpolate_kernel_multi_field_32(
-    constant BpInterpolateParams<MultiField32ChallengerRaw>& p [[buffer(0)]], SP1_FAULT_ARG,
-    SP1_GRID_INDEX_ARGS) {
-    if (blockIdx.x != 0 || sp1_thread_rank != 0) {
-        return;
-    }
-    const sp1::fault f = SP1_FAULT;
-    MultiField32ChallengerDevice c = multi_field32_challenger(p.challenger);
-    if (!f.check(c.valid(), sp1::FAULT_SHAPE)) {
-        return;
-    }
-    ext_t y_0 = ext_t::zero();
-    ext_t y_half = ext_t::zero();
-    // @sp1-loop: serial sum of the partials; by-value accumulators, no call
-    for (int i = 0; i < p.num_partials; i++) {
-        y_0 += p.partials[i];
-        y_half += p.partials[p.num_partials + i];
-    }
-    const ext_t y_1 = p.claim[0] - y_0;
-    p.sum_values[3 * p.round_num + 0] = y_0;
-    p.sum_values[3 * p.round_num + 1] = y_half;
-    p.sum_values[3 * p.round_num + 2] = y_1;
-    const Quad q = round_poly(y_0, y_half, y_1);
-    const ext_t alpha = c.observe_exts_sample_ext(q.c0, q.c1, q.c2);
-    p.rho[p.d.N - 1 - p.round_num] = alpha;
-    p.claim[0] = eval_quad(q, alpha);
 }
