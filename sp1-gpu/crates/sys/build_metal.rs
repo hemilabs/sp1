@@ -643,8 +643,16 @@ fn write_cache_entry(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// The distinct AIR target triples (`air64_v28-apple-macosx26.0.0`) that `bytes` contains.
+///
+/// The library's string table is not separated: in a library with function constants the triple
+/// is followed directly by `air.static_initair.fc_initializer`. So a triple ends after the OS
+/// version (`macosx` followed by digits and dots), not at the first non-identifier byte (F2).
 pub fn air_targets(bytes: &[u8]) -> BTreeSet<String> {
     const PREFIX: &[u8] = b"air64_v";
+    const VENDOR: &[u8] = b"-apple-";
+    let run = |from: usize, ok: fn(u8) -> bool| {
+        bytes[from..].iter().position(|&b| !ok(b)).map_or(bytes.len(), |n| from + n)
+    };
     let mut triples = BTreeSet::new();
     let mut i = 0;
     while i + PREFIX.len() <= bytes.len() {
@@ -652,14 +660,16 @@ pub fn air_targets(bytes: &[u8]) -> BTreeSet<String> {
             i += 1;
             continue;
         }
-        let end = bytes[i..]
-            .iter()
-            .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'))
-            .map_or(bytes.len(), |n| i + n);
-        let triple = String::from_utf8_lossy(&bytes[i..end]).into_owned();
-        if triple.contains("-apple-") {
-            triples.insert(triple.trim_end_matches('.').to_string());
+        // air64_v<digits>-apple-<os letters><version digits and dots>
+        let arch_end = run(i + PREFIX.len(), |b| b.is_ascii_digit());
+        if !bytes[arch_end..].starts_with(VENDOR) {
+            i = arch_end;
+            continue;
         }
+        let os_end = run(arch_end + VENDOR.len(), |b| b.is_ascii_lowercase());
+        let end = run(os_end, |b| b.is_ascii_digit() || b == b'.');
+        let triple = String::from_utf8_lossy(&bytes[i..end]).into_owned();
+        triples.insert(triple.trim_end_matches('.').to_string());
         i = end;
     }
     triples
