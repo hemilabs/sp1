@@ -1,0 +1,1631 @@
+//! I2b: the LogUp-GKR sumcheck rounds on host rounds (`metal/kernels/logup_gkr_round.metal`,
+//! ported from `sys/lib/logup_gkr/{round,lookahead}.cu`), checked as a whole sumcheck.
+//!
+//! `HostRounds` drives the kernels as `logup_gkr/src/sumcheck.rs` does on host rounds
+//! (`logup_gkr_device_rounds() == 0`): the same kernels, launch shapes (`fill_grid`), argument
+//! structs and per-round host work (`finalize_univariate`, `two_round_univariates`, the eq and
+//! padding adjustments), the same reduction of the per-block partial sums (`reduce_partials_to_host`:
+//! a `blockSum` launch when the grid has more than one block, then one copy into pageable memory),
+//! and the same eq-polynomial folds (`mle_fix_last_variable_koala_bear_ext_ext_constant_padding`),
+//! all through the C ABI on a stream of its own. The jagged metadata of each fold is computed on the
+//! host, as `fold_jagged_metadata_dev_tracked` does with the host mirror the prover's first layer
+//! carries (its `jagged_fold_metadata_kernel` launch is I4b's and is not made here; it reads
+//! nothing back in that mode).
+//!
+//! The oracle does not depend on the CUDA index model: `DenseSumcheck` runs the same sumcheck on
+//! the padded dense multilinear polynomials (numerators padded with 0, denominators with 1, as
+//! `logup_gkr/src/utils.rs` get_polys_from_layer) on the CPU, with the same challenges. Every round
+//! message (all four coefficients) and the four final component evaluations must be equal, and the
+//! last claim must equal eq(point, r) * (lambda * (n0 d1 + n1 d0) + d0 d1) at the final point r.
+//! The challenges are derived from the messages (a stand-in for Fiat-Shamir), so a wrong message
+//! also changes every later round.
+//!
+//! With `SP1_METAL_PROFILE` counters (always kept; the per-stage table with SP1_METAL_PROFILE=1)
+//! every round's readbacks, host waits and launches are recorded (E-W1b-4) and checked against the
+//! host-round formula; `readbacks_per_round` prints the table for the item note.
+#![cfg(all(target_os = "macos", metal_backend))]
+
+use std::ffi::c_void;
+use std::time::Instant;
+
+use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
+use sp1_gpu_sys::kernels;
+use sp1_gpu_sys::metal::launch::profile;
+use sp1_gpu_sys::metal::status;
+use sp1_gpu_sys::runtime::{
+    cuda_free_async, cuda_launch_kernel, cuda_malloc_async, cuda_mem_copy_device_to_host_async,
+    cuda_mem_copy_host_to_device_async, cuda_mem_set_async, cuda_stream_create,
+    cuda_stream_destroy, cuda_stream_synchronize, CudaRustError, CudaStreamHandle, Dim3, KernelPtr,
+};
+use sp1_primitives::{SP1ExtensionField, SP1Field};
+
+type F = SP1Field;
+type EF = SP1ExtensionField;
+
+const P: u32 = 0x7f00_0001;
+
+// ---- runtime helpers ---------------------------------------------------------------------------
+
+fn message_of(e: CudaRustError) -> Option<String> {
+    // SAFETY: every error the Metal runtime returns is one of `status`'s values.
+    unsafe { status::message(e) }.map(str::to_owned)
+}
+
+#[track_caller]
+fn ok(e: CudaRustError) {
+    assert!(e == status::SUCCESS, "expected success, got {:?}", message_of(e));
+}
+
+/// A stream of its own, as the prover's TaskScope has.
+struct Stream(CudaStreamHandle);
+
+impl Stream {
+    fn new() -> Self {
+        let mut h = std::mem::MaybeUninit::<CudaStreamHandle>::uninit();
+        // SAFETY: a writable slot.
+        ok(unsafe { cuda_stream_create(h.as_mut_ptr()) });
+        // SAFETY: initialised by the call above.
+        Self(unsafe { h.assume_init() })
+    }
+
+    fn sync(&self) {
+        // SAFETY: a live stream.
+        ok(unsafe { cuda_stream_synchronize(self.0) });
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: a live stream, not used after this.
+        ok(unsafe { cuda_stream_destroy(self.0) });
+    }
+}
+
+/// Stream-ordered device memory (`cuda_malloc_async` / `cuda_free_async`, the prover path; E-W1b-5).
+struct Dev {
+    ptr: *mut c_void,
+    bytes: usize,
+    stream: CudaStreamHandle,
+}
+
+impl Dev {
+    fn alloc(bytes: usize, s: &Stream) -> Self {
+        let bytes = bytes.max(16);
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: a writable slot and a live stream.
+        ok(unsafe { cuda_malloc_async(&mut ptr, bytes, s.0) });
+        Self { ptr, bytes, stream: s.0 }
+    }
+
+    /// Like the prover's uploads: from pageable memory, in stream order (staged, no wait).
+    fn upload<T: Copy>(values: &[T], s: &Stream) -> Self {
+        let d = Self::alloc(std::mem::size_of_val(values), s);
+        if !values.is_empty() {
+            // SAFETY: `values` is readable for its size; the destination holds at least that.
+            ok(unsafe {
+                cuda_mem_copy_host_to_device_async(
+                    d.ptr,
+                    values.as_ptr().cast(),
+                    std::mem::size_of_val(values),
+                    s.0,
+                )
+            });
+        }
+        d
+    }
+
+    /// Fills the buffer with copies of `value` (a sentinel), in stream order.
+    fn filled<T: Copy>(n: usize, value: T, s: &Stream) -> Self {
+        Self::upload(&vec![value; n], s)
+    }
+
+    /// A readback into pageable memory (`DeviceBuffer::to_host` / `copy_into_host_vec`).
+    fn download<T: Copy>(&self, n: usize, fill: T) -> Vec<T> {
+        let mut out = vec![fill; n];
+        let bytes = std::mem::size_of_val(out.as_slice());
+        assert!(bytes <= self.bytes);
+        if n > 0 {
+            // SAFETY: both ranges hold `bytes` bytes; the copy waits for the stream.
+            ok(unsafe {
+                cuda_mem_copy_device_to_host_async(
+                    out.as_mut_ptr().cast(),
+                    self.ptr,
+                    bytes,
+                    self.stream,
+                )
+            });
+        }
+        out
+    }
+
+    fn addr(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    /// The address of element `i` of a buffer of `T`.
+    fn at<T>(&self, i: usize) -> u64 {
+        self.addr() + (i * std::mem::size_of::<T>()) as u64
+    }
+}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        // SAFETY: from cuda_malloc_async on this stream; later work on the stream is ordered.
+        ok(unsafe { cuda_free_async(self.ptr, self.stream) });
+    }
+}
+
+/// The address of a local, as one entry of CUDA's `void**` argument array.
+fn arg<T>(x: &T) -> *mut c_void {
+    x as *const T as *mut c_void
+}
+
+type K = unsafe extern "C" fn() -> KernelPtr;
+
+#[track_caller]
+fn launch(
+    kernel: K,
+    grid: (usize, usize),
+    block: usize,
+    args: &[*mut c_void],
+    shmem: usize,
+    s: &Stream,
+) {
+    let mut args = args.to_vec();
+    // SAFETY: `args` points to locals of the caller that outlive the call (the packer copies the
+    // values); every pointer argument is device memory from cuda_malloc_async.
+    ok(unsafe {
+        cuda_launch_kernel(
+            kernel(),
+            Dim3::new(grid.0 as u32, grid.1 as u32, 1),
+            Dim3::new(block as u32, 1, 1),
+            args.as_mut_ptr(),
+            shmem,
+            s.0,
+        )
+    });
+}
+
+// ---- field helpers -----------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn felt(&mut self) -> F {
+        F::from_canonical_u32((self.next() % P as u64) as u32)
+    }
+
+    fn ext(&mut self) -> EF {
+        EF::from_base_slice(&[self.felt(), self.felt(), self.felt(), self.felt()])
+    }
+}
+
+/// The edge values in every coefficient position, then random values.
+fn edge_or_random_ext(rng: &mut Rng, i: usize) -> EF {
+    const EDGES: [u32; 7] = [0, 1, 2, P - 1, P - 2, (P - 1) / 2, P.div_ceil(2)];
+    if i < EDGES.len() * 4 {
+        let mut c = [F::zero(); 4];
+        c[i % 4] = F::from_canonical_u32(EDGES[i / 4]);
+        EF::from_base_slice(&c)
+    } else {
+        rng.ext()
+    }
+}
+
+/// `z * a + (1 - z) * (1 - a)`, the eq factor of one coordinate.
+fn eq1(z: EF, a: EF) -> EF {
+    z * a + (EF::one() - z) * (EF::one() - a)
+}
+
+/// The coefficients (low to high) of the polynomial of degree < 4 through the 4 points
+/// (`interpolate_univariate_polynomial`).
+fn interpolate(xs: [EF; 4], ys: [EF; 4]) -> [EF; 4] {
+    let mut out = [EF::zero(); 4];
+    for i in 0..4 {
+        // The Lagrange basis polynomial of node i, times ys[i].
+        let mut basis = vec![EF::one()];
+        let mut denom = EF::one();
+        for (j, &xj) in xs.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let mut next = vec![EF::zero(); basis.len() + 1];
+            for (k, &c) in basis.iter().enumerate() {
+                next[k + 1] += c;
+                next[k] -= c * xj;
+            }
+            basis = next;
+            denom *= xs[i] - xj;
+        }
+        let scale = ys[i] * denom.inverse();
+        for k in 0..4 {
+            out[k] += basis[k] * scale;
+        }
+    }
+    out
+}
+
+fn eval(c: &[EF; 4], x: EF) -> EF {
+    ((c[3] * x + c[2]) * x + c[1]) * x + c[0]
+}
+
+/// The next challenge, from the message (a stand-in for the challenger's observe and sample):
+/// any change in a message changes every later challenge.
+fn challenge(seed: &mut u64, message: &[EF; 4]) -> EF {
+    for c in message {
+        for f in AbstractExtensionField::<F>::as_base_slice(c) {
+            *seed = (*seed ^ u64::from(f.as_canonical_u32())).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let mut rng = Rng(*seed);
+    rng.ext()
+}
+
+// ---- layers --------------------------------------------------------------------------------------
+
+/// The raw structs the Rust callers pass (`layer.rs`, `utils/src/jagged.rs`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JaggedLayerRaw {
+    col_index: u64,
+    start_indices: u64,
+    layer: u64,
+    height: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JaggedFirstRaw {
+    col_index: u64,
+    start_indices: u64,
+    numerator: u64,
+    denominator: u64,
+    height: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenseRaw {
+    layer: u64,
+    height: u64,
+}
+
+/// `GkrRoundFinalize`: all null on host rounds (`GkrRoundFinalize::on_host`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Finalize([u64; 8]);
+
+const ON_HOST: Finalize = Finalize([0; 8]);
+
+fn start_indices(heights: &[u32]) -> Vec<u32> {
+    let mut v = vec![0u32];
+    for h in heights {
+        v.push(v.last().unwrap() + h);
+    }
+    v
+}
+
+fn col_index(heights: &[u32]) -> Vec<u32> {
+    heights
+        .iter()
+        .enumerate()
+        .flat_map(|(c, &h)| std::iter::repeat_n(c as u32, h as usize))
+        .collect()
+}
+
+/// `h.div_ceil(4) * 2`: the next layer's pair heights (`fold_jagged_metadata_dev_tracked`).
+fn next_heights(heights: &[u32]) -> Vec<u32> {
+    heights.iter().map(|h| h.div_ceil(4) * 2).collect()
+}
+
+/// A layer on the host: `heights` are the columns' pair heights (`column_heights`).
+#[derive(Clone)]
+struct HostLayer {
+    heights: Vec<u32>,
+    num_row_variables: u32,
+    num_interaction_variables: u32,
+    /// Circuit layer: n0 || n1 || d0 || d1, each 2 * height elements.
+    layer: Vec<EF>,
+    /// First layer: n0 || n1 in the base field and d0 || d1.
+    first: Option<(Vec<F>, Vec<EF>)>,
+}
+
+impl HostLayer {
+    fn height(&self) -> usize {
+        self.heights.iter().map(|&h| h as usize).sum()
+    }
+
+    fn shape(heights: &[u32], num_row_variables: Option<u32>) -> (u32, u32) {
+        let max_row = heights.iter().max().unwrap().next_power_of_two().ilog2() + 1;
+        let rv = num_row_variables.unwrap_or(max_row);
+        assert!(rv >= max_row);
+        (rv, heights.len().next_power_of_two().ilog2())
+    }
+
+    fn random_circuit(rng: &mut Rng, heights: &[u32], rv: Option<u32>) -> Self {
+        let (num_row_variables, num_interaction_variables) = Self::shape(heights, rv);
+        let h: usize = heights.iter().map(|&h| h as usize).sum();
+        let layer = (0..8 * h).map(|i| edge_or_random_ext(rng, i)).collect();
+        Self {
+            heights: heights.to_vec(),
+            num_row_variables,
+            num_interaction_variables,
+            layer,
+            first: None,
+        }
+    }
+
+    fn random_first(rng: &mut Rng, heights: &[u32], rv: Option<u32>) -> Self {
+        let (num_row_variables, num_interaction_variables) = Self::shape(heights, rv);
+        let h: usize = heights.iter().map(|&h| h as usize).sum();
+        let numerator = (0..4 * h).map(|_| rng.felt()).collect();
+        let denominator = (0..4 * h).map(|i| edge_or_random_ext(rng, i)).collect();
+        Self {
+            heights: heights.to_vec(),
+            num_row_variables,
+            num_interaction_variables,
+            layer: Vec::new(),
+            first: Some((numerator, denominator)),
+        }
+    }
+
+    /// The four padded dense polynomials over (interaction, row) variables, interaction bits high
+    /// (`get_polys_from_layer`).
+    fn dense(&self) -> [Vec<EF>; 4] {
+        let h = self.height();
+        let rows = 1usize << self.num_row_variables;
+        let total = rows << self.num_interaction_variables;
+        let section = |s: usize| -> Vec<EF> {
+            match &self.first {
+                None => self.layer[s * 2 * h..(s + 1) * 2 * h].to_vec(),
+                Some((n, d)) => {
+                    if s < 2 {
+                        n[s * 2 * h..(s + 1) * 2 * h].iter().map(|&x| EF::from_base(x)).collect()
+                    } else {
+                        d[(s - 2) * 2 * h..(s - 1) * 2 * h].to_vec()
+                    }
+                }
+            }
+        };
+        let starts = start_indices(&self.heights);
+        std::array::from_fn(|s| {
+            let pad = if s < 2 { EF::zero() } else { EF::one() };
+            let values = section(s);
+            let mut out = vec![pad; total];
+            for (c, &ch) in self.heights.iter().enumerate() {
+                // A layer with one row variable keeps two pairs per column, the second one padding
+                // (the last circuit layer); only the first 2^rv elements are the polynomial's.
+                let len = (2 * ch as usize).min(rows);
+                let from = 2 * starts[c] as usize;
+                out[c * rows..c * rows + len].copy_from_slice(&values[from..from + len]);
+            }
+            out
+        })
+    }
+}
+
+/// A circuit layer on the device (JaggedMle<JaggedGkrLayer>), with the host mirror of its column
+/// heights.
+struct DevLayer {
+    layer: Dev,
+    col_index: Dev,
+    start_indices: Dev,
+    heights: Vec<u32>,
+    height: usize,
+}
+
+impl DevLayer {
+    fn upload(l: &HostLayer, s: &Stream) -> Self {
+        let height = l.height();
+        Self {
+            layer: Dev::upload(&l.layer, s),
+            col_index: Dev::upload(&col_index(&l.heights), s),
+            start_indices: Dev::upload(&start_indices(&l.heights), s),
+            heights: l.heights.clone(),
+            height,
+        }
+    }
+
+    /// The next layer's buffers, as `fix_and_sum_materialized_round_partials` allocates them:
+    /// metadata from the host mirror (uploaded), layer and colIndex uninitialised (`filled`: a
+    /// sentinel instead, for the tests that check every element is written; the driver does not
+    /// fill, so its counters are the prover's).
+    fn output(heights: Vec<u32>, s: &Stream, filled: bool) -> Self {
+        let height: usize = heights.iter().map(|&h| h as usize).sum();
+        let (layer, col_index) = if filled {
+            (Dev::filled(8 * height, sentinel(), s), Dev::filled(height, u32::MAX, s))
+        } else {
+            (Dev::alloc(8 * height * 16, s), Dev::alloc(height * 4, s))
+        };
+        Self {
+            layer,
+            col_index,
+            start_indices: Dev::upload(&start_indices(&heights), s),
+            heights,
+            height,
+        }
+    }
+
+    fn raw(&self) -> JaggedLayerRaw {
+        JaggedLayerRaw {
+            col_index: self.col_index.addr(),
+            start_indices: self.start_indices.addr(),
+            layer: self.layer.addr(),
+            height: self.height as u64,
+        }
+    }
+}
+
+struct DevFirstLayer {
+    numerator: Dev,
+    denominator: Dev,
+    col_index: Dev,
+    start_indices: Dev,
+    heights: Vec<u32>,
+    height: usize,
+}
+
+impl DevFirstLayer {
+    fn upload(l: &HostLayer, s: &Stream) -> Self {
+        let (n, d) = l.first.as_ref().unwrap();
+        Self {
+            numerator: Dev::upload(n, s),
+            denominator: Dev::upload(d, s),
+            col_index: Dev::upload(&col_index(&l.heights), s),
+            start_indices: Dev::upload(&start_indices(&l.heights), s),
+            heights: l.heights.clone(),
+            height: l.height(),
+        }
+    }
+
+    fn raw(&self) -> JaggedFirstRaw {
+        JaggedFirstRaw {
+            col_index: self.col_index.addr(),
+            start_indices: self.start_indices.addr(),
+            numerator: self.numerator.addr(),
+            denominator: self.denominator.addr(),
+            height: self.height as u64,
+        }
+    }
+}
+
+fn sentinel() -> EF {
+    EF::from_base_slice(&[F::from_canonical_u32(12345), F::zero(), F::zero(), F::one()])
+}
+
+// ---- the host-round driver (sumcheck.rs) ---------------------------------------------------------
+
+const BLOCK: usize = 256;
+const STRIDE: usize = 32;
+const SHMEM: usize = (BLOCK / 32) * 16;
+
+/// The grid of a launch: the production rule (`fill_grid`, `SP1_GPU_FILL_GRID` on), or a fixed
+/// grid, to exercise the grid-stride loops and the single-block path of the reduction.
+#[derive(Clone, Copy, Debug)]
+enum Grid {
+    Production,
+    Fixed(usize),
+}
+
+impl Grid {
+    /// `fill_grid(iters, block, old)` (sumcheck.rs:56); on Metal `fill_grid_one_wave` is the same
+    /// (no per-SM cap, H3).
+    fn pick(self, iters: usize, old: usize) -> usize {
+        match self {
+            Grid::Production => old.max(iters.div_ceil(BLOCK).min(512)).max(1),
+            Grid::Fixed(g) => g,
+        }
+    }
+}
+
+enum Layer {
+    First(DevFirstLayer, u32),
+    Circuit(DevLayer, u32),
+    /// `[4, height]`.
+    Interactions(Dev, usize),
+}
+
+/// One round's counters (E-W1b-4): readbacks into pageable memory, host waits, launches, the
+/// counted wait time and the round's wall time.
+#[derive(Clone, Debug)]
+struct RoundStat {
+    what: &'static str,
+    readbacks: u64,
+    host_waits: u64,
+    launches: u64,
+    /// Host waits by kind: copy (the readbacks), stream sync, allocator.
+    copy_waits: u64,
+    stream_waits: u64,
+    alloc_waits: u64,
+    /// `SP1_METAL_DEBUG=1` waits after every launch; they are not the prover's.
+    debug_waits: u64,
+    wait_ns: u64,
+    wall_ns: u64,
+}
+
+struct HostRounds<'s> {
+    s: &'s Stream,
+    grid: Grid,
+    layer: Layer,
+    eq_row: Dev,
+    eq_row_len: usize,
+    eq_interaction: Dev,
+    eq_interaction_len: usize,
+    lambda: EF,
+    point: Vec<EF>,
+    eq_adjustment: EF,
+    padding_adjustment: EF,
+    seed: u64,
+    messages: Vec<[EF; 4]>,
+    challenges: Vec<EF>,
+    stats: Vec<RoundStat>,
+    mark: (profile::Counters, Instant),
+}
+
+fn partial_lagrange(point: &[EF]) -> Vec<EF> {
+    let mut v = vec![EF::one()];
+    for &z in point {
+        let mut next = Vec::with_capacity(2 * v.len());
+        for &x in &v {
+            next.push(x * (EF::one() - z));
+            next.push(x * z);
+        }
+        v = next;
+    }
+    v
+}
+
+impl<'s> HostRounds<'s> {
+    fn new(s: &'s Stream, grid: Grid, l: &HostLayer, point: &[EF], lambda: EF, seed: u64) -> Self {
+        let iv = l.num_interaction_variables as usize;
+        let (ip, rp) = point.split_at(iv);
+        let eq_i = partial_lagrange(ip);
+        let eq_r = partial_lagrange(rp);
+        let layer = match &l.first {
+            Some(_) => Layer::First(DevFirstLayer::upload(l, s), l.num_row_variables),
+            None => Layer::Circuit(DevLayer::upload(l, s), l.num_row_variables),
+        };
+        s.sync();
+        Self {
+            s,
+            grid,
+            layer,
+            eq_row: Dev::upload(&eq_r, s),
+            eq_row_len: eq_r.len(),
+            eq_interaction: Dev::upload(&eq_i, s),
+            eq_interaction_len: eq_i.len(),
+            lambda,
+            point: point.to_vec(),
+            eq_adjustment: EF::one(),
+            padding_adjustment: EF::one(),
+            seed,
+            messages: Vec::new(),
+            challenges: Vec::new(),
+            stats: Vec::new(),
+            mark: (profile::snapshot(), Instant::now()),
+        }
+    }
+
+    fn start_round(&mut self) {
+        self.mark = (profile::snapshot(), Instant::now());
+    }
+
+    fn end_round(&mut self, what: &'static str) {
+        let d = profile::snapshot().since(&self.mark.0);
+        self.stats.push(RoundStat {
+            what,
+            readbacks: d.readbacks,
+            host_waits: d.host_waits,
+            launches: d.launches,
+            copy_waits: d.copy_waits,
+            stream_waits: d.stream_sync_waits,
+            alloc_waits: d.alloc_waits,
+            debug_waits: d.debug_waits,
+            wait_ns: d.host_wait_nanos,
+            wall_ns: self.mark.1.elapsed().as_nanos() as u64,
+        });
+    }
+
+    /// `process_univariate_polynomial`: observe the message, sample the next challenge.
+    fn process(&mut self, message: [EF; 4]) -> EF {
+        let alpha = challenge(&mut self.seed, &message);
+        self.messages.push(message);
+        self.challenges.push(alpha);
+        alpha
+    }
+
+    fn last_claim(&self) -> EF {
+        eval(self.messages.last().unwrap(), *self.challenges.last().unwrap())
+    }
+
+    /// `reduce_partials_to_host`: `rows` sums of `[rows, grid]` partials, read back once.
+    fn reduce(&self, partials: &Dev, rows: usize, grid: usize) -> Vec<EF> {
+        if grid == 1 {
+            return partials.download(rows, EF::zero());
+        }
+        // `sum_dim(1)`: `Tensor::zeros_in` (a memset), then one `blockSum` launch for <= 512
+        // partials (cuda/src/tensor/reduce.rs: block 512, grid (1, rows)).
+        let dst = Dev::alloc(rows * 16, self.s);
+        // SAFETY: device memory of `rows * 16` bytes.
+        ok(unsafe { cuda_mem_set_async(dst.ptr, 0, rows * 16, self.s.0) });
+        assert!(grid <= 512);
+        let (src, out, width, height) = (partials.addr(), dst.addr(), rows as u64, grid as u64);
+        launch(
+            sp1_gpu_sys::reduce::koala_bear_extension_sum_block_reduce_kernel,
+            (grid.div_ceil(512).div_ceil(8), rows),
+            512,
+            &[arg(&src), arg(&out), arg(&width), arg(&height)],
+            0,
+            self.s,
+        );
+        dst.download(rows, EF::zero())
+    }
+
+    /// `DeviceMle::fix_last_variable_constant_padding(alpha, 0)` of one eq polynomial.
+    fn fold_eq(&self, eq: &Dev, len: usize, alpha: EF) -> (Dev, usize) {
+        let out_len = len.div_ceil(2);
+        let out = Dev::alloc(out_len * 16, self.s);
+        let (input, output, pad, null, h, w) =
+            (eq.addr(), out.addr(), EF::zero(), 0u64, len as u64, 1u64);
+        launch(
+            kernels::mle_fix_last_variable_koala_bear_ext_ext_constant_padding,
+            (out_len.div_ceil(BLOCK), 1),
+            BLOCK,
+            &[arg(&input), arg(&output), arg(&pad), arg(&alpha), arg(&null), arg(&h), arg(&w)],
+            0,
+            self.s,
+        );
+        (out, out_len)
+    }
+
+    fn fold_eq_row(&mut self, alpha: EF) {
+        let (d, n) = self.fold_eq(&self.eq_row, self.eq_row_len, alpha);
+        self.eq_row = d;
+        self.eq_row_len = n;
+    }
+
+    fn fold_eq_interaction(&mut self, alpha: EF) {
+        let (d, n) = self.fold_eq(&self.eq_interaction, self.eq_interaction_len, alpha);
+        self.eq_interaction = d;
+        self.eq_interaction_len = n;
+    }
+
+    /// `finalize_univariate`, with this polynomial's point, adjustments and the round's claim.
+    fn finalize(&self, evals: &[EF], claim: EF) -> [EF; 4] {
+        let (mut eval_zero, mut eval_half, eq_sum) = (evals[0], evals[1], evals[2]);
+        let point_last = *self.point.last().unwrap();
+        let correction = self.padding_adjustment - eq_sum;
+        eval_zero += correction * (EF::one() - point_last);
+        eval_half += correction * EF::from_canonical_u16(4);
+        let eval_half = eval_half * EF::from_canonical_u16(8).inverse();
+        let eval_zero = eval_zero * self.eq_adjustment;
+        let eval_half = eval_half * self.eq_adjustment;
+        let b = (EF::one() - point_last) / (EF::one() - point_last.double());
+        let eval_one = claim - eval_zero;
+        interpolate(
+            [EF::zero(), EF::one(), EF::two().inverse(), b],
+            [eval_zero, eval_one, eval_half, EF::zero()],
+        )
+    }
+
+    /// The round's per-block partials (`Tensor::with_sizes_in`, uninitialised).
+    fn partials(rows: usize, grid: usize, s: &Stream) -> Dev {
+        Dev::alloc(rows * grid * 16, s)
+    }
+
+    // ---- first rounds --------------------------------------------------------------------------
+
+    /// `materialized_round_sumcheck` / `first_round_sumcheck` up to `remaining_rounds`; returns
+    /// the rounds done.
+    fn first_rounds(&mut self, claim: EF) -> usize {
+        let lookahead = match &self.layer {
+            Layer::First(_, rv) | Layer::Circuit(_, rv) => *rv > 2,
+            Layer::Interactions(..) => unreachable!(),
+        };
+        if lookahead {
+            self.start_round();
+            let grid = self.two_round_sum();
+            let n = self.point.len();
+            let (z_y, z_x) = (self.point[n - 1], self.point[n - 2]);
+            let (a1, a2, claim3) = self.two_round_univariates(grid, (z_y, z_x), claim);
+            self.end_round("lookahead rounds 1-2");
+            self.start_round();
+            let message = self.two_round_fix_and_sum(a1, a2, claim3);
+            self.process(message);
+            self.end_round("lookahead round 3");
+            3
+        } else if matches!(self.layer, Layer::First(..)) {
+            self.start_round();
+            let message = self.sum_as_poly_first_layer(claim);
+            let alpha = self.process(message);
+            self.end_round("first layer round 1");
+            self.start_round();
+            let round_claim = self.last_claim();
+            let message = self.fix_and_sum_first_layer(alpha, round_claim);
+            self.process(message);
+            self.end_round("first layer round 2");
+            2
+        } else {
+            self.start_round();
+            let message = self.sum_as_poly_circuit_layer(claim);
+            self.process(message);
+            self.end_round("circuit round 1");
+            1
+        }
+    }
+
+    /// `two_round_sum_as_poly`: the 10 grid values (one readback).
+    fn two_round_sum(&mut self) -> [EF; 10] {
+        let s = self.s;
+        let (kernel, raw_c, raw_f, height): (K, Option<JaggedLayerRaw>, Option<JaggedFirstRaw>, _) =
+            match &self.layer {
+                Layer::Circuit(l, _) => {
+                    (kernels::logup_gkr_two_round_sum_circuit_layer, Some(l.raw()), None, l.height)
+                }
+                Layer::First(l, _) => {
+                    (kernels::logup_gkr_two_round_sum_first_layer, None, Some(l.raw()), l.height)
+                }
+                Layer::Interactions(..) => unreachable!(),
+            };
+        let grid = self.grid.pick(height >> 1, height.div_ceil(BLOCK * STRIDE * 2));
+        let out = Self::partials(10, grid, s);
+        let (o, er, ei, lambda) =
+            (out.addr(), self.eq_row.addr(), self.eq_interaction.addr(), self.lambda);
+        let input = match (&raw_c, &raw_f) {
+            (Some(r), _) => arg(r),
+            (_, Some(r)) => arg(r),
+            _ => unreachable!(),
+        };
+        launch(
+            kernel,
+            (grid, 1),
+            BLOCK,
+            &[arg(&o), input, arg(&er), arg(&ei), arg(&lambda)],
+            SHMEM,
+            s,
+        );
+        self.reduce(&out, 10, grid).try_into().unwrap()
+    }
+
+    /// `two_round_univariates`: the first two messages from the grid, and both challenges.
+    fn two_round_univariates(&mut self, g: [EF; 10], z: (EF, EF), claim: EF) -> (EF, EF, EF) {
+        let [h00, h01, h0h, h10, h1h, hh0, hh1, hhh, eq_y0, eq_y1] = g;
+        let (z_y, z_x) = z;
+        let (eq_adjustment, padding_adjustment) = (self.eq_adjustment, self.padding_adjustment);
+        let half = EF::two().inverse();
+        let inv_eight = EF::from_canonical_u16(8).inverse();
+
+        let correction = padding_adjustment - (eq_y0 + eq_y1);
+        let ez = (h00 + h10 + correction * (EF::one() - z_y)) * eq_adjustment;
+        let eh = (h0h + h1h + correction * EF::from_canonical_u16(4)) * inv_eight * eq_adjustment;
+        let b_y = (EF::one() - z_y) / (EF::one() - z_y.double());
+        let m1 = interpolate([EF::zero(), EF::one(), half, b_y], [ez, claim - ez, eh, EF::zero()]);
+        let a1 = self.process(m1);
+        let round_claim = eval(&m1, a1);
+
+        let nodes = [EF::zero(), EF::one(), half, b_y];
+        let column =
+            |v0: EF, v1: EF, vh: EF| eval(&interpolate(nodes, [v0, v1, vh, EF::zero()]), a1);
+        let fz = column(h00, h01, h0h * inv_eight);
+        let fh = column(hh0, hh1, hhh * inv_eight);
+        let padding_adjustment = padding_adjustment * eq1(z_y, a1);
+        let eq_sum = eq_y0 + a1 * (eq_y1 - eq_y0);
+        let correction = padding_adjustment - eq_sum;
+        let ez = (fz + correction * (EF::one() - z_x)) * eq_adjustment;
+        let eh = (fh + correction * EF::from_canonical_u16(4)) * inv_eight * eq_adjustment;
+        let b_x = (EF::one() - z_x) / (EF::one() - z_x.double());
+        let m2 =
+            interpolate([EF::zero(), EF::one(), half, b_x], [ez, round_claim - ez, eh, EF::zero()]);
+        let a2 = self.process(m2);
+        (a1, a2, eval(&m2, a2))
+    }
+
+    /// `two_round_fix_and_sum_{circuit,first}_layer`: the round-3 message.
+    fn two_round_fix_and_sum(&mut self, a1: EF, a2: EF, claim: EF) -> [EF; 4] {
+        let s = self.s;
+        let z_y = self.point.pop().unwrap();
+        let z_x = self.point.pop().unwrap();
+        let is_first = matches!(self.layer, Layer::First(..));
+        self.padding_adjustment = if is_first { EF::one() } else { self.padding_adjustment }
+            * eq1(z_y, a1)
+            * eq1(z_x, a2);
+        if is_first {
+            self.eq_adjustment = EF::one();
+        }
+        self.fold_eq_row(a1);
+        self.fold_eq_row(a2);
+
+        let layer = std::mem::replace(&mut self.layer, Layer::Interactions(Dev::alloc(16, s), 0));
+        let (heights, height, rv) = match &layer {
+            Layer::Circuit(l, rv) => (l.heights.clone(), l.height, *rv),
+            Layer::First(l, rv) => (l.heights.clone(), l.height, *rv),
+            Layer::Interactions(..) => unreachable!(),
+        };
+        let out = DevLayer::output(next_heights(&next_heights(&heights)), s, false);
+        let grid = self.grid.pick(height >> 1, height.div_ceil(BLOCK * STRIDE));
+        let partials = Self::partials(3, grid, s);
+        let (u, outraw, er, ei, lambda) = (
+            partials.addr(),
+            out.raw(),
+            self.eq_row.addr(),
+            self.eq_interaction.addr(),
+            self.lambda,
+        );
+        match &layer {
+            Layer::Circuit(l, _) => {
+                let raw = l.raw();
+                launch(
+                    kernels::logup_gkr_two_round_fix_and_sum_circuit_layer,
+                    (grid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&raw),
+                        arg(&outraw),
+                        arg(&a1),
+                        arg(&a2),
+                        arg(&er),
+                        arg(&ei),
+                        arg(&lambda),
+                    ],
+                    SHMEM,
+                    s,
+                );
+            }
+            Layer::First(l, _) => {
+                let raw = l.raw();
+                launch(
+                    kernels::logup_gkr_two_round_fix_and_sum_first_layer,
+                    (grid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&raw),
+                        arg(&outraw),
+                        arg(&a1),
+                        arg(&a2),
+                        arg(&er),
+                        arg(&ei),
+                        arg(&lambda),
+                    ],
+                    SHMEM,
+                    s,
+                );
+            }
+            Layer::Interactions(..) => unreachable!(),
+        }
+        drop(layer);
+        self.layer = Layer::Circuit(out, rv - 2);
+        let evals = self.reduce(&partials, 3, grid);
+        self.finalize(&evals, claim)
+    }
+
+    /// `sum_as_poly_materialized_round` on a circuit layer.
+    fn sum_as_poly_circuit_layer(&mut self, claim: EF) -> [EF; 4] {
+        let s = self.s;
+        let Layer::Circuit(l, _) = &self.layer else { unreachable!() };
+        let height = l.height;
+        let grid = self.grid.pick(height, height.div_ceil(BLOCK).div_ceil(STRIDE));
+        let kernel: K = if self.eq_row_len == 2 {
+            kernels::logup_gkr_first_sum_as_poly_circuit_layer
+        } else {
+            kernels::logup_gkr_sum_as_poly_circuit_layer
+        };
+        let out = Self::partials(3, grid, s);
+        let (o, raw, er, ei, lambda) =
+            (out.addr(), l.raw(), self.eq_row.addr(), self.eq_interaction.addr(), self.lambda);
+        launch(
+            kernel,
+            (grid, 1),
+            BLOCK,
+            &[arg(&o), arg(&raw), arg(&er), arg(&ei), arg(&lambda)],
+            SHMEM,
+            s,
+        );
+        let evals = self.reduce(&out, 3, grid);
+        self.finalize(&evals, claim)
+    }
+
+    /// `sum_as_poly_first_layer` (I2a's kernel).
+    fn sum_as_poly_first_layer(&mut self, claim: EF) -> [EF; 4] {
+        let s = self.s;
+        let Layer::First(l, _) = &self.layer else { unreachable!() };
+        let height = l.height >> 1;
+        let grid = self.grid.pick(height, height.div_ceil(BLOCK).div_ceil(STRIDE));
+        let out = Self::partials(3, grid, s);
+        let (o, raw, er, ei, lambda) =
+            (out.addr(), l.raw(), self.eq_row.addr(), self.eq_interaction.addr(), self.lambda);
+        launch(
+            kernels::logup_gkr_sum_as_poly_first_layer,
+            (grid, 1),
+            BLOCK,
+            &[arg(&o), arg(&raw), arg(&er), arg(&ei), arg(&lambda)],
+            SHMEM,
+            s,
+        );
+        let evals = self.reduce(&out, 3, grid);
+        // The first layer's correction: unit padding and eq adjustments.
+        let (pa, ea) = (self.padding_adjustment, self.eq_adjustment);
+        self.padding_adjustment = EF::one();
+        self.eq_adjustment = EF::one();
+        let m = self.finalize(&evals, claim);
+        self.padding_adjustment = pa;
+        self.eq_adjustment = ea;
+        m
+    }
+
+    /// `fix_and_sum_first_layer` (I2a's kernel).
+    fn fix_and_sum_first_layer(&mut self, alpha: EF, claim: EF) -> [EF; 4] {
+        let s = self.s;
+        let last = self.point.pop().unwrap();
+        self.padding_adjustment = eq1(last, alpha);
+        self.eq_adjustment = EF::one();
+        let layer = std::mem::replace(&mut self.layer, Layer::Interactions(Dev::alloc(16, s), 0));
+        let Layer::First(l, rv) = &layer else { unreachable!() };
+        let height = l.height >> 1;
+        let out = DevLayer::output(next_heights(&l.heights), s, false);
+        self.fold_eq_row(alpha);
+        let grid = self.grid.pick(height >> 1, height.div_ceil(BLOCK * STRIDE));
+        let partials = Self::partials(3, grid, s);
+        let (u, raw, outraw, er, ei, lambda) = (
+            partials.addr(),
+            l.raw(),
+            out.raw(),
+            self.eq_row.addr(),
+            self.eq_interaction.addr(),
+            self.lambda,
+        );
+        launch(
+            kernels::logup_gkr_fix_and_sum_first_layer,
+            (grid, 1),
+            BLOCK,
+            &[arg(&u), arg(&raw), arg(&outraw), arg(&er), arg(&ei), arg(&lambda), arg(&alpha)],
+            SHMEM,
+            s,
+        );
+        self.layer = Layer::Circuit(out, rv - 1);
+        drop(layer);
+        let evals = self.reduce(&partials, 3, grid);
+        self.finalize(&evals, claim)
+    }
+
+    // ---- remaining rounds ----------------------------------------------------------------------
+
+    /// `fix_and_sum_materialized_round` with the challenge on the host: folds `alpha` and returns
+    /// the next message.
+    fn fix_and_sum(&mut self, alpha: EF, claim: EF) -> ([EF; 4], &'static str) {
+        let s = self.s;
+        let last = self.point.pop().unwrap();
+        let padding_adjustment = self.padding_adjustment * eq1(last, alpha);
+        let (null, lambda) = (0u64, self.lambda);
+        let fin = ON_HOST;
+        let layer = std::mem::replace(&mut self.layer, Layer::Interactions(Dev::alloc(16, s), 0));
+        let (partials, grid, what) = match layer {
+            Layer::Interactions(guts, height) => {
+                self.fold_eq_interaction(alpha);
+                let output_height = height.div_ceil(2);
+                let out = Dev::alloc(4 * output_height * 16, s);
+                let grid = self
+                    .grid
+                    .pick(output_height.div_ceil(2), height.div_ceil(BLOCK).div_ceil(STRIDE));
+                let partials = Self::partials(3, grid, s);
+                let (u, g, o, h, oh, ei) = (
+                    partials.addr(),
+                    guts.addr(),
+                    out.addr(),
+                    height as u64,
+                    output_height as u64,
+                    self.eq_interaction.addr(),
+                );
+                launch(
+                    kernels::logup_gkr_fix_and_sum_interactions_layer,
+                    (grid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&g),
+                        arg(&o),
+                        arg(&alpha),
+                        arg(&null),
+                        arg(&h),
+                        arg(&oh),
+                        arg(&ei),
+                        arg(&lambda),
+                        arg(&fin),
+                    ],
+                    SHMEM,
+                    s,
+                );
+                drop(guts);
+                self.layer = Layer::Interactions(out, output_height);
+                self.padding_adjustment = padding_adjustment;
+                (partials, grid, "interactions layer")
+            }
+            Layer::Circuit(l, 1) => {
+                let height = l.height >> 1;
+                let out = Dev::alloc(4 * height * 16, s);
+                self.fold_eq_row(alpha);
+                let grid =
+                    self.grid.pick(height.div_ceil(2), height.div_ceil(BLOCK).div_ceil(STRIDE));
+                let partials = Self::partials(3, grid, s);
+                let dense = DenseRaw { layer: l.layer.addr(), height: l.height as u64 };
+                let (u, o, ei) = (partials.addr(), out.addr(), self.eq_interaction.addr());
+                launch(
+                    kernels::logup_gkr_fix_and_sum_last_circuit_layer,
+                    (grid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&dense),
+                        arg(&alpha),
+                        arg(&null),
+                        arg(&o),
+                        arg(&ei),
+                        arg(&lambda),
+                        arg(&fin),
+                    ],
+                    SHMEM,
+                    s,
+                );
+                drop(l);
+                self.layer = Layer::Interactions(out, height);
+                self.eq_adjustment = padding_adjustment;
+                self.padding_adjustment = EF::one();
+                (partials, grid, "last circuit layer")
+            }
+            Layer::Circuit(l, rv) => {
+                self.fold_eq_row(alpha);
+                let height = l.height;
+                let out = DevLayer::output(next_heights(&l.heights), s, false);
+                let grid = self.grid.pick(height >> 1, height.div_ceil(BLOCK).div_ceil(STRIDE));
+                let partials = Self::partials(3, grid, s);
+                let (u, raw, outraw, er, ei) = (
+                    partials.addr(),
+                    l.raw(),
+                    out.raw(),
+                    self.eq_row.addr(),
+                    self.eq_interaction.addr(),
+                );
+                launch(
+                    kernels::logup_gkr_fix_and_sum_circuit_layer,
+                    (grid, 1),
+                    BLOCK,
+                    &[
+                        arg(&u),
+                        arg(&raw),
+                        arg(&outraw),
+                        arg(&alpha),
+                        arg(&null),
+                        arg(&er),
+                        arg(&ei),
+                        arg(&lambda),
+                        arg(&fin),
+                    ],
+                    SHMEM,
+                    s,
+                );
+                drop(l);
+                self.layer = Layer::Circuit(out, rv - 1);
+                self.padding_adjustment = padding_adjustment;
+                (partials, grid, "circuit layer")
+            }
+            Layer::First(..) => unreachable!(),
+        };
+        let evals = self.reduce(&partials, 3, grid);
+        (self.finalize(&evals, claim), what)
+    }
+
+    /// `fix_last_variable_materialized_round` on the interactions layer, then
+    /// `get_component_poly_evals` (one readback).
+    fn last_fix(&mut self, alpha: EF) -> [EF; 4] {
+        let s = self.s;
+        self.point.pop().unwrap();
+        let Layer::Interactions(guts, height) = &self.layer else {
+            panic!("the last fix is on an interactions layer (at least two interactions)")
+        };
+        let height = *height;
+        let output_height = height.div_ceil(2);
+        let out = Dev::alloc(4 * output_height * 16, s);
+        let grid = self.grid.pick(output_height, height.div_ceil(BLOCK * STRIDE));
+        let (g, o, null, h, oh) =
+            (guts.addr(), out.addr(), 0u64, height as u64, output_height as u64);
+        launch(
+            kernels::logup_gkr_fix_last_variable_interactions_layer,
+            (grid, 1),
+            BLOCK,
+            &[arg(&g), arg(&o), arg(&alpha), arg(&null), arg(&h), arg(&oh)],
+            0,
+            s,
+        );
+        assert_eq!(output_height, 1);
+        out.download(4, EF::zero()).try_into().unwrap()
+    }
+
+    /// The whole sumcheck: messages, challenges, component evaluations.
+    fn run(mut self, claim: EF) -> Proof {
+        sp1_gpu_sys::metal_profile_stage("logup_gkr_sumcheck");
+        let num_variables = self.point.len();
+        let done = self.first_rounds(claim);
+        for _ in done..num_variables {
+            self.start_round();
+            let alpha = *self.challenges.last().unwrap();
+            let round_claim = self.last_claim();
+            let (message, what) = self.fix_and_sum(alpha, round_claim);
+            self.process(message);
+            self.end_round(what);
+        }
+        self.start_round();
+        let alpha = *self.challenges.last().unwrap();
+        let evals = self.last_fix(alpha);
+        self.end_round("last fix and openings");
+        self.s.sync();
+        Proof { messages: self.messages, challenges: self.challenges, evals, stats: self.stats }
+    }
+}
+
+struct Proof {
+    messages: Vec<[EF; 4]>,
+    challenges: Vec<EF>,
+    evals: [EF; 4],
+    stats: Vec<RoundStat>,
+}
+
+// ---- the oracle: the same sumcheck on the padded dense polynomials -------------------------------
+
+fn dense_sumcheck(l: &HostLayer, point: &[EF], lambda: EF, claim: EF, seed: u64) -> Proof {
+    let [mut n0, mut n1, mut d0, mut d1] = l.dense();
+    let mut eq = partial_lagrange(point);
+    let mut seed = seed;
+    let mut messages = Vec::new();
+    let mut challenges = Vec::new();
+    let mut claim = claim;
+    let nodes = [EF::zero(), EF::one(), EF::two(), EF::from_canonical_u16(3)];
+    for _ in 0..point.len() {
+        let mut g = [EF::zero(); 4];
+        for i in 0..eq.len() / 2 {
+            for (t, &x) in nodes.iter().enumerate() {
+                let at = |v: &[EF]| v[2 * i] + x * (v[2 * i + 1] - v[2 * i]);
+                let (a, b, c, d, e) = (at(&n0), at(&n1), at(&d0), at(&d1), at(&eq));
+                g[t] += e * (lambda * (a * d + b * c) + c * d);
+            }
+        }
+        let message = interpolate(nodes, g);
+        assert_eq!(message[0] + eval(&message, EF::one()), claim, "the oracle's own round check");
+        let alpha = challenge(&mut seed, &message);
+        claim = eval(&message, alpha);
+        messages.push(message);
+        challenges.push(alpha);
+        let fold = |v: &mut Vec<EF>| {
+            *v = (0..v.len() / 2).map(|i| v[2 * i] + alpha * (v[2 * i + 1] - v[2 * i])).collect();
+        };
+        fold(&mut n0);
+        fold(&mut n1);
+        fold(&mut d0);
+        fold(&mut d1);
+        fold(&mut eq);
+    }
+    Proof { messages, challenges, evals: [n0[0], n1[0], d0[0], d1[0]], stats: Vec::new() }
+}
+
+fn claim_of(l: &HostLayer, point: &[EF], lambda: EF) -> EF {
+    let [n0, n1, d0, d1] = l.dense();
+    let eq = partial_lagrange(point);
+    (0..eq.len()).map(|i| eq[i] * (lambda * (n0[i] * d1[i] + n1[i] * d0[i]) + d0[i] * d1[i])).sum()
+}
+
+/// Runs the sumcheck on Metal and on the CPU oracle and checks every message, challenge and
+/// opening, and the final claim (`partially_verify_sumcheck_proof` plus the opening check of
+/// `bench_materialized_sumcheck`).
+fn check_sumcheck(l: &HostLayer, grid: Grid, seed: u64) -> Proof {
+    let mut rng = Rng(seed);
+    let num_variables = (l.num_row_variables + l.num_interaction_variables) as usize;
+    let point: Vec<EF> = (0..num_variables).map(|_| rng.ext()).collect();
+    let lambda = rng.ext();
+    let claim = claim_of(l, &point, lambda);
+    let s = Stream::new();
+    let got = HostRounds::new(&s, grid, l, &point, lambda, seed).run(claim);
+    let want = dense_sumcheck(l, &point, lambda, claim, seed);
+    let case = format!("heights {:?} rv {} grid {grid:?}", l.heights, l.num_row_variables);
+    assert_eq!(got.messages.len(), num_variables, "{case}: rounds");
+    for (r, (g, w)) in got.messages.iter().zip(&want.messages).enumerate() {
+        assert_eq!(g, w, "{case}: first different message at round {r}");
+    }
+    assert_eq!(got.challenges, want.challenges, "{case}: challenges");
+    assert_eq!(got.evals, want.evals, "{case}: component evaluations");
+    // The verifier's checks: each message sums to the claim, and the last claim is the opening.
+    let mut c = claim;
+    for (m, &a) in got.messages.iter().zip(&got.challenges) {
+        assert_eq!(m[0] + eval(m, EF::one()), c, "{case}: round sum");
+        c = eval(m, a);
+    }
+    let r: Vec<EF> = got.challenges.iter().rev().copied().collect();
+    let eq_eval: EF = point.iter().zip(&r).map(|(&z, &x)| eq1(z, x)).product();
+    let [n0, n1, d0, d1] = got.evals;
+    assert_eq!(c, eq_eval * (lambda * (n0 * d1 + n1 * d0) + d0 * d1), "{case}: final claim");
+    got
+}
+
+/// Shapes: the crate tests' row counts (`sumcheck.rs`, `lib.rs`), short columns, a single short
+/// column next to a long one, widths that are not powers of two, extra row variables.
+const SHAPES: &[(&[u32], Option<u32>)] = &[
+    (&[2, 2], None),
+    (&[4, 2], None),
+    (&[4, 6, 2], None),
+    (&[2, 2, 2, 2, 2], Some(4)),
+    (&[92, 100, 278, 220, 82, 82], None),
+    (&[258, 1026, 256, 64, 1024, 256, 66], None),
+    (&[6, 1024, 2, 38], Some(12)),
+];
+
+#[test]
+fn circuit_layer_sumcheck_matches_the_dense_oracle() {
+    for (i, &(heights, rv)) in SHAPES.iter().enumerate() {
+        let mut rng = Rng(100 + i as u64);
+        let l = HostLayer::random_circuit(&mut rng, heights, rv);
+        for grid in [Grid::Production, Grid::Fixed(1), Grid::Fixed(3)] {
+            check_sumcheck(&l, grid, 7 + i as u64);
+        }
+    }
+}
+
+#[test]
+fn first_layer_sumcheck_matches_the_dense_oracle() {
+    for (i, &(heights, rv)) in SHAPES.iter().enumerate() {
+        let mut rng = Rng(200 + i as u64);
+        let l = HostLayer::random_first(&mut rng, heights, rv);
+        for grid in [Grid::Production, Grid::Fixed(1), Grid::Fixed(3)] {
+            check_sumcheck(&l, grid, 17 + i as u64);
+        }
+    }
+}
+
+/// A circuit layer with one row variable (two pairs per column, the second padding, as the
+/// circuit transitions leave the last circuit layer): round 1 takes
+/// `logup_gkr_first_sum_as_poly_circuit_layer` (the eq row has 2 entries), round 2 turns it into
+/// an interactions layer with `logup_gkr_fix_and_sum_last_circuit_layer`.
+#[test]
+fn one_row_variable_circuit_layer_matches_the_dense_oracle() {
+    for (i, ncols) in [2usize, 3, 4, 5, 8, 33].into_iter().enumerate() {
+        let mut rng = Rng(700 + i as u64);
+        let heights = vec![2u32; ncols];
+        let mut l = HostLayer::random_circuit(&mut rng, &heights, None);
+        l.num_row_variables = 1;
+        let h = l.height();
+        for c in 0..ncols {
+            // The second pair (elements 2 and 3 of the column) is padding.
+            for e in [4 * c + 2, 4 * c + 3] {
+                l.layer[e] = EF::zero();
+                l.layer[2 * h + e] = EF::zero();
+                l.layer[4 * h + e] = EF::one();
+                l.layer[6 * h + e] = EF::one();
+            }
+        }
+        for grid in [Grid::Production, Grid::Fixed(1), Grid::Fixed(3)] {
+            check_sumcheck(&l, grid, 61 + i as u64);
+        }
+    }
+}
+
+/// A 2^17-entry dense layer (2^16 + 2 pairs in the widest column): many blocks, the 512-block
+/// cap, and the two-step reduction.
+#[test]
+fn large_layer_sumcheck_matches_the_dense_oracle() {
+    let mut rng = Rng(300);
+    let l = HostLayer::random_circuit(&mut rng, &[65538, 3000, 30002, 2, 40000], None);
+    check_sumcheck(&l, Grid::Production, 31);
+    let f = HostLayer::random_first(&mut rng, &[65538, 3000, 30002, 2, 40000], None);
+    check_sumcheck(&f, Grid::Production, 32);
+}
+
+/// The two-round fold (lookahead.cu) equals two single folds (`fixAndSumCircuitLayer` twice):
+/// the next layer and its colIndex, element by element, including the pads and the trailing
+/// colIndex entries (CUDA's claim for logupGkrTwoRoundFixAndSumLayer). (Its round-3 sums leave
+/// out the all-padding output pairs that the single fold sums, which the host's eq correction
+/// accounts for either way; the whole-sumcheck tests check the messages.)
+#[test]
+fn two_round_fold_equals_two_single_folds() {
+    for (i, &(heights, rv)) in SHAPES.iter().enumerate() {
+        let mut rng = Rng(400 + i as u64);
+        let l = HostLayer::random_circuit(&mut rng, heights, rv);
+        let s = Stream::new();
+        let (a1, a2, lambda) = (rng.ext(), rng.ext(), rng.ext());
+        let dl = DevLayer::upload(&l, &s);
+        let h1 = next_heights(&l.heights);
+        let h2 = next_heights(&h1);
+        let mid_rows: usize = h1.iter().map(|&h| 2 * h as usize).sum::<usize>().max(2);
+        let eq_mid: Vec<EF> = (0..mid_rows.next_power_of_two() * 2).map(|_| rng.ext()).collect();
+        let eq_out: Vec<EF> = (0..mid_rows.next_power_of_two()).map(|_| rng.ext()).collect();
+        let eq_i: Vec<EF> = (0..l.heights.len().next_power_of_two()).map(|_| rng.ext()).collect();
+        let (dmid, dout, dei) =
+            (Dev::upload(&eq_mid, &s), Dev::upload(&eq_out, &s), Dev::upload(&eq_i, &s));
+        let null = 0u64;
+        let fin = ON_HOST;
+
+        // Two single folds.
+        let mid = DevLayer::output(h1.clone(), &s, true);
+        let p1 = Dev::filled(3, sentinel(), &s);
+        let (u1, r_in, r_mid, em, ei) = (p1.addr(), dl.raw(), mid.raw(), dmid.addr(), dei.addr());
+        launch(
+            kernels::logup_gkr_fix_and_sum_circuit_layer,
+            (1, 1),
+            BLOCK,
+            &[
+                arg(&u1),
+                arg(&r_in),
+                arg(&r_mid),
+                arg(&a1),
+                arg(&null),
+                arg(&em),
+                arg(&ei),
+                arg(&lambda),
+                arg(&fin),
+            ],
+            SHMEM,
+            &s,
+        );
+        let single = DevLayer::output(h2.clone(), &s, true);
+        let p2 = Dev::filled(3, sentinel(), &s);
+        let (u2, r_single, eo) = (p2.addr(), single.raw(), dout.addr());
+        launch(
+            kernels::logup_gkr_fix_and_sum_circuit_layer,
+            (1, 1),
+            BLOCK,
+            &[
+                arg(&u2),
+                arg(&r_mid),
+                arg(&r_single),
+                arg(&a2),
+                arg(&null),
+                arg(&eo),
+                arg(&ei),
+                arg(&lambda),
+                arg(&fin),
+            ],
+            SHMEM,
+            &s,
+        );
+
+        // One two-round fold.
+        let two = DevLayer::output(h2.clone(), &s, true);
+        let p3 = Dev::filled(9, sentinel(), &s);
+        let (u3, r_two) = (p3.addr(), two.raw());
+        launch(
+            kernels::logup_gkr_two_round_fix_and_sum_circuit_layer,
+            (3, 1),
+            BLOCK,
+            &[
+                arg(&u3),
+                arg(&r_in),
+                arg(&r_two),
+                arg(&a1),
+                arg(&a2),
+                arg(&eo),
+                arg(&ei),
+                arg(&lambda),
+            ],
+            SHMEM,
+            &s,
+        );
+        let n = 8 * two.height;
+        let (want, got) = (single.layer.download(n, EF::zero()), two.layer.download(n, EF::zero()));
+        let case = format!("heights {heights:?}");
+        assert!(!want.contains(&sentinel()), "{case}: the single folds left an element unwritten");
+        assert_eq!(got, want, "{case}: two-round layer");
+        let (want_ci, got_ci) =
+            (single.col_index.download(two.height, 0u32), two.col_index.download(two.height, 0u32));
+        assert!(!want_ci.contains(&u32::MAX), "{case}: unwritten colIndex");
+        assert_eq!(got_ci, want_ci, "{case}: two-round colIndex");
+    }
+}
+
+/// Every output of a whole sumcheck is identical over repeated runs in one process (G-DET within
+/// the process; the 20-process runs are in the item note).
+#[test]
+fn sumcheck_is_identical_across_runs() {
+    let mut rng = Rng(500);
+    let l = HostLayer::random_circuit(&mut rng, &[258, 1026, 256, 64, 1024, 256, 66], None);
+    let first = check_sumcheck(&l, Grid::Production, 41);
+    for _ in 0..20 {
+        let again = check_sumcheck(&l, Grid::Production, 41);
+        assert_eq!(again.messages, first.messages);
+        assert_eq!(again.evals, first.evals);
+    }
+}
+
+/// E-W1b-4: the readback count of every host round. Each round reads back its sums once (the two
+/// lookahead rounds share one); the openings are one more. The table goes to stdout for the note.
+/// The counters are process-wide, so the count runs in a child process of its own (other tests'
+/// threads would add to them).
+#[test]
+fn readbacks_per_round() {
+    let (okay, out) = run_child("child_readbacks_per_round");
+    println!("{out}");
+    assert!(okay, "child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of readbacks_per_round"]
+fn child_readbacks_per_round() {
+    assert!(is_child());
+    for (name, heights, first) in [
+        ("circuit layer, lookahead", &[92u32, 100, 278, 220, 82, 82][..], false),
+        ("first layer, lookahead", &[92, 100, 278, 220, 82, 82][..], true),
+        ("circuit layer, no lookahead", &[2, 2], false),
+        ("first layer, no lookahead", &[2, 2], true),
+        ("large circuit layer", &[65538, 3000, 30002, 2, 40000][..], false),
+    ] {
+        let mut rng = Rng(600);
+        let l = if first {
+            HostLayer::random_first(&mut rng, heights, None)
+        } else {
+            HostLayer::random_circuit(&mut rng, heights, None)
+        };
+        let proof = check_sumcheck(&l, Grid::Production, 51);
+        let rounds = proof.messages.len();
+        let total_readbacks: u64 = proof.stats.iter().map(|r| r.readbacks).sum();
+        println!(
+            "I2b readbacks {name}: {rounds} rounds ({} row + {} interaction variables), \
+             {total_readbacks} readbacks",
+            l.num_row_variables, l.num_interaction_variables
+        );
+        for r in &proof.stats {
+            println!(
+                "I2b round   {:<24} readbacks {} host_waits {} (copy {} stream {} alloc {}) launches \
+                 {:>2} counted wait {:>8.1} us wall {:>8.1} us",
+                r.what,
+                r.readbacks,
+                r.host_waits,
+                r.copy_waits,
+                r.stream_waits,
+                r.alloc_waits,
+                r.launches,
+                r.wait_ns as f64 / 1e3,
+                r.wall_ns as f64 / 1e3
+            );
+        }
+        // One readback per message, except that the two lookahead rounds share one, plus one for
+        // the openings; never more than one in a round.
+        let lookahead = l.num_row_variables > 2;
+        let expected = rounds as u64 + 1 - u64::from(lookahead);
+        assert_eq!(total_readbacks, expected, "{name}: readbacks");
+        assert!(proof.stats.iter().all(|r| r.readbacks == 1), "{name}: {:?}", proof.stats);
+        assert!(
+            proof.stats.iter().all(|r| r.host_waits - r.debug_waits <= 1),
+            "{name}: {:?}",
+            proof.stats
+        );
+    }
+    let report = profile::stage_report();
+    if std::env::var(profile::PROFILE_ENV).is_ok_and(|v| v == "1") {
+        let stage = report.iter().find(|(n, _)| n == "logup_gkr_sumcheck");
+        assert!(stage.is_some_and(|(_, c)| c.readbacks > 0), "stage not recorded: {report:?}");
+        println!("{}", profile::report());
+    }
+}
+
+// ---- device rounds are refused --------------------------------------------------------------------
+
+fn is_child() -> bool {
+    std::env::var("I2B_CHILD").is_ok_and(|v| v == "1")
+}
+
+fn run_child(name: &str) -> (bool, String) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+        .env("I2B_CHILD", "1")
+        .output()
+        .unwrap();
+    let text =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+/// `logup_gkr_device_rounds()` is 0 on Metal; a fix-and-sum launch that asks for a device round
+/// anyway (a non-null `GkrRoundFinalize::counter`) fails the request with the kernel's name instead
+/// of returning an unfinalized round (positive control; the null-counter launches of the other
+/// tests are the negative one). In a child process: the fault is a sticky device error.
+#[test]
+fn device_round_requests_fail_loudly() {
+    // SAFETY: takes nothing.
+    assert_eq!(unsafe { kernels::logup_gkr_device_rounds() }, 0);
+    let (okay, out) = run_child("child_device_round_request");
+    assert!(okay, "child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of device_round_requests_fail_loudly"]
+fn child_device_round_request() {
+    assert!(is_child());
+    let s = Stream::new();
+    let input: Vec<EF> = (0..16).map(EF::from_canonical_u32).collect();
+    let (din, dout, deq) =
+        (Dev::upload(&input, &s), Dev::filled(8, sentinel(), &s), Dev::upload(&input, &s));
+    let counter = Dev::upload(&[0u32; 4], &s);
+    let partials = Dev::filled(3, sentinel(), &s);
+    let mut fin = ON_HOST;
+    fin.0[7] = counter.addr();
+    let (u, i, o, alpha, null, h, oh, e, lambda) = (
+        partials.addr(),
+        din.addr(),
+        dout.addr(),
+        EF::two(),
+        0u64,
+        4u64,
+        2u64,
+        deq.at::<EF>(0),
+        EF::one(),
+    );
+    let mut args = [
+        arg(&u),
+        arg(&i),
+        arg(&o),
+        arg(&alpha),
+        arg(&null),
+        arg(&h),
+        arg(&oh),
+        arg(&e),
+        arg(&lambda),
+        arg(&fin),
+    ];
+    // SAFETY: the arguments are locals that outlive the call; the pointers are device memory.
+    let launched = unsafe {
+        cuda_launch_kernel(
+            kernels::logup_gkr_fix_and_sum_interactions_layer(),
+            Dim3::new(1, 1, 1),
+            Dim3::new(BLOCK as u32, 1, 1),
+            args.as_mut_ptr(),
+            SHMEM,
+            s.0,
+        )
+    };
+    // With SP1_METAL_DEBUG=1 the launch itself returns the fault (it waits); otherwise the
+    // stream's synchronize does.
+    let e = if launched == status::SUCCESS {
+        // SAFETY: a live stream.
+        message_of(unsafe { cuda_stream_synchronize(s.0) })
+    } else {
+        message_of(launched)
+    }
+    .expect("the request must fail");
+    assert!(e.contains("logup_gkr_fix_and_sum_interactions_layer") && e.contains("0x100"), "{e}");
+    sp1_gpu_sys::metal::stream::clear_device_error();
+    std::mem::forget(s);
+    std::mem::forget((din, dout, deq, counter, partials));
+}
+
+// ---- G-MEM -----------------------------------------------------------------------------------------
+
+extern "C" {
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+    fn getpid() -> i32;
+}
+
+/// (ri_phys_footprint, ri_lifetime_max_phys_footprint) of `rusage_info_v4`.
+fn phys_footprint() -> (u64, u64) {
+    let mut buf = [0u64; 64];
+    // SAFETY: RUSAGE_INFO_V4 (4) fills a rusage_info_v4 (37 words) into a 64-word buffer.
+    let rc = unsafe { proc_pid_rusage(getpid(), 4, buf.as_mut_ptr()) };
+    assert_eq!(rc, 0, "proc_pid_rusage");
+    (buf[9], buf[30])
+}
+
+/// Peak GPU-resident bytes (the allocator's) and phys_footprint, for the note (G-MEM). Runs last
+/// in the alphabetical order of a single-threaded run.
+#[test]
+fn zz_memory_report() {
+    let stats = sp1_gpu_sys::metal::alloc::stats();
+    let (now, peak) = phys_footprint();
+    println!(
+        "I2b G-MEM suite: peak allocator GPU-resident {} B, peak device allocated {} B, \
+         phys_footprint {now} B (lifetime max {peak} B)",
+        stats.peak_resident_bytes, stats.peak_device_allocated_bytes
+    );
+}
