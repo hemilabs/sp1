@@ -25,6 +25,11 @@ Inputs
     threadgroup memory in bytes (default 0), and ``simd32`` marks a kernel that assumes 32-wide
     simdgroups. The library name of a getter kernel is the getter's name.
 
+    The compat layer's macros (``metal/include/compat.h``, item F3) are read as what they expand
+    to: ``SP1_LAUNCH_BOUNDS(N)`` is ``[[max_total_threads_per_threadgroup(N)]]``, and the
+    parameter macros ``SP1_KERNEL_INDEX_ARGS``, ``SP1_FAULT_ARG`` (the fault word at buffer 30,
+    bound by the runtime) and ``SP1_SMEM_ARG`` are not parameters of the CUDA argument list.
+
 Output
   ``sp1-gpu/crates/sys/src/metal/kernels/table.rs``: ``KERNELS`` (one ``KernelDesc`` per declared
   getter, sorted by name, the index being the getter's id) and one ``#[no_mangle]`` getter per
@@ -706,7 +711,16 @@ class MslSource:
 
 
 ANNOT_RE = re.compile(r"//\s*@sp1-kernel\b(.*)$", re.M)
-MAX_TG_ATTR_RE = re.compile(r"\[\[\s*max_total_threads_per_threadgroup\s*\(\s*(\d+)\s*\)\s*\]\]")
+MAX_TG_ATTR_RE = re.compile(r"\[\[\s*max_total_threads_per_threadgroup\s*\(\s*(\d+)\s*\)\s*\]\]"
+                            r"|\bSP1_LAUNCH_BOUNDS\s*\(\s*(\d+)\s*\)")
+# Kernel parameters from compat.h (F3) that are not CUDA arguments: the index attributes, the
+# fault word (buffer 30, bound by the runtime on every dispatch) and the dynamic threadgroup memory.
+COMPAT_PARAM_MACROS = {"SP1_KERNEL_INDEX_ARGS", "SP1_FAULT_ARG", "SP1_SMEM_ARG"}
+
+
+def max_tg_of(attr: re.Match | None) -> int | None:
+    """N of a [[max_total_threads_per_threadgroup(N)]] or SP1_LAUNCH_BOUNDS(N) match."""
+    return int(attr.group(1) or attr.group(2)) if attr else None
 BYTES_RE = re.compile(r"bytes:(\d+):(\d+)(:ptrs)?")
 
 # MSL scalar spellings -> ArgKind, for the Params-struct check.
@@ -841,7 +855,7 @@ def load_msl(kernels_dir: Path) -> MslSource:
             if km:
                 attr = MAX_TG_ATTR_RE.search(text, head, km.end())
                 add(m.group(1), KernelSig(where_of(m.start()), param_list(text, km.end() - 1),
-                                          int(attr.group(1)) if attr else None, km.group(1)))
+                                          max_tg_of(attr), km.group(1)))
             else:
                 add(m.group(1), KernelSig(where_of(m.start()), None, None))
         for m in re.finditer(r"\bkernel\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*(<?)", text):
@@ -849,7 +863,7 @@ def load_msl(kernels_dir: Path) -> MslSource:
                 continue
             head = statement_head(text, m.start())
             attr = MAX_TG_ATTR_RE.search(text, head, m.start())
-            max_tg = int(attr.group(1)) if attr else None
+            max_tg = max_tg_of(attr)
             # A `template <...>` declaration is not a library function by itself.
             if re.search(r"\btemplate\s*<", text[head:m.start()]):
                 template_max_tg[m.group(1)] = max_tg
@@ -917,6 +931,8 @@ def check_signature(name: str, a: Annotation, sig: KernelSig,
         return [f"{sig.where}: cannot read the parameter list of kernel {name}"]
     buffers = []
     for p in split_top(sig.params, ","):
+        if p in COMPAT_PARAM_MACROS:
+            continue
         attrs = re.findall(r"\[\[(.*?)\]\]", p)
         bm = [re.search(r"\bbuffer\s*\(\s*(\d+)\s*\)", x) for x in attrs]
         bm = [b for b in bm if b]
