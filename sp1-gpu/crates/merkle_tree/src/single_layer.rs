@@ -905,6 +905,62 @@ mod tests {
         .await;
     }
 
+    /// The KoalaBear Merkle tree against the CPU prover's: commitments, paths and openings, for
+    /// widths around the sponge's rate (8), full trees and truncated ones (height 16, whose bottom
+    /// paths are rehashed per query), from synthetic data (no tracegen, so it also runs on
+    /// backends whose tracegen kernels are not ported yet, such as Metal during its port).
+    #[tokio::test]
+    async fn test_poseidon2_koala_bear_16_against_cpu() {
+        run_in_place(|scope| async move {
+            let cpu_prover = slop_merkle_tree::Poseidon2KoalaBear16Prover::default();
+            let gpu_prover = Poseidon2SP1Field16CudaProver::new(&scope);
+            let cases = [1usize, 7, 8, 9, 15, 16, 17, 24, 61, 64, 100]
+                .into_iter()
+                .map(|width| (width, 10usize))
+                .chain([(3, 16), (45, 16), (8, 1), (5, 0)]);
+            for (width, log_height) in cases {
+                let height = 1usize << log_height;
+                let value = |row: usize, col: usize| {
+                    SP1Field::from_canonical_u32(
+                        ((row * width + col) as u32).wrapping_mul(2654435761) >> 2,
+                    )
+                };
+                let rows: Vec<SP1Field> = (0..height)
+                    .flat_map(|row| (0..width).map(move |col| value(row, col)))
+                    .collect();
+                let columns: Vec<SP1Field> = (0..width)
+                    .flat_map(|col| (0..height).map(move |row| value(row, col)))
+                    .collect();
+                let cpu_tensor = Tensor::from(rows).reshape([height, width]);
+                let gpu_tensor = sp1_gpu_cudart::DeviceTensor::from_host(
+                    &Tensor::from(columns).reshape([width, height]),
+                    &scope,
+                )
+                .unwrap()
+                .into_inner();
+
+                let message: Message<Tensor<SP1Field>> = vec![cpu_tensor].into();
+                let (cpu_commit, cpu_data) = cpu_prover.commit_tensors(message.clone()).unwrap();
+                let (gpu_commit, gpu_data) = gpu_prover.commit_tensors(&gpu_tensor).unwrap();
+                assert_eq!(gpu_commit, cpu_commit, "width {width}, log height {log_height}");
+
+                let mut indices = vec![0, 42 % height, 7 % height, height - 1];
+                indices.extend((0..8).map(|k| (k * 2654435761usize) % height));
+                let cpu_proof = cpu_prover.prove_openings_at_indices(cpu_data, &indices).unwrap();
+                let gpu_proof =
+                    gpu_prover.prove_openings_at_indices(&gpu_data, &gpu_tensor, &indices).unwrap();
+                assert_eq!(gpu_proof.merkle_root, cpu_proof.merkle_root, "width {width}");
+                assert_eq!(gpu_proof.paths, cpu_proof.paths, "width {width}");
+                assert_eq!(
+                    gpu_prover.compute_openings_at_indices(&gpu_tensor, &indices),
+                    cpu_prover.compute_openings_at_indices(message, &indices),
+                    "width {width}"
+                );
+            }
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn test_poseidon2_koala_bear_16() {
         let (machine, record, program) =
