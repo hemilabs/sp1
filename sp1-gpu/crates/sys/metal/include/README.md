@@ -1,0 +1,9 @@
+# Metal kernel headers
+
+This directory holds the shared MSL headers of the Metal backend (`-I` for every kernel in
+`../kernels`). Every file here is part of the kernel library's cache key (`build_metal.rs`).
+
+Owners (`docs/metal-port/PLAN.md` section 6, wave 1):
+- `fields/{kb31,kb31_ext}.h`: F1.
+- `fields/{septic,bn254_fr}.h`: F2.
+- `compat.h`: F3.

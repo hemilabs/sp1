@@ -12,11 +12,20 @@ pub const fn is_hip_backend() -> bool {
     cfg!(hip_backend)
 }
 
-/// The GPU backend this crate was built for: "cuda", "hip" (AMD) or "sycl" (Intel).
+// The Metal backend (docs/metal-port/PLAN.md section 3.0) exists only on macOS, and alone.
+#[cfg(all(metal_backend, not(target_os = "macos")))]
+compile_error!("cfg(metal_backend) is for macOS targets only (SP1_GPU_BACKEND=metal)");
+#[cfg(all(metal_backend, any(hip_backend, sycl_backend)))]
+compile_error!("cfg(metal_backend) cannot be combined with hip_backend or sycl_backend");
+
+/// The GPU backend this crate was built for: "cuda", "hip" (AMD), "sycl" (Intel) or "metal"
+/// (Apple).
 pub const BACKEND: &str = if cfg!(hip_backend) {
     "hip"
 } else if cfg!(sycl_backend) {
     "sycl"
+} else if cfg!(metal_backend) {
+    "metal"
 } else {
     "cuda"
 };
@@ -78,6 +87,8 @@ pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;
 pub mod merkle_tree;
+#[cfg(metal_backend)]
+pub mod metal;
 pub mod mle;
 pub mod msm;
 pub mod plonk;

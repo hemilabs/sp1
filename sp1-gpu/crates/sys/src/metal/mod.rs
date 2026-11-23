@@ -1,0 +1,25 @@
+//! The Apple Metal backend (`docs/metal-port/PLAN.md` section 3), compiled only with
+//! `cfg(metal_backend)` on macOS.
+//!
+//! H0 (build plumbing) provides the kernel library that `build.rs` compiles from `metal/kernels`
+//! (see `build_metal.rs`) and its build record. The runtime modules (allocator, streams, launch,
+//! pipelines) are added here by the H1 items.
+
+/// The kernel library (`sp1_gpu.metallib`): every `metal/kernels/**/*.metal` compiled with
+/// `-std=metal3.2 -O2 -mmacosx-version-min=<METAL_MACOS_MIN>` and linked.
+pub static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sp1_gpu.metallib"));
+
+/// The build record of [`METALLIB`] as `key=value` lines: `min_macos`, `metal_target`,
+/// `metal_triples`, `metal_compiler`, `metal_sdk`, `metal_flags`, `kernel_sources` and
+/// `cache_key`. The `metal_*` names follow the zk-miner kit's `BUILDINFO`.
+pub const METALLIB_BUILDINFO: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/sp1_gpu.metallib.buildinfo"));
+
+/// The minimum macOS that [`METALLIB`] was built for (`ZKMINER_MACOS_MIN`, default `26.0`; `sdk`
+/// when the SDK's own version was used).
+pub const METAL_MACOS_MIN: &str = env!("SP1_METAL_MACOS_MIN");
+
+/// The value of `key` in [`METALLIB_BUILDINFO`].
+pub fn buildinfo_value(key: &str) -> Option<&'static str> {
+    METALLIB_BUILDINFO.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+}

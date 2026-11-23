@@ -12,6 +12,11 @@ categories.workspace = true
 slop-koala-bear = { workspace = true }
 sp1-primitives = { workspace = true }
 
+# The Metal backend's runtime (docs/metal-port/PLAN.md section 3.0; owner-approved). It is a
+# dependency only for macOS targets, so CUDA/HIP/SYCL and Windows builds are unchanged.
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.29"
+
 [build-dependencies]
 sp1-core-executor = { workspace = true }
 sp1-core-machine = { workspace = true }
