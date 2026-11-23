@@ -187,10 +187,11 @@ fn ffi_result(result: Result<(), AllocError>) -> CudaRustError {
 // Device and hooks
 // ---------------------------------------------------------------------------------------------
 
-/// The system's default Metal device, or `None` without one.
+/// The system's default Metal device, or `None` without one: the process's one device singleton,
+/// [`super::info::device`], whose first call also starts the PSO prewarm when
+/// `SP1_METAL_PREWARM=1`.
 pub fn device() -> Option<&'static Device> {
-    static DEVICE: OnceLock<Option<Device>> = OnceLock::new();
-    DEVICE.get_or_init(Device::system_default).as_ref()
+    super::info::device()
 }
 
 /// A stream, as the allocator knows it: the value of its `CudaStreamHandle`.
