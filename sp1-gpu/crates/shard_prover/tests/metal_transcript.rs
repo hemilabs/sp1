@@ -35,7 +35,8 @@
 //! - `t2p_cpu` (ignored): proves the fixture with the CPU prover `T2P_REPEAT` times (default 2),
 //!   checks the replay guards and the positive controls, compares the runs with each other and
 //!   with the stored CPU golden (written if absent or with `T2P_UPDATE=1`). With
-//!   `SP1_METAL_DETERMINISTIC_GRIND=1` (the feature is on in this test build on macOS) every run's
+//!   `SP1_METAL_DETERMINISTIC_GRIND=1` (built with `--features
+//!   sp1-gpu-challenger/deterministic-grind`, as `t2p.sh` does) every run's
 //!   proof bytes must be equal; without it the transcripts must be equal up to the first grind.
 //! - `t2p_metal` (ignored): proves the fixture with the Metal prover `T2P_REPEAT` times (one by
 //!   default) and compares each transcript with the CPU golden. Until the W2 IOP kernels are ported the
@@ -845,8 +846,19 @@ fn env_echo() -> String {
     vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
+/// Whether the deterministic-grind mode is on. Requested (`SP1_METAL_DETERMINISTIC_GRIND=1`)
+/// without the feature compiled in is an error, not a silent first-wins run.
 fn deterministic_grind() -> bool {
-    slop_challenger::deterministic_grind_enabled()
+    let requested = std::env::var(slop_challenger::DETERMINISTIC_GRIND_ENV).is_ok_and(|v| v == "1");
+    let enabled = slop_challenger::deterministic_grind_enabled();
+    assert_eq!(
+        requested,
+        enabled,
+        "{} is set but the deterministic-grind feature is not compiled in: build with \
+         `--features sp1-gpu-challenger/deterministic-grind` (t2p.sh does)",
+        slop_challenger::DETERMINISTIC_GRIND_ENV
+    );
+    enabled
 }
 
 fn repeat_count(default: usize) -> usize {

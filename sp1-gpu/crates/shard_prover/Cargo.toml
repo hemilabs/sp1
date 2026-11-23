@@ -75,11 +75,11 @@ rand = { workspace = true }
 # Benchmarks
 criterion = "0.5"
 
-# T2′ (tests/metal_transcript.rs, macOS only; docs/metal-port/PLAN.md section 6): the
-# deterministic-grind test mode (section 3.0) in this crate's test builds, the execution record
-# types, and serde for the recording `IopCtx`. All three are workspace crates already in the graph.
+# T2′ (tests/metal_transcript.rs, macOS only; docs/metal-port/PLAN.md section 6): the execution
+# record types and serde for the recording `IopCtx`, both already in the graph. The
+# deterministic-grind mode is switched on from the command line (sp1-gpu/tools/metal/t2p/t2p.sh:
+# `--features sp1-gpu-challenger/deterministic-grind`), so no feature changes for any other build.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-sp1-gpu-challenger = { workspace = true, features = ["deterministic-grind"] }
 sp1-core-executor = { workspace = true }
 serde = { workspace = true }
 

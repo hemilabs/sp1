@@ -29,7 +29,10 @@ mkdir -p "$logdir"
 if [ "${T2P_DET:-0}" = 1 ]; then export SP1_METAL_DETERMINISTIC_GRIND=1; mode=det; else unset SP1_METAL_DETERMINISTIC_GRIND; mode=race; fi
 
 "$repo/sp1-gpu/tools/metal/t3/prepare_elfs.sh" "$CARGO_TARGET_DIR" >/dev/null
+# The deterministic-grind mode (X2) is compiled in through the command line only, so that no
+# manifest enables the feature (C1: the Linux/Windows feature graph stays unchanged).
 exe="$(cd "$repo" && cargo test --release -p sp1-gpu-shard-prover --test metal_transcript --no-run \
+  --features sp1-gpu-challenger/deterministic-grind \
   --message-format json 2>/dev/null | python3 -c '
 import json, sys
 for line in sys.stdin:

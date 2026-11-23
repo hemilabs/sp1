@@ -10,7 +10,7 @@ PLAN §6 W1 row T2′: "log every observe/sample of the CPU and Metal provers on
 |---|---|
 | `crates/shard_prover/tests/metal_transcript.rs` (new, `#![cfg(target_os = "macos")]`) | recording challenger, recording `IopCtx`, staged verifier replay, transcript text format, first-divergence report, fixture capture, CPU and Metal prover runs, positive controls, unit tests |
 | `tools/metal/t2p/t2p.sh` (new) | builds the test binary and runs `capture`, `cpu`, `metal`, `compare`, `unit` under `gpu-run` (capture/metal heavy exclusive, cpu `--huge`, unit/compare `--light`), logs with the env echoed (E-W0-17) |
-| `crates/shard_prover/Cargo.toml` | a `[target.'cfg(target_os = "macos")'.dev-dependencies]` table: `sp1-gpu-challenger` with `deterministic-grind`, `sp1-core-executor`, `serde` (see "Shared files") |
+| `crates/shard_prover/Cargo.toml` | a `[target.'cfg(target_os = "macos")'.dev-dependencies]` table: `sp1-core-executor`, `serde` (see "Shared files"). X2's `deterministic-grind` feature is **not** enabled in any manifest: `t2p.sh` builds with `--features sp1-gpu-challenger/deterministic-grind`, and the harness refuses `SP1_METAL_DETERMINISTIC_GRIND=1` in a build without it (`logs/nofeature-refusal.log`) |
 | `~/zkminer/fixtures/sp1/t2p/` (outside git) | `README.md`, `restore.sh`, `fib/` and `zkop/` manifests and CPU goldens |
 
 ### How a transcript is recorded (design decision)
@@ -94,11 +94,11 @@ No GPU-resident numbers: no Metal run gets past setup yet (G-MEM for the Metal p
 | G-VAL | Metal run under the validation layers: clean up to the unported kernel |
 | G-IR, G-BUD, G-PERF | not applicable (no kernel, no E2E); numbers above are recorded, not asserted |
 | G-MEM | CPU peaks recorded; Metal path not reachable yet |
-| G-REG | `cargo +1.97.1 fmt -p sp1-gpu-shard-prover`; `cargo clippy --release -p sp1-gpu-shard-prover --no-deps --all-targets -- -D warnings -A incomplete-features` clean (without `--no-deps` the run stops on the pre-existing `slop-whir` lint, as in X2/X5); no allow attribute added. The test file is macOS-only and the new dev-dependencies are in a macOS target table, so Linux/Windows builds of the crate are unchanged; `sp1-gpu/scripts/c1-preflight.sh` results are in "C1 preflight" below. Docker CUDA/HIP/SYCL/Windows: C1 at the gate |
+| G-REG | `cargo +1.97.1 fmt -p sp1-gpu-shard-prover`; `cargo clippy --release -p sp1-gpu-shard-prover --no-deps --all-targets -- -D warnings -A incomplete-features` clean (without `--no-deps` the run stops on the pre-existing `slop-whir` lint, as in X2/X5); no allow attribute added. The test file is macOS-only, the new dev-dependencies are in a macOS target table and no manifest enables a feature; `sp1-gpu/scripts/c1-preflight.sh` on the committed tree: see "C1 preflight" below. Docker CUDA/HIP/SYCL/Windows: C1 at the gate |
 
 ## Shared files touched (for the merge)
 
-- `crates/shard_prover/Cargo.toml` (no owner in the PLAN table; T2′'s row names `shard_prover/tests/metal_transcript.rs`): one new `[target.'cfg(target_os = "macos")'.dev-dependencies]` table. `sp1-gpu-challenger` (feature `deterministic-grind`, X2's test mode) and `sp1-core-executor` are workspace crates; **`serde` is a crates.io crate that was already in the graph** (the lockfile only gains the two edges, no new package). It is needed because `IopCtx` requires `Serialize + Deserialize` and no dependency re-exports serde. Owner please confirm this is acceptable under the "no new crate" rule; the alternative is a re-export from a workspace crate.
+- `crates/shard_prover/Cargo.toml` (no owner in the PLAN table; T2′'s row names `shard_prover/tests/metal_transcript.rs`): one new `[target.'cfg(target_os = "macos")'.dev-dependencies]` table with `sp1-core-executor` (workspace crate) and **`serde`, a crates.io crate that was already in the graph** (the lockfile only gains the two edges, no new package). A first version also enabled `sp1-gpu-challenger/deterministic-grind` there; C1's audit failed it (the Linux/Windows feature graph of `slop-challenger` and `sp1-gpu-challenger` changed, even from a macOS-only table), so the feature moved to the command line. It is needed because `IopCtx` requires `Serialize + Deserialize` and no dependency re-exports serde. Owner please confirm this is acceptable under the "no new crate" rule; the alternative is a re-export from a workspace crate.
 - `Cargo.lock`: the two edges above.
 - No change to `sys/build.rs`, `sys/src/metal/mod.rs`, the kernel table or `PARITY.md`. No fork code outside tests and tools.
 
