@@ -68,7 +68,7 @@ fn the_struct_pointer_probe_passes_with_no_use_resource() {
     assert_eq!(table_probe(&queue, &tables, &tbl, &out, Declare::Layer), 0);
     // Interior pointers (pointer arithmetic) resolve into resident regions.
     let p = a.gpu + 4096;
-    assert_eq!(residency::check_pointer(p, 4096), Ok(()));
+    assert_eq!(residency::check_pointer(p, 4096, None), Ok(()));
     for r in [a, b, out, tbl].into_iter().chain(tables) {
         alloc::free_device(r.gpu, None).unwrap();
     }
@@ -115,12 +115,12 @@ fn the_debug_check_catches_a_non_resident_buffer() {
     let queue = attached_queue();
     let (a, b, out) = (block(N), block(N), block(N));
     let args = [(0, a.gpu), (1, b.gpu), (2, out.gpu)];
-    assert_eq!(residency::check_pointers("h1e_struct", args), Ok(()));
+    assert_eq!(residency::check_pointers("h1e_struct", None, args), Ok(()));
     // Deliberately non-resident: `b` leaves the set without the layer knowing.
     residency::remove_behind_the_layers_back(&b.buffer);
     assert!(!residency::is_resident(&b.buffer));
     let before = residency::stats();
-    let err = residency::check_pointers("h1e_struct", args).unwrap_err();
+    let err = residency::check_pointers("h1e_struct", None, args).unwrap_err();
     assert_eq!(err.kernel, "h1e_struct");
     assert_eq!(err.arg, 1);
     assert_eq!(err.addr, b.gpu);
@@ -134,15 +134,16 @@ fn the_debug_check_catches_a_non_resident_buffer() {
     assert_eq!(after.pointer_failures, before.pointer_failures + 1);
     // An interior pointer of that buffer is caught as well, and so is the same pointer inside
     // a pointer table.
-    assert!(residency::check_pointer(b.gpu + 100, 4).is_err());
-    let err = residency::check_pointer_table("h1e_table", &[a.gpu, 0, b.gpu + 64]).unwrap_err();
+    assert!(residency::check_pointer(b.gpu + 100, 4, None).is_err());
+    let err =
+        residency::check_pointer_table("h1e_table", None, &[a.gpu, 0, b.gpu + 64]).unwrap_err();
     assert_eq!(err.arg, 2);
     // What the check prevents: the kernel is wrong, with no error.
     let bad = struct_probe(&queue, &a, &b, &out, Declare::Layer);
     eprintln!("one buffer missing from the set: {bad}/{N} wrong");
     assert!(bad > 0);
     residency::restore_behind_the_layers_back(&b.buffer);
-    assert_eq!(residency::check_pointers("h1e_struct", args), Ok(()));
+    assert_eq!(residency::check_pointers("h1e_struct", None, args), Ok(()));
     assert_eq!(struct_probe(&queue, &a, &b, &out, Declare::Layer), 0);
     for r in [a, b, out] {
         alloc::free_device(r.gpu, None).unwrap();
@@ -153,22 +154,25 @@ fn the_debug_check_catches_a_non_resident_buffer() {
 fn the_debug_check_reports_unresolved_and_out_of_range_pointers() {
     let _g = setup();
     let a = block(1024);
-    assert_eq!(residency::check_pointer(0, 0), Ok(()), "null is allowed");
-    assert_eq!(residency::check_pointer(a.gpu, 4096), Ok(()));
+    assert_eq!(residency::check_pointer(0, 0, None), Ok(()), "null is allowed");
+    assert_eq!(residency::check_pointer(a.gpu, 4096, None), Ok(()));
     assert_eq!(
-        residency::check_pointer(a.gpu + 4000, 200),
+        residency::check_pointer(a.gpu + 4000, 200, None),
         Err(PointerFault::OutOfRange { len: 200, remaining: 96 })
     );
-    assert_eq!(residency::check_pointer(0x10, 0), Err(PointerFault::Unresolved));
+    assert_eq!(residency::check_pointer(0x10, 0, None), Err(PointerFault::Unresolved));
     // A host pointer is not a device pointer.
     let host = [0u8; 64];
-    assert_eq!(residency::check_pointer(host.as_ptr() as u64, 0), Err(PointerFault::Unresolved));
+    assert_eq!(
+        residency::check_pointer(host.as_ptr() as u64, 0, None),
+        Err(PointerFault::Unresolved)
+    );
     // Freed memory (in the cache) does not resolve, though it stays a member.
     let gpu = a.gpu;
     let buffer = a.buffer.clone();
     drop(a);
     alloc::free_device(gpu, None).unwrap();
-    assert_eq!(residency::check_pointer(gpu, 0), Err(PointerFault::Unresolved));
+    assert_eq!(residency::check_pointer(gpu, 0, None), Err(PointerFault::Unresolved));
     assert!(residency::is_resident(&buffer));
     drop(buffer);
     alloc::release_cached();
@@ -284,7 +288,7 @@ fn membership_is_exact_under_concurrency() {
                     let bytes = 4096 * (1 + (i * 7 + t) % 64);
                     let r = alloc::alloc_device(bytes, None).unwrap();
                     assert!(residency::is_resident(&r.buffer));
-                    assert_eq!(residency::check_pointer(r.gpu, bytes), Ok(()));
+                    assert_eq!(residency::check_pointer(r.gpu, bytes, None), Ok(()));
                     held.push(r);
                     if i % 3 == 0 {
                         let r = held.remove(0);
@@ -303,39 +307,97 @@ fn membership_is_exact_under_concurrency() {
     assert_eq!(residency::set_allocation_count(), s.members);
 }
 
-/// Cost of joining and committing (recorded in the H1e note, not asserted).
-#[test]
-fn join_and_commit_costs() {
-    let _g = setup();
+/// Allocates 2,000 fresh 64 KiB blocks, commits their adds, and releases them: returns
+/// (µs per allocation, µs per `addAllocation:`, µs for the commit, ms for the release).
+fn commit_round() -> (f64, f64, f64, f64) {
     residency::commit_if_changed();
     let s0 = residency::stats();
     let t = Instant::now();
     let blocks: Vec<_> = (0..2000).map(|_| block(16 * 1024)).collect();
-    let alloc_ns = t.elapsed().as_nanos() as u64;
+    let alloc_ns = t.elapsed().as_nanos() as f64;
     let s1 = residency::stats();
     let t = Instant::now();
     assert!(residency::commit_if_changed());
-    let commit_ns = t.elapsed().as_nanos() as u64;
-    let t = Instant::now();
-    for _ in 0..10_000 {
-        assert!(!residency::commit_if_changed());
-    }
-    let skip_ns = t.elapsed().as_nanos() as u64 / 10_000;
-    eprintln!(
-        "H1e costs: 2000 fresh 64 KiB blocks {:.2} us/alloc (addAllocation {:.2} us/add), commit of \
-         2000 adds {:.1} us, unchanged commit check {} ns",
-        alloc_ns as f64 / 2000e3,
-        (s1.add_ns - s0.add_ns) as f64 / 2000e3,
-        commit_ns as f64 / 1e3,
-        skip_ns
-    );
+    let commit_ns = t.elapsed().as_nanos() as f64;
     for r in blocks {
         alloc::free_device(r.gpu, None).unwrap();
     }
     let t = Instant::now();
     alloc::release_cached();
+    let release_ms = t.elapsed().as_secs_f64() * 1e3;
+    (alloc_ns / 2000e3, (s1.add_ns - s0.add_ns) as f64 / 2000e3, commit_ns / 1e3, release_ms)
+}
+
+/// Cost of joining and committing (recorded in the H1e note, not asserted). The commit is
+/// measured twice: before this test attaches a queue (with the `costs` filter alone, no queue
+/// in the process has carried the set), and with a live attached queue that has run a kernel,
+/// which is the production case and costs much more (H1e review).
+#[test]
+fn join_and_commit_costs() {
+    let _g = setup();
+    for _ in 0..2 {
+        let (alloc_us, add_us, commit_us, release_ms) = commit_round();
+        eprintln!(
+            "H1e costs: no live attached queue: 2000 fresh 64 KiB blocks {alloc_us:.2} us/alloc \
+             (addAllocation {add_us:.2} us/add), commit of 2000 adds {commit_us:.1} us, release \
+             of 2000 blocks with one commit {release_ms:.1} ms"
+        );
+    }
+    let queue = attached_queue();
+    let (a, b, out) = (block(N), block(N), block(N));
+    assert_eq!(struct_probe(&queue, &a, &b, &out, Declare::Layer), 0);
+    for _ in 0..3 {
+        let (alloc_us, add_us, commit_us, release_ms) = commit_round();
+        eprintln!(
+            "H1e costs: live attached queue after a kernel: 2000 fresh 64 KiB blocks \
+             {alloc_us:.2} us/alloc (addAllocation {add_us:.2} us/add), commit of 2000 adds \
+             {commit_us:.1} us, release of 2000 blocks with one commit {release_ms:.1} ms"
+        );
+    }
+    // A single add, as at a flush after one fresh allocation.
+    residency::commit_if_changed();
+    let one = block(16 * 1024);
+    let t = Instant::now();
+    assert!(residency::commit_if_changed());
     eprintln!(
-        "H1e costs: release of 2000 blocks with one commit {:.1} ms",
-        t.elapsed().as_secs_f64() * 1e3
+        "H1e costs: live attached queue: commit of 1 add {:.1} us",
+        t.elapsed().as_nanos() as f64 / 1e3
     );
+    alloc::free_device(one.gpu, None).unwrap();
+    // The unchanged check, idle and while another thread allocates, frees and checks pointers
+    // (it takes no lock, so the other thread cannot delay it).
+    let skip = || {
+        let t = Instant::now();
+        let mut worst = 0u128;
+        for _ in 0..100_000 {
+            let t1 = Instant::now();
+            residency::commit_if_changed();
+            worst = worst.max(t1.elapsed().as_nanos());
+        }
+        (t.elapsed().as_nanos() as f64 / 100_000.0, worst)
+    };
+    residency::commit_if_changed();
+    let (idle, idle_worst) = skip();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (busy, busy_worst) = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let r = alloc::alloc_device(4096, None).unwrap();
+                let _ = residency::check_pointer(r.gpu, 0, None);
+                let _ = residency::stats();
+                alloc::free_device(r.gpu, None).unwrap();
+            }
+        });
+        let m = skip();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        m
+    });
+    eprintln!(
+        "H1e costs: unchanged commit check {idle:.1} ns (worst {idle_worst} ns), with another \
+         thread allocating {busy:.1} ns (worst {busy_worst} ns)"
+    );
+    for r in [a, b, out] {
+        alloc::free_device(r.gpu, None).unwrap();
+    }
+    alloc::release_cached();
 }

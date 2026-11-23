@@ -14,14 +14,21 @@
 //!   allocator's cache stay members, so membership changes only on fresh allocations and real
 //!   releases. The set is committed only when its membership changed: before a command buffer is
 //!   committed ([`before_commit`], the stream layer's commit hook), and once after a batch of
-//!   real releases so that their memory is returned at once. Adding costs about 4.4 µs per buffer
-//!   and a commit 93–141 µs (E2, M5 Max). The bindings are hand-written `objc` messages (X3):
-//!   metal-rs 0.29 has none for residency sets.
+//!   real releases so that their memory is returned at once (before the released buffers are
+//!   dropped). Adding costs about 0.1 µs per buffer. A commit of 2,000 adds costs about
+//!   0.1 ms when no queue that has run work carries the set, but 3.5–5.8 ms when one does, as in
+//!   production (H1e note, M5 Max); flush and batching design must use the second figure. The
+//!   bindings are hand-written `objc` messages (X3): metal-rs 0.29 has none for residency sets.
 //! - **Heap** (the fallback). The allocator's shared buffers come from a few large untracked
 //!   `MTLHeap`s, and each compute encoder declares them with `useHeap` before it dispatches
-//!   ([`use_resident`]). Memory that cannot come from a heap (the caller's pages wrapped by
-//!   `cuda_host_register`) is declared with `useResource`. This is what PLAN 3.3 keeps in case
-//!   residency sets misbehave on M1–M4 or macOS 26 (P1-M14, still open).
+//!   ([`use_resident`], once per encoder and again only when [`Declared::is_current`] is false).
+//!   Memory that cannot come from a heap (the caller's pages wrapped by `cuda_host_register`) is
+//!   declared with `useResource`. This is what PLAN 3.3 keeps in case residency sets misbehave on
+//!   M1–M4 or macOS 26 (P1-M14, still open). Heap buffers are hazard-untracked, so in this mode
+//!   Metal does not order a blit encoder's writes before a later compute encoder's reads of the
+//!   same buffer: the stream layer must fence between encoders (H1e note, hand-off to H1c). The
+//!   device budget scope charges a new shared heap in full when it is created and sizes it to the
+//!   remaining budget (`heap_growth`).
 //!
 //! `auto` (the default) picks the residency set on chips whose probe results are recorded
 //! ([`VERIFIED_CHIPS`]; only the M5 family so far, E-W0-14) and the heap on every other chip.
@@ -29,8 +36,10 @@
 //! **Debug check.** With `SP1_METAL_DEBUG=1` the launcher (H1c) checks every device pointer it
 //! packs into a kernel's parameters, including those inside by-value structs marked as holding
 //! pointers, with [`check_pointers`]: a pointer must resolve in the address map, its range must
-//! fit its region, and the region's buffer must be resident ([`is_resident`]). A null pointer is
-//! allowed (CUDA kernels take optional pointers).
+//! fit its region, and the region's buffer must be resident ([`is_resident`]); in heap mode it
+//! must also be covered by the encoder's declaration (the [`Declared`] that [`use_resident`]
+//! returned), so a missing or stale `use_resident` is reported. A null pointer is allowed (CUDA
+//! kernels take optional pointers).
 
 use std::{
     collections::BTreeMap,
@@ -69,7 +78,9 @@ pub const DEFAULT_HEAP_BYTES: u64 = 256 << 20;
 /// Blocks of at least this size (the allocator's pressure-reuse floor), or of more than half a
 /// shared heap, get a heap of their own size in heap mode. When the allocator releases one, its
 /// heap is released with it, so `currentAllocatedSize` (the device budget scope) drops as it
-/// does in set mode; only the small blocks share heaps, whose slack is bounded by their size.
+/// does in set mode. Only the small blocks share heaps; the device scope charges a shared heap's
+/// full size when it is created (`heap_growth`), and evicting cached blocks lowers
+/// `currentAllocatedSize` only once their heap holds nothing else (`heap_footprint`).
 pub const DEDICATED_HEAP_MIN: u64 = 16 << 20;
 
 /// Device-name prefixes of the chips on which the probe pack (residency set, struct pointers)
@@ -283,7 +294,8 @@ pub struct ResidencyStats {
     /// Buffers added and removed since the start of the process.
     pub added: u64,
     pub removed: u64,
-    /// Set commits, and how many commit requests found nothing changed.
+    /// Set commits, and how many commit requests found nothing changed (counted without the
+    /// lock).
     pub commits: u64,
     pub skipped_commits: u64,
     /// Total time spent in `addAllocation:` and in `commit`, in nanoseconds.
@@ -308,12 +320,10 @@ struct State {
     /// Set mode: the process's set (created with the first buffer or queue).
     set: Option<ResidencySet>,
     /// Buffers by object pointer: members of the set (set mode), or every allocator buffer
-    /// (heap mode), with their length.
-    members: BTreeMap<usize, u64>,
+    /// (heap mode).
+    members: BTreeMap<usize, Member>,
     /// Heap mode: the heaps, and the buffers not in a heap.
-    heaps: Vec<Heap>,
-    /// Per heap: whether it is a shared heap for small blocks (else dedicated to one block).
-    shared: Vec<bool>,
+    heaps: Vec<HeapEntry>,
     loose: BTreeMap<usize, Buffer>,
     /// Heap mode under `MTL_SHADER_VALIDATION=1`: the heap buffers, declared one by one as well
     /// (see [`shader_validation`]).
@@ -328,7 +338,6 @@ static STATE: Mutex<State> = Mutex::new(State {
     set: None,
     members: BTreeMap::new(),
     heaps: Vec::new(),
-    shared: Vec::new(),
     loose: BTreeMap::new(),
     validated: BTreeMap::new(),
     stats: ResidencyStats {
@@ -355,8 +364,34 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// command-buffer commit; written with the lock held.
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// Heap mode: bumped whenever the list of heaps or of loose buffers changes.
+/// Heap mode: bumped whenever a buffer joins or leaves or a heap is created or dropped (see
+/// [`Declared`]).
 static HEAP_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Commit requests that found nothing changed: an atomic, so the unchanged path of
+/// [`commit_if_changed`] (every command-buffer commit) never takes the lock.
+static SKIPPED_COMMITS: AtomicU64 = AtomicU64::new(0);
+
+/// A member buffer: its length, and (heap mode) the generation at which it joined.
+#[derive(Clone, Copy)]
+struct Member {
+    len: u64,
+    generation: u64,
+}
+
+/// A heap of heap mode.
+struct HeapEntry {
+    heap: Heap,
+    /// A shared heap for small blocks (else dedicated to one block).
+    shared: bool,
+    /// The generation at which it was created.
+    generation: u64,
+}
+
+/// Bumps the heap generation (with the state lock held) and returns the new value.
+fn bump_generation() -> u64 {
+    HEAP_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -416,9 +451,14 @@ impl BufferObserver for Residency {
     }
 
     fn release_done(&self) {
-        // Real releases are rare (eviction, drain, release_cached): return their memory now
-        // instead of at the next command-buffer commit.
+        // Real releases are rare (eviction, drain, release_cached): commit their removal now,
+        // while the allocator still holds the buffers, so the committed set never lists an
+        // allocation whose last reference is gone, and their memory is returned at once instead
+        // of at the next command-buffer commit.
         commit_if_changed();
+    }
+
+    fn release_dropped(&self) {
         if mode() == Mode::Heap {
             release_empty_heaps();
         }
@@ -434,6 +474,7 @@ pub fn join(buffer: &BufferRef) {
     if s.members.contains_key(&key) {
         return;
     }
+    let mut generation = 0;
     match mode {
         Mode::Set => {
             let t = Instant::now();
@@ -443,18 +484,20 @@ pub fn join(buffer: &BufferRef) {
             CHANGED.store(true, Ordering::Release);
         }
         Mode::Heap => {
+            // Every join bumps the generation, sub-allocations in an already declared shared
+            // heap included: whether `useHeap` covers a buffer created in the heap after the call
+            // is not documented, so an encoder re-declares after any new buffer.
+            generation = bump_generation();
             let heap = heap_of(buffer);
-            if heap.is_null() || !s.heaps.iter().any(|h| h.as_ptr() == heap) {
+            if heap.is_null() || !s.heaps.iter().any(|h| h.heap.as_ptr() == heap) {
                 s.loose.insert(key, buffer.to_owned());
                 s.stats.loose = s.loose.len() as u64;
-                HEAP_GENERATION.fetch_add(1, Ordering::Release);
             } else if shader_validation() {
                 s.validated.insert(key, buffer.to_owned());
-                HEAP_GENERATION.fetch_add(1, Ordering::Release);
             }
         }
     }
-    s.members.insert(key, buffer.length());
+    s.members.insert(key, Member { len: buffer.length(), generation });
     s.stats.members += 1;
     s.stats.member_bytes += buffer.length();
     s.stats.added += 1;
@@ -465,7 +508,7 @@ pub fn join(buffer: &BufferRef) {
 pub fn leave(buffer: &BufferRef) {
     let key = buffer.as_ptr() as usize;
     let mut s = state();
-    let Some(len) = s.members.remove(&key) else { return };
+    let Some(Member { len, .. }) = s.members.remove(&key) else { return };
     s.stats.members -= 1;
     s.stats.member_bytes -= len;
     s.stats.removed += 1;
@@ -475,23 +518,23 @@ pub fn leave(buffer: &BufferRef) {
     }
     if s.loose.remove(&key).is_some() {
         s.stats.loose = s.loose.len() as u64;
-        HEAP_GENERATION.fetch_add(1, Ordering::Release);
+        bump_generation();
     }
     if s.validated.remove(&key).is_some() {
-        HEAP_GENERATION.fetch_add(1, Ordering::Release);
+        bump_generation();
     }
 }
 
 /// Commits the set if its membership changed since the last commit; returns whether it did.
-/// Cheap when nothing changed (one atomic load).
+/// When nothing changed it takes no lock: one atomic load and one relaxed atomic increment.
 pub fn commit_if_changed() -> bool {
     if !CHANGED.load(Ordering::Acquire) {
-        state().stats.skipped_commits += 1;
+        SKIPPED_COMMITS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let mut s = state();
     if !CHANGED.load(Ordering::Acquire) {
-        s.stats.skipped_commits += 1;
+        SKIPPED_COMMITS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     s.commit_locked();
@@ -531,49 +574,97 @@ pub fn detach_queue(queue: &CommandQueueRef) {
     }
 }
 
-/// Heap mode: declares every heap and loose buffer on `encoder` (`useHeap`, `useResource`).
-/// Call it on every compute encoder before each dispatch: a buffer allocated after the
-/// encoder's last call may be in a new heap. Does nothing in set mode.
-pub fn use_resident(encoder: &ComputeCommandEncoderRef) {
+/// What one [`use_resident`] call declared on an encoder: the heap generation it saw. A buffer
+/// that joined later, or a heap created later, is not covered by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Declared(u64);
+
+impl Declared {
+    /// Whether nothing joined, left or was created since: the encoder need not call
+    /// [`use_resident`] again before its next dispatch. Always true in set mode.
+    pub fn is_current(self) -> bool {
+        mode() == Mode::Set || self.0 == heap_generation()
+    }
+
+    /// The generation this declaration covers.
+    pub fn generation(self) -> u64 {
+        self.0
+    }
+}
+
+/// Heap mode: declares every heap and loose buffer on `encoder` (`useHeap`, `useResource`) and
+/// returns what it declared. The launcher calls it once per compute encoder, and again before a
+/// dispatch only when the declaration is no longer [`Declared::is_current`] (PLAN 3.3: `useHeap`
+/// once per encoder); calling it before every dispatch costs about 0.18 µs each (H1e note). It
+/// passes the declaration to [`check_pointers`] under `SP1_METAL_DEBUG`. Does nothing in set
+/// mode.
+pub fn use_resident(encoder: &ComputeCommandEncoderRef) -> Declared {
     if mode() != Mode::Heap {
-        return;
+        return Declared(u64::MAX);
     }
     let s = state();
-    let heaps: Vec<&metal::HeapRef> = s.heaps.iter().map(|h| h.as_ref()).collect();
+    let declared = Declared(HEAP_GENERATION.load(Ordering::Acquire));
+    let heaps: Vec<&metal::HeapRef> = s.heaps.iter().map(|h| h.heap.as_ref()).collect();
     if !heaps.is_empty() {
         encoder.use_heaps(&heaps);
     }
     if !s.loose.is_empty() || !s.validated.is_empty() {
-        let declared: Vec<&metal::ResourceRef> = s
+        let loose: Vec<&metal::ResourceRef> = s
             .loose
             .values()
             .chain(s.validated.values())
             .map(|b| -> &metal::ResourceRef { b })
             .collect();
-        encoder.use_resources(&declared, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        encoder.use_resources(&loose, MTLResourceUsage::Read | MTLResourceUsage::Write);
     }
+    declared
 }
 
-/// Heap mode: a counter that changes whenever [`use_resident`] would declare something new, so a
-/// launcher can skip the call while it is unchanged for the same encoder.
+/// Heap mode: a counter that changes whenever a buffer joins or leaves or a heap is created or
+/// dropped, that is whenever [`use_resident`] might declare something new ([`Declared`]).
 pub fn heap_generation() -> u64 {
     HEAP_GENERATION.load(Ordering::Acquire)
 }
 
 /// Whether `buffer` is resident: a member of the set (checked against the set itself, so a
 /// buffer removed behind the layer's back is reported too), or, in heap mode, from one of the
-/// heaps or a tracked loose buffer.
+/// heaps or a tracked loose buffer. In heap mode this says only that an encoder *can* make it
+/// resident; [`is_declared`] says whether a given encoder did.
 pub fn is_resident(buffer: &BufferRef) -> bool {
-    let key = buffer.as_ptr() as usize;
+    resident_since(&state(), buffer).is_some()
+}
+
+/// Heap mode: whether the declaration `declared` (`None`: the encoder never called
+/// [`use_resident`]) covers `buffer`. In set mode: [`is_resident`].
+pub fn is_declared(buffer: &BufferRef, declared: Option<Declared>) -> bool {
     let s = state();
+    match (mode(), resident_since(&s, buffer)) {
+        (_, None) => false,
+        (Mode::Set, Some(_)) => true,
+        (Mode::Heap, Some(since)) => declared.is_some_and(|d| d.0 >= since),
+    }
+}
+
+/// `Some(generation)` from which `buffer` is resident (0 in set mode), or `None` when it is not.
+fn resident_since(s: &State, buffer: &BufferRef) -> Option<u64> {
+    let key = buffer.as_ptr() as usize;
+    let member = s.members.get(&key);
     match mode() {
-        Mode::Set => {
-            s.members.contains_key(&key) && s.set.as_ref().is_some_and(|set| set.contains(buffer))
-        }
+        Mode::Set => (member.is_some() && s.set.as_ref().is_some_and(|set| set.contains(buffer)))
+            .then_some(0),
         Mode::Heap => {
+            if s.loose.contains_key(&key) {
+                return member.map(|m| m.generation);
+            }
             let heap = heap_of(buffer);
-            s.loose.contains_key(&key)
-                || (!heap.is_null() && s.heaps.iter().any(|h| h.as_ptr() == heap))
+            let entry = s.heaps.iter().find(|h| !heap.is_null() && h.heap.as_ptr() == heap)?;
+            // A heap buffer the observer never saw is covered from its heap's creation; under
+            // shader validation it must also be a member (it is declared one by one).
+            match member {
+                Some(m) => Some(m.generation),
+                None if shader_validation() => None,
+                None => Some(entry.generation),
+            }
         }
     }
 }
@@ -582,7 +673,8 @@ pub fn is_resident(buffer: &BufferRef) -> bool {
 pub fn stats() -> ResidencyStats {
     let mut s = state();
     s.stats.heaps = s.heaps.len() as u64;
-    s.stats.heap_bytes = s.heaps.iter().map(|h| h.size()).sum();
+    s.stats.heap_bytes = s.heaps.iter().map(|h| h.heap.size()).sum();
+    s.stats.skipped_commits = SKIPPED_COMMITS.load(Ordering::Relaxed);
     s.stats
 }
 
@@ -671,24 +763,56 @@ fn new_heap(device: &Device, size: u64) -> Option<Heap> {
     (!heap.is_null()).then(|| unsafe { Heap::from_ptr(heap as *mut MTLHeap) })
 }
 
-/// Heap mode: a shared buffer of `len` bytes from a heap, creating a heap when none has room.
-/// `None` when Metal refuses (the allocator then drains its cache and retries).
-pub(crate) fn new_heap_buffer(device: &Device, len: u64) -> Option<Buffer> {
+/// The size of a heap that would be created for a `len`-byte block, or `None` when a shared
+/// heap has room for it. A dedicated heap has the block's size; a new shared heap has
+/// [`heap_bytes`], cut to `max_new_heap` (but never below the block itself).
+fn growth_locked(s: &State, device: &Device, len: u64, max_new_heap: u64) -> Option<u64> {
     let sa = device.heap_buffer_size_and_align(len, HEAP_BUFFER);
+    let align = sa.align.max(1);
     let chunk = heap_bytes();
     let dedicated = sa.size >= DEDICATED_HEAP_MIN || sa.size > chunk / 2;
+    if !dedicated
+        && s.heaps
+            .iter()
+            .any(|h| h.shared && h.heap.max_available_size_with_alignment(sa.align) >= sa.size)
+    {
+        return None;
+    }
+    let size = if dedicated { sa.size } else { chunk.min(max_new_heap).max(sa.size) };
+    Some(size.div_ceil(align) * align)
+}
+
+/// Heap mode: the bytes of new heap memory (`currentAllocatedSize` growth) that allocating a
+/// `len`-byte block would cause, when new heaps may be at most `max_new_heap` bytes: 0 when a
+/// shared heap has room, else the size of the heap [`new_heap_buffer`] would create. The device
+/// budget scope charges this instead of the block's size class, so a small block that needs a
+/// new shared heap is counted with the whole heap (H1e review: 168 MiB overshoot otherwise).
+pub(crate) fn heap_growth(device: &Device, len: u64, max_new_heap: u64) -> u64 {
+    growth_locked(&state(), device, len, max_new_heap).unwrap_or(0)
+}
+
+/// Heap mode: a shared buffer of `len` bytes from a heap, creating a heap of at most
+/// `max_new_heap` bytes (but at least the block) when none has room. `None` when Metal refuses
+/// (the allocator then drains its cache and retries).
+pub(crate) fn new_heap_buffer(device: &Device, len: u64, max_new_heap: u64) -> Option<Buffer> {
     let mut s = state();
-    if !dedicated {
-        for (heap, _) in s.heaps.iter().zip(&s.shared).filter(|(_, shared)| **shared) {
-            if heap.max_available_size_with_alignment(sa.align) >= sa.size {
-                if let Some(buffer) = heap.new_buffer(len, HEAP_BUFFER) {
-                    return Some(buffer);
+    let sa = device.heap_buffer_size_and_align(len, HEAP_BUFFER);
+    let align = sa.align.max(1);
+    let shared = !(sa.size >= DEDICATED_HEAP_MIN || sa.size > heap_bytes() / 2);
+    let size = match growth_locked(&s, device, len, max_new_heap) {
+        Some(size) => size,
+        None => {
+            for entry in s.heaps.iter().filter(|h| h.shared) {
+                if entry.heap.max_available_size_with_alignment(sa.align) >= sa.size {
+                    if let Some(buffer) = entry.heap.new_buffer(len, HEAP_BUFFER) {
+                        return Some(buffer);
+                    }
                 }
             }
+            // A heap claimed room but refused the buffer: a new shared heap after all.
+            heap_bytes().min(max_new_heap).max(sa.size).div_ceil(align) * align
         }
-    }
-    let size = if dedicated { sa.size } else { chunk };
-    let size = size.div_ceil(sa.align.max(1)) * sa.align.max(1);
+    };
     let heap = match new_heap(device, size) {
         Some(h) => h,
         None => {
@@ -697,27 +821,57 @@ pub(crate) fn new_heap_buffer(device: &Device, len: u64) -> Option<Buffer> {
         }
     };
     let buffer = heap.new_buffer(len, HEAP_BUFFER);
-    s.heaps.push(heap);
-    s.shared.push(!dedicated);
+    let generation = bump_generation();
+    s.heaps.push(HeapEntry { heap, shared, generation });
     s.stats.heaps_created += 1;
-    HEAP_GENERATION.fetch_add(1, Ordering::Release);
     if buffer.is_none() {
         drop_empty_heaps(&mut s);
     }
     buffer
 }
 
+/// Heap mode: what releasing the cached blocks `cached` would return to the device. For each
+/// heap they come from: its key, its size, and whether they are all it holds (`usedSize` is no
+/// more than their allocated sizes), in which case releasing them releases the heap and lowers
+/// `currentAllocatedSize` by its size; otherwise it lowers it by nothing. Buffers that are not
+/// in a heap are left out. Takes no lock.
+pub(crate) fn heap_footprint<'a>(
+    cached: impl IntoIterator<Item = &'a BufferRef>,
+) -> BTreeMap<usize, (u64, bool)> {
+    let mut held: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+    for buffer in cached {
+        let heap = heap_of(buffer);
+        if heap.is_null() {
+            continue;
+        }
+        // SAFETY: `heap` is the heap of a live buffer; the layer holds that heap until it is empty
+        // (`drop_empty_heaps`), so it is live too.
+        let heap_ref = unsafe { metal::HeapRef::from_ptr(heap) };
+        let e = held.entry(heap as usize).or_insert((heap_ref.size(), 0));
+        e.1 += buffer.allocated_size();
+    }
+    held.into_iter()
+        .map(|(key, (size, cached_bytes))| {
+            // SAFETY: as above: the heap of a live buffer of `cached`.
+            let used = unsafe { metal::HeapRef::from_ptr(key as *mut MTLHeap) }.used_size();
+            (key, (size, used <= cached_bytes))
+        })
+        .collect()
+}
+
+/// The key `heap_footprint` uses for `buffer`'s heap, or `None`.
+pub(crate) fn heap_key(buffer: &BufferRef) -> Option<usize> {
+    let heap = heap_of(buffer);
+    (!heap.is_null()).then_some(heap as usize)
+}
+
 fn drop_empty_heaps(s: &mut State) {
     let before = s.heaps.len();
-    let keep: Vec<bool> = s.heaps.iter().map(|h| h.used_size() > 0).collect();
-    let mut it = keep.iter();
-    s.heaps.retain(|_| *it.next().unwrap());
-    let mut it = keep.iter();
-    s.shared.retain(|_| *it.next().unwrap());
+    s.heaps.retain(|h| h.heap.used_size() > 0);
     let dropped = (before - s.heaps.len()) as u64;
     if dropped > 0 {
         s.stats.heaps_released += dropped;
-        HEAP_GENERATION.fetch_add(1, Ordering::Release);
+        bump_generation();
     }
 }
 
@@ -740,6 +894,10 @@ pub enum PointerFault {
     /// The region's buffer is not resident: a kernel would read zeros and lose its writes with
     /// no error (E2).
     NotResident { region_gpu: u64 },
+    /// Heap mode: the region's buffer is in the layer's heaps, but the encoder's declaration
+    /// does not cover it (no [`use_resident`] on this encoder, or one from before the buffer or
+    /// its heap was created): the same silent zeros.
+    Undeclared { region_gpu: u64 },
 }
 
 /// A failed pointer check: which kernel, which argument, which pointer, and why.
@@ -769,6 +927,11 @@ impl fmt::Display for PointerError {
                 "is in the region at {region_gpu:#x}, whose buffer is not resident \
                  (a kernel would silently read zeros)"
             ),
+            PointerFault::Undeclared { region_gpu } => write!(
+                f,
+                "is in the region at {region_gpu:#x}, whose heap the encoder did not declare \
+                 (use_resident missing or stale; a kernel would silently read zeros)"
+            ),
         }
     }
 }
@@ -776,8 +939,10 @@ impl fmt::Display for PointerError {
 impl std::error::Error for PointerError {}
 
 /// Checks one device pointer: null passes; otherwise `[addr, addr + len)` must lie in an
-/// allocator region (`len` 0: just the address) whose buffer is resident.
-pub fn check_pointer(addr: u64, len: u64) -> Result<(), PointerFault> {
+/// allocator region (`len` 0: just the address) whose buffer is resident and, in heap mode,
+/// covered by `declared`: what [`use_resident`] returned for the encoder the kernel runs on
+/// (`None`: it was never called on it). `declared` is ignored in set mode.
+pub fn check_pointer(addr: u64, len: u64, declared: Option<Declared>) -> Result<(), PointerFault> {
     if addr == 0 {
         return Ok(());
     }
@@ -785,24 +950,31 @@ pub fn check_pointer(addr: u64, len: u64) -> Result<(), PointerFault> {
     if len > resolved.remaining_capacity() {
         return Err(PointerFault::OutOfRange { len, remaining: resolved.remaining_capacity() });
     }
-    if !is_resident(resolved.buffer()) {
-        return Err(PointerFault::NotResident { region_gpu: resolved.region.gpu });
+    let region_gpu = resolved.region.gpu;
+    let s = state();
+    match (mode(), resident_since(&s, resolved.buffer())) {
+        (_, None) => Err(PointerFault::NotResident { region_gpu }),
+        (Mode::Heap, Some(since)) if !declared.is_some_and(|d| d.0 >= since) => {
+            Err(PointerFault::Undeclared { region_gpu })
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Checks the device pointers `(arg, addr)` packed for `kernel` (the `Ptr` arguments and the
-/// pointer words of `Bytes { ptrs: true }` arguments); the first failure is returned. The
-/// launcher (H1c) calls it for every launch when [`debug_enabled`].
+/// pointer words of `Bytes { ptrs: true }` arguments) against the encoder's declaration (see
+/// [`check_pointer`]); the first failure is returned. The launcher (H1c) calls it for every
+/// launch when [`debug_enabled`].
 pub fn check_pointers(
     kernel: &str,
+    declared: Option<Declared>,
     ptrs: impl IntoIterator<Item = (usize, u64)>,
 ) -> Result<(), PointerError> {
     let mut checks = 0;
     let mut result = Ok(());
     for (arg, addr) in ptrs {
         checks += 1;
-        if let Err(fault) = check_pointer(addr, 0) {
+        if let Err(fault) = check_pointer(addr, 0, declared) {
             result = Err(PointerError { kernel: kernel.to_string(), arg, addr, fault });
             break;
         }
@@ -815,6 +987,10 @@ pub fn check_pointers(
 
 /// Checks a host-side table of device pointers (for example the words of a pointer table about
 /// to be copied to the device), as [`check_pointers`] with the word index as the argument.
-pub fn check_pointer_table(kernel: &str, words: &[u64]) -> Result<(), PointerError> {
-    check_pointers(kernel, words.iter().copied().enumerate())
+pub fn check_pointer_table(
+    kernel: &str,
+    declared: Option<Declared>,
+    words: &[u64],
+) -> Result<(), PointerError> {
+    check_pointers(kernel, declared, words.iter().copied().enumerate())
 }

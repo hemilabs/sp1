@@ -651,7 +651,13 @@ fn the_device_scope_evicts_and_refuses_against_current_allocated_size() {
         let mut p: *mut c_void = ptr::null_mut();
         assert!(cuda_malloc_async(&mut p, 120 * MIB as usize, stream(1)) == OUT_OF_MEMORY);
         assert!(matches!(alloc::last_error(), Some(AllocError::OverBudget { .. })));
-        assert_eq!(alloc::stats().cached_bytes, 0);
+        // Set mode evicts the cache before refusing. Heap mode (H1e) knows that evicting the
+        // 48 MiB block cannot free the 88 MiB needed, and refuses with the cache kept.
+        let kept = match sp1_gpu_sys::metal::residency::mode() {
+            sp1_gpu_sys::metal::residency::Mode::Set => 0,
+            sp1_gpu_sys::metal::residency::Mode::Heap => 48 * MIB,
+        };
+        assert_eq!(alloc::stats().cached_bytes, kept);
         free_async(c, 1);
     }
     budget::set_limit_override(None);

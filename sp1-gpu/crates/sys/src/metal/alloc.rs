@@ -216,9 +216,12 @@ pub trait BufferObserver: Send + Sync {
     fn created(&self, buffer: &Buffer);
     /// A buffer is about to be released (after every stream is idle).
     fn released(&self, buffer: &Buffer);
-    /// A batch of [`Self::released`] buffers has been dropped (H1e commits its set here, so
-    /// their memory is returned at once).
+    /// Every buffer of a batch has had [`Self::released`], and none has been dropped yet (H1e
+    /// commits its set here, so the committed set never lists a dropped buffer and their memory
+    /// is returned at once).
     fn release_done(&self) {}
+    /// The batch's buffers have been dropped (H1e releases heaps that became empty).
+    fn release_dropped(&self) {}
 }
 
 /// Before the stream layer exists there is no GPU work, so there is nothing to wait for.
@@ -263,14 +266,15 @@ fn release_buffers(buffers: Vec<Buffer>) {
     }
     stream_order().synchronize_all();
     let observer = *OBSERVER.read().unwrap_or_else(|e| e.into_inner());
-    for buffer in buffers {
-        if let Some(o) = observer {
-            o.released(&buffer);
-        }
-        drop(buffer);
-    }
     if let Some(o) = observer {
+        for buffer in &buffers {
+            o.released(buffer);
+        }
         o.release_done();
+    }
+    drop(buffers);
+    if let Some(o) = observer {
+        o.release_dropped();
     }
 }
 
@@ -304,19 +308,24 @@ const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 /// Wraps a +1 reference returned by a `new...` message, or `None` for nil. metal-rs's own
 /// `new_buffer` wraps nil in a non-null type (undefined behaviour), so the pointer is checked
 /// first.
+fn heap_mode() -> bool {
+    super::residency::mode() == super::residency::Mode::Heap
+}
+
 fn owned_buffer(ptr: *mut Object) -> Option<Buffer> {
     // SAFETY: `ptr` is a +1 (owned) `id<MTLBuffer>` or nil; `from_ptr` takes over the reference.
     (!ptr.is_null()).then(|| unsafe { Buffer::from_ptr(ptr as *mut MTLBuffer) })
 }
 
-/// A new shared-storage buffer of `len` bytes (`newBufferWithLength:options:`), or `None`.
-fn new_shared_buffer(device: &Device, len: u64) -> Option<Buffer> {
+/// A new shared-storage buffer of `len` bytes (`newBufferWithLength:options:`), or `None`. In
+/// heap mode a new heap it needs is at most `max_new_heap` bytes ([`State::fresh_charge`]).
+fn new_shared_buffer(device: &Device, len: u64, max_new_heap: u64) -> Option<Buffer> {
     if injected_failure() {
         return None;
     }
     // H1e: the heap fallback takes the allocator's shared buffers from its untracked heaps.
-    if super::residency::mode() == super::residency::Mode::Heap {
-        return super::residency::new_heap_buffer(device, len);
+    if heap_mode() {
+        return super::residency::new_heap_buffer(device, len, max_new_heap);
     }
     let obj = device.as_ptr() as *mut Object;
     // SAFETY: a valid device; the selector takes (NSUInteger, MTLResourceOptions) and returns an
@@ -493,6 +502,23 @@ pub struct Counters {
     pub unbacked_registrations: u64,
 }
 
+/// What a fresh buffer is charged against the budget ([`State::fresh_charge`]): `own` on the
+/// allocator's own bytes, `device` on `currentAllocatedSize` (device scope), and the largest
+/// heap it may create in heap mode.
+#[derive(Clone, Copy, Debug)]
+struct Charge {
+    own: u64,
+    device: u64,
+    max_new_heap: u64,
+}
+
+impl Charge {
+    /// The bytes counted as pending while the buffer is created (both terms see them).
+    fn pending(self) -> u64 {
+        self.own.max(self.device)
+    }
+}
+
 fn state() -> MutexGuard<'static, State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
     STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
@@ -527,8 +553,34 @@ impl State {
         }
     }
 
-    fn fits(&self, bytes: u64, budget: &Budget, device: &Device) -> bool {
-        self.in_use(budget, device).saturating_add(bytes) <= budget.limit
+    /// What a fresh buffer of `len` bytes is charged against the budget ([`Charge`]). Normally
+    /// `len` on both terms. In heap mode under the device scope the device term is the heap
+    /// memory the buffer makes Metal allocate: the whole new heap when one is needed (a new
+    /// shared heap is cut to the remaining budget), and nothing when an existing heap has room.
+    /// So `currentAllocatedSize` cannot pass the limit by up to a heap's size, and the room
+    /// left in the last heap is still granted (H1e review R1).
+    fn fresh_charge(&self, len: u64, budget: &Budget, device: &Device) -> Charge {
+        if budget.scope != BudgetScope::Device || !heap_mode() {
+            return Charge { own: len, device: len, max_new_heap: u64::MAX };
+        }
+        let on_device = device.current_allocated_size() + self.pending_bytes;
+        let headroom = budget.limit.saturating_sub(on_device);
+        let growth = super::residency::heap_growth(device, len, headroom);
+        // A heap created after all (a race filled the room) is at most the block's own size.
+        Charge { own: len, device: growth, max_new_heap: growth.max(len) }
+    }
+
+    /// Whether a fresh buffer with charge `c` fits the budget.
+    fn fits_charge(&self, c: Charge, budget: &Budget, device: &Device) -> bool {
+        let own = self.resident() + self.pending_bytes;
+        let fits = own.saturating_add(c.own) <= budget.limit;
+        match budget.scope {
+            BudgetScope::Allocator => fits,
+            BudgetScope::Device => {
+                let on_device = device.current_allocated_size() + self.pending_bytes;
+                fits && on_device.saturating_add(c.device) <= budget.limit
+            }
+        }
     }
 
     /// A cached block of exactly `class`, else one of up to twice it.
@@ -560,11 +612,23 @@ impl State {
         Some((size, block))
     }
 
-    /// Cached blocks, largest first, until `bytes` would fit; moved to `releasing`.
-    fn evict_for(&mut self, bytes: u64, budget: &Budget, device: &Device) -> Vec<Buffer> {
-        let mut victims = Vec::new();
-        let mut freed = 0u64;
+    /// Cached blocks, largest first, until a fresh buffer with charge `c` would fit; moved to
+    /// `releasing`.
+    fn evict_for(&mut self, c: Charge, budget: &Budget, device: &Device) -> Vec<Buffer> {
+        if budget.scope == BudgetScope::Device && heap_mode() {
+            return self.evict_whole_heaps_for(c, budget, device);
+        }
+        let bytes = c.own.max(c.device);
         let need = self.in_use(budget, device).saturating_add(bytes).saturating_sub(budget.limit);
+        let mut victims = Vec::new();
+        self.evict_largest(need, &mut victims);
+        victims
+    }
+
+    /// Moves cached blocks, largest first, to `victims` until `need` bytes are freed; returns
+    /// the bytes moved.
+    fn evict_largest(&mut self, need: u64, victims: &mut Vec<Buffer>) -> u64 {
+        let mut freed = 0u64;
         while freed < need {
             let Some(&size) = self.cache.keys().next_back() else { break };
             let Some((size, block)) = self.take_at(size) else { break };
@@ -573,6 +637,70 @@ impl State {
             freed += size;
             victims.push(block.buffer);
         }
+        freed
+    }
+
+    /// Heap mode, device scope: evicting a cached block lowers `currentAllocatedSize` only when
+    /// its heap then holds nothing else. So the device's excess is freed by whole heaps whose
+    /// blocks are all cached (largest first), and when those cannot cover it nothing is evicted:
+    /// the allocation is refused with the cache intact, instead of throwing the whole cache away
+    /// and refusing anyway (H1e review R2). Then the allocator's own excess, if any is left, is
+    /// freed largest first as in set mode.
+    fn evict_whole_heaps_for(
+        &mut self,
+        c: Charge,
+        budget: &Budget,
+        device: &Device,
+    ) -> Vec<Buffer> {
+        let own = self.resident() + self.pending_bytes;
+        let on_device = device.current_allocated_size() + self.pending_bytes;
+        let need_own = own.saturating_add(c.own).saturating_sub(budget.limit);
+        let need_device = on_device.saturating_add(c.device).saturating_sub(budget.limit);
+        let footprint = super::residency::heap_footprint(
+            self.cache.values().flatten().map(|c| -> &metal::BufferRef { &c.buffer }),
+        );
+        let mut whole: Vec<(usize, u64)> = footprint
+            .into_iter()
+            .filter(|(_, (_, all_cached))| *all_cached)
+            .map(|(key, (size, _))| (key, size))
+            .collect();
+        if whole.iter().map(|&(_, size)| size).sum::<u64>() < need_device {
+            return Vec::new();
+        }
+        whole.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+        let mut chosen = std::collections::BTreeSet::new();
+        let mut device_freed = 0u64;
+        for (key, size) in whole {
+            if device_freed >= need_device {
+                break;
+            }
+            chosen.insert(key);
+            device_freed += size;
+        }
+        let mut victims = Vec::new();
+        let mut own_freed = 0u64;
+        let sizes: Vec<u64> = self.cache.keys().copied().collect();
+        for size in sizes {
+            let Some(blocks) = self.cache.get_mut(&size) else { continue };
+            let mut i = 0;
+            while i < blocks.len() {
+                let in_chosen = super::residency::heap_key(&blocks[i].buffer)
+                    .is_some_and(|key| chosen.contains(&key));
+                if in_chosen {
+                    victims.push(blocks.swap_remove(i).buffer);
+                    own_freed += size;
+                } else {
+                    i += 1;
+                }
+            }
+            if blocks.is_empty() {
+                self.cache.remove(&size);
+            }
+        }
+        self.cached_bytes -= own_freed;
+        self.releasing_bytes += own_freed;
+        self.counters.evicted_bytes += own_freed;
+        self.evict_largest(need_own.saturating_sub(own_freed), &mut victims);
         victims
     }
 
@@ -616,12 +744,17 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
     let mut drained = false;
     loop {
         let mut s = state();
+        let mut charge = Charge { own: class, device: class, max_new_heap: u64::MAX };
         let taken = match s.take_close(class) {
             Some(t) => Some((t, false)),
-            None if !s.fits(class, &budget, device) => {
-                s.take_for_pressure(class).map(|t| (t, true))
+            None => {
+                charge = s.fresh_charge(class, &budget, device);
+                if s.fits_charge(charge, &budget, device) {
+                    None
+                } else {
+                    s.take_for_pressure(class).map(|t| (t, true))
+                }
             }
-            None => None,
         };
         if let Some(((size, cached), pressure)) = taken {
             let region = Arc::new(device_region(cached.buffer, bytes, size));
@@ -643,8 +776,8 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
             }
             return Ok(region);
         }
-        if !s.fits(class, &budget, device) {
-            let victims = s.evict_for(class, &budget, device);
+        if !s.fits_charge(charge, &budget, device) {
+            let victims = s.evict_for(charge, &budget, device);
             if victims.is_empty() {
                 s.counters.failures += 1;
                 let in_use = s.in_use(&budget, device);
@@ -654,11 +787,12 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
             release_moved(victims);
             continue;
         }
-        s.pending_bytes += class;
+        let pending = charge.pending();
+        s.pending_bytes += pending;
         drop(s);
-        let Some(buffer) = new_shared_buffer(device, class) else {
+        let Some(buffer) = new_shared_buffer(device, class, charge.max_new_heap) else {
             let mut s = state();
-            s.pending_bytes -= class;
+            s.pending_bytes -= pending;
             if drained {
                 s.counters.failures += 1;
                 return Err(AllocError::OutOfMemory { bytes });
@@ -676,7 +810,7 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
         // Pending to live in one critical section.
         let mut s = state();
         addr::insert(region.clone());
-        s.pending_bytes -= class;
+        s.pending_bytes -= pending;
         s.live.insert(region.gpu, Live { region: region.clone(), is_async: stream.is_some() });
         s.live_device_bytes += class;
         s.counters.fresh_allocs += 1;
@@ -796,8 +930,9 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
     let mut drained = false;
     loop {
         let mut s = state();
-        if !s.fits(bytes, &budget, device) {
-            let victims = s.evict_for(bytes, &budget, device);
+        let charge = s.fresh_charge(bytes, &budget, device);
+        if !s.fits_charge(charge, &budget, device) {
+            let victims = s.evict_for(charge, &budget, device);
             if victims.is_empty() {
                 s.counters.failures += 1;
                 let in_use = s.in_use(&budget, device);
@@ -807,11 +942,12 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
             release_moved(victims);
             continue;
         }
-        s.pending_bytes += bytes;
+        let pending = charge.pending();
+        s.pending_bytes += pending;
         drop(s);
-        let Some(buffer) = new_shared_buffer(device, bytes) else {
+        let Some(buffer) = new_shared_buffer(device, bytes, charge.max_new_heap) else {
             let mut s = state();
-            s.pending_bytes -= bytes;
+            s.pending_bytes -= pending;
             if drained {
                 s.counters.failures += 1;
                 return Err(AllocError::OutOfMemory { bytes });
@@ -837,7 +973,7 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
         // Pending to pinned in one critical section.
         let mut s = state();
         addr::insert(region.clone());
-        s.pending_bytes -= bytes;
+        s.pending_bytes -= pending;
         s.host_bytes += bytes;
         s.note_peaks(device);
         return Ok(region);
