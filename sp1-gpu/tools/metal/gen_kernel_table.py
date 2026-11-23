@@ -101,8 +101,9 @@ EXPECTED = {
     # X2 adds the two Metal-only deterministic-grind getters (`sys/src/challenger.rs`,
     # `cfg(metal_backend)`): 269 declared. Live: 175 (T3's test_cut fix made
     # `riscv_add_lookup_counts_kernel` live again), plus the two X2 getters, which
-    # sp1-gpu-challenger references: 177.
-    "getters_declared": 269,
+    # sp1-gpu-challenger references: 177. X5 adds four Metal-only transcript-replay getters that
+    # only tests launch: 273 declared, live unchanged.
+    "getters_declared": 273,
     "getters_live": 177,
     "runtime_fns": 49,
     "runtime_statics": 4,

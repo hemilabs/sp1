@@ -16,6 +16,18 @@ extern "C" {
     pub fn grind_multi_field32_min() -> KernelPtr;
 }
 
+// The transcript-replay kernels of the Metal backend (docs/metal-port/PLAN.md section 6, item X5;
+// `metal/kernels/challenger.metal`): a program of observe/sample operations on a device challenger
+// (`metal/include/challenger/challenger.h`), for the transcript-equality tests of
+// sp1-gpu-challenger against the CPU challengers. Test-only; no prover path launches them.
+#[cfg(metal_backend)]
+extern "C" {
+    pub fn challenger_replay_duplex() -> KernelPtr;
+    pub fn challenger_replay_duplex_batch() -> KernelPtr;
+    pub fn challenger_replay_multi_field32() -> KernelPtr;
+    pub fn challenger_replay_multi_field32_batch() -> KernelPtr;
+}
+
 /// The deterministic-grind kernels (KoalaBear duplex, MultiField32), on the Metal backend only.
 #[cfg(target_os = "macos")]
 pub fn deterministic_grind_kernels() -> Option<(KernelPtr, KernelPtr)> {

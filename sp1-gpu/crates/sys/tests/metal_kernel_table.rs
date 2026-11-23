@@ -65,7 +65,7 @@ fn abi_coverage() {
     assert!(ok, "{out}");
     // The counts are part of the audit; check the summary lines too.
     for line in [
-        "getters_declared: 269",
+        "getters_declared: 273",
         "getters_live: 177",
         "runtime_fns: 49",
         "runtime_statics: 4",
@@ -99,8 +99,9 @@ fn table_is_sorted_and_counts_match_the_plan() {
     // PLAN section 3.2 says 272/175; 5 of P0's 272 are in commented-out extern blocks
     // (`sys/src/logup_gkr.rs`), so 267 are declared in compiled code (see notes/H2.md).
     // X2 added the two Metal-only deterministic-grind getters (269 declared); live is 175 after
-    // T3's test_cut fix plus those two (177; notes/X2.md).
-    assert_eq!(KERNEL_COUNT, 269);
+    // T3's test_cut fix plus those two (177; notes/X2.md). X5 adds four test-only transcript-replay
+    // getters (273 declared, live unchanged; notes/X5.md).
+    assert_eq!(KERNEL_COUNT, 273);
     assert_eq!(KERNELS.iter().filter(|k| k.usage == KernelUsage::Live).count(), 177);
     let live_unported = KERNELS
         .iter()

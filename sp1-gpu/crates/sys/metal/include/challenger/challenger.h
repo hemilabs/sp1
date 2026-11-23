@@ -1,0 +1,590 @@
+// The device Fiat-Shamir challengers of the Metal backend (docs/metal-port/PLAN.md section 6, item
+// X5): the KoalaBear duplex challenger and the MultiField32 (BN254 sponge, KoalaBear samples)
+// challenger, as the live server-path kernels use them.
+//
+// MSL port of `include/challenger/challenger.cuh` (DuplexChallenger, MultiField32Challenger) and
+// `include/challenger/warp_duplex.cuh` (WarpDuplex, warpSumExt). The live users on CUDA are
+// - `lib/jagged_assist/branching_program.cu` interpolateAndObserve (both challengers, one thread,
+//   straight on the device buffers),
+// - `include/jagged_assist/bp_cached.cuh` bpCachedInterpolateAndObserve (duplex: the warp challenger,
+//   or `stage()` into threadgroup memory on one thread; MultiField32: one thread on the device
+//   buffers),
+// - `lib/logup_gkr/round.cu` gkrRoundFinalizeWarp (warp challenger; host rounds on Metal until I2c).
+// The grind kernels (`pow.metal`, X2) do not use this header: they compute one duplexing per
+// candidate directly.
+//
+// State layout: Rust's `DuplexChallengerRawMut<KoalaBear>` and
+// `MultiField32ChallengerRawMut<KoalaBear, Bn254Fr>` (challenger/src/{duplex,multi_field}.rs), four
+// device pointers each. KoalaBear values are Montgomery words (p3's in-memory form); `buffer_sizes`
+// are Rust `usize`, 64-bit here. BN254 sponge elements are eight 32-bit Montgomery limbs (ff's
+// `[u64; 4]` in memory).
+// - duplex: sponge_state[16], input_buffer[16] (sizes[0] pending), output_buffer[16] (sizes[1]
+//   ready, popped from the end), sizes {input, output};
+// - MultiField32: sponge_state[3] BN254, input_buffer[24] (sizes[0] pending), output_buffer[12]
+//   (sizes[1] ready), sizes {input, output, num_duplex_elms = 8, num_f_elms = 4}.
+//
+// The challengers are templates over the pointer types of their buffers. The duplex challenger runs
+// on the device buffers (`DuplexChallengerDevice`), on a threadgroup copy (`stage()`, CUDA's
+// shared-memory staging) or on a thread-private copy; the MultiField32 challenger runs on the
+// device buffers, the only way the live kernels use it (CUDA's thread copy, `load()`, serves only
+// the grind, which pow.metal computes directly; a staged MultiField32 is PAR6). Every
+// operation gives the same values as Plonky3's `DuplexChallenger<KoalaBear, Poseidon2, 16, 8>` and
+// `MultiField32Challenger<KoalaBear, Bn254Fr, Poseidon2Bn254<3>, 3, 2>`, which the CPU prover uses:
+// - observe(x): clear the output, push x; a full rate (8 resp. 16 inputs) duplexes;
+// - sample(): duplex if inputs are pending or the output is empty, then pop the last output;
+// - sample_ext(): four samples, coefficient 0 first (`EF::from_base_fn`);
+// - sample_bits(b): the canonical value of a sample, masked to its low b bits (b < 31);
+// - check_witness(b, w): observe w, then sample_bits(b) == 0.
+//
+// Differences from CUDA, none visible in the values:
+// - The duplex duplexing permutes a private copy of the sponge with the pending inputs written over
+//   its first slots (what `warp_duplex.cuh` does) instead of copying the inputs into the sponge
+//   buffer and permuting buffer to buffer.
+// - MultiField32 packs the pending inputs with X2's `p2bn::pack_at` (Plonky3 reduce_31) and splits
+//   the outputs from the canonical limbs (split_32), as CUDA's `reduceKoalaBear` and 64-bit `%` do.
+//   CUDA asserts num_f_elms == 4 and num_duplex_elms * RATE >= pending; here `valid()` checks the
+//   whole shape (8, 4, at most 16 pending, at most 8 ready) and the kernels raise their fault word
+//   when it does not hold.
+// - Observations and samples all go through one duplexing site per challenger (`step()`), and
+//   observe_ext/sample_ext are 4-iteration loops around it: each inlined duplexing is a whole
+//   permutation (BN254 for MultiField32), and one per call site made kernels too large to compile
+//   or scan in minutes (notes/X5.md). CUDA writes each call out; the transcript is the same.
+// - The warp challenger takes the SIMD lane as a value (CUDA reads threadIdx.x), and runs on the
+//   first SIMD-group of the threadgroup; `__syncwarp()` is a SIMD-group barrier on threadgroup
+//   memory (compat.h). The quad permutation reads the round constants from `constant` memory, as
+//   CUDA does.
+//
+// Every function is SP1_FN (always_inline, internal linkage); loops over the state are unrolled
+// (PLAN 4.4), except the extension-element loops around step() (reviewed `@sp1-loop` sites).
+#pragma once
+
+#include <metal_stdlib>
+
+#include "compat.h"
+#include "fields/bn254_fr.h"
+#include "fields/kb31.h"
+#include "fields/kb31_ext.h"
+#include "poseidon2/poseidon2_bn254_3.h"
+#include "poseidon2/poseidon2_kb31_16.h"
+
+// Four steps of SP1_UNROLL_STEP (field_common.h): `i` is the constant 0, 1, 2, 3 in the body.
+#define SP1_CHAL_UNROLL4(i, ...)                                                                  \
+    SP1_UNROLL_STEP(i, 0, __VA_ARGS__) SP1_UNROLL_STEP(i, 1, __VA_ARGS__)                          \
+    SP1_UNROLL_STEP(i, 2, __VA_ARGS__) SP1_UNROLL_STEP(i, 3, __VA_ARGS__)
+
+namespace sp1chal {
+
+// ---- Rust's raw challengers (kernel arguments) ----
+
+// `DuplexChallengerRawMut<KoalaBear>`.
+struct DuplexChallengerRaw {
+    device uint* sponge_state;   // 16 Montgomery words
+    device uint* input_buffer;   // 16 words, buffer_sizes[0] of them pending
+    device ulong* buffer_sizes;  // {input size, output size}
+    device uint* output_buffer;  // 16 words, buffer_sizes[1] of them ready
+};
+static_assert(sizeof(DuplexChallengerRaw) == 32, "four 64-bit device pointers");
+
+// `MultiField32ChallengerRawMut<KoalaBear, Bn254Fr>`.
+struct MultiField32ChallengerRaw {
+    device uint* sponge_state;   // 3 BN254 elements, 8 Montgomery limbs each
+    device uint* input_buffer;   // 24 KoalaBear words, buffer_sizes[0] of them pending
+    device ulong* buffer_sizes;  // {input size, output size, num_duplex_elms, num_f_elms}
+    device uint* output_buffer;  // 12 KoalaBear words, buffer_sizes[1] of them ready
+};
+static_assert(sizeof(MultiField32ChallengerRaw) == 32, "four 64-bit device pointers");
+
+// The low `bits` bits of a canonical value (CUDA: `rand & ((1 << bits) - 1)`, bits < 31).
+SP1_FN uint low_bits(uint canonical, uint bits) {
+    return bits >= 32u ? canonical : canonical & ((1u << bits) - 1u);
+}
+
+// ---- KoalaBear duplex challenger (width 16, rate 8) ----
+
+constant constexpr uint DUPLEX_WIDTH = p2kb::WIDTH;
+constant constexpr uint DUPLEX_RATE = p2kb::RATE;
+// Words of a staged copy (CUDA's STAGE_ELEMENTS): sponge, input, output.
+constant constexpr uint DUPLEX_STAGE_WORDS = 3 * DUPLEX_WIDTH;
+
+// `W`: pointer to uint (16-word buffers), `S`: pointer to ulong (2 sizes), in any address space.
+template <typename W, typename S>
+struct DuplexChallengerT {
+    W sponge_state;
+    W input_buffer;
+    S buffer_sizes;
+    W output_buffer;
+
+    // The sponge with the pending inputs over its first slots, permuted; the first RATE words are
+    // the new output (the rest of the output buffer is zeroed, as on CUDA).
+    SP1_FN void duplexing() thread {
+        const ulong pending = buffer_sizes[0];
+        uint s[DUPLEX_WIDTH];
+#pragma unroll
+        // @sp1-loop: unrolled fixed-count select into a private state; no call
+        for (uint j = 0; j < DUPLEX_WIDTH; j++) {
+            s[j] = ulong(j) < pending ? input_buffer[j] : sponge_state[j];
+        }
+        p2kb::permute(s);
+#pragma unroll
+        // @sp1-loop: unrolled fixed-count copy out of the private state; no call
+        for (uint j = 0; j < DUPLEX_WIDTH; j++) {
+            sponge_state[j] = s[j];
+            output_buffer[j] = j < DUPLEX_RATE ? s[j] : 0u;
+        }
+        buffer_sizes[0] = 0;
+        buffer_sizes[1] = DUPLEX_RATE;
+    }
+
+    // CUDA getVal: the sponge word idx mod 16.
+    SP1_FN kb31_t get_val(ulong idx) const thread {
+        return kb31_t::from_raw(sponge_state[idx % DUPLEX_WIDTH]);
+    }
+
+    // One observation of `value` (`sample` false) or one sample (`sample` true; `value` is
+    // ignored and the sample returned), through a single duplexing site. observe(), sample() and
+    // the extension-element loops below all come here, so a caller has one inlined permutation per
+    // call site of those (and callers that interleave observations and samples in a loop can call
+    // step() from one site). See the MultiField32 challenger's step() for why it matters.
+    SP1_FN kb31_t step(bool sample, kb31_t value) thread {
+        if (!sample) {
+            buffer_sizes[1] = 0;
+            const ulong n = buffer_sizes[0];
+            input_buffer[n] = *value;
+            buffer_sizes[0] = n + 1;
+        }
+        // An observation that fills the rate duplexes; a sample duplexes when inputs are pending
+        // or no output is left.
+        const bool duplex =
+            sample ? (buffer_sizes[0] != 0 || buffer_sizes[1] == 0) : buffer_sizes[0] == DUPLEX_RATE;
+        if (duplex) {
+            duplexing();
+        }
+        if (!sample) {
+            return value;
+        }
+        const ulong last = buffer_sizes[1] - 1;
+        const uint word = output_buffer[last];
+        buffer_sizes[1] = last;
+        return kb31_t::from_raw(word);
+    }
+
+    SP1_FN void observe(kb31_t value) thread { step(false, value); }
+
+    SP1_FN kb31_t sample() thread { return step(true, kb31_t::zero()); }
+
+    // The four coefficients in order, through one step() site.
+    SP1_FN void observe_ext(kb31_extension_t value) thread {
+        // @sp1-loop: 4 iterations around one inlined step(); the coefficient is selected by comparisons, no private array is indexed or stored
+        for (uint k = 0; k < 4; k++) {
+            step(false, k == 0   ? value.value[0]
+                        : k == 1 ? value.value[1]
+                        : k == 2 ? value.value[2]
+                                 : value.value[3]);
+        }
+    }
+
+    // Four samples, coefficient 0 first, through one step() site.
+    SP1_FN kb31_extension_t sample_ext() thread {
+        kb31_t a = kb31_t::zero();
+        kb31_t b = kb31_t::zero();
+        kb31_t c = kb31_t::zero();
+        kb31_t d = kb31_t::zero();
+        // @sp1-loop: 4 iterations around one inlined step(); the results go to four scalars by comparisons, no private array
+        for (uint k = 0; k < 4; k++) {
+            const kb31_t s = step(true, kb31_t::zero());
+            a = k == 0 ? s : a;
+            b = k == 1 ? s : b;
+            c = k == 2 ? s : c;
+            d = k == 3 ? s : d;
+        }
+        return kb31_extension_t(a, b, c, d);
+    }
+
+    SP1_FN uint sample_bits(uint bits) thread {
+        return low_bits(kb31_t::from_monty(*sample()), bits);
+    }
+
+    SP1_FN bool check_witness(uint bits, kb31_t witness) thread {
+        observe(witness);
+        return sample_bits(bits) == 0u;
+    }
+
+    // A copy of the state in `words` (DUPLEX_STAGE_WORDS words: sponge, input, output) and
+    // `sizes` (2), and a challenger on it (CUDA's `stage()`; `words`/`sizes` may be threadgroup
+    // or thread memory). Copy it back with unstage().
+    template <typename W2, typename S2>
+    SP1_FN DuplexChallengerT<W2, S2> stage(W2 words, S2 sizes) const thread {
+#pragma unroll
+        // @sp1-loop: unrolled fixed-count copy between memories; no private array, no call
+        for (uint j = 0; j < DUPLEX_WIDTH; j++) {
+            words[j] = sponge_state[j];
+            words[DUPLEX_WIDTH + j] = input_buffer[j];
+            words[2 * DUPLEX_WIDTH + j] = output_buffer[j];
+        }
+        sizes[0] = buffer_sizes[0];
+        sizes[1] = buffer_sizes[1];
+        DuplexChallengerT<W2, S2> c;
+        c.sponge_state = words;
+        c.input_buffer = words + DUPLEX_WIDTH;
+        c.buffer_sizes = sizes;
+        c.output_buffer = words + 2 * DUPLEX_WIDTH;
+        return c;
+    }
+
+    // Writes a staged copy (see stage()) back to this challenger's buffers (CUDA's `unstage()`).
+    template <typename W2, typename S2>
+    SP1_FN void unstage(thread const DuplexChallengerT<W2, S2>& staged) thread {
+#pragma unroll
+        // @sp1-loop: unrolled fixed-count copy between memories; no private array, no call
+        for (uint j = 0; j < DUPLEX_WIDTH; j++) {
+            sponge_state[j] = staged.sponge_state[j];
+            input_buffer[j] = staged.input_buffer[j];
+            output_buffer[j] = staged.output_buffer[j];
+        }
+        buffer_sizes[0] = staged.buffer_sizes[0];
+        buffer_sizes[1] = staged.buffer_sizes[1];
+    }
+};
+
+using DuplexChallengerDevice = DuplexChallengerT<device uint*, device ulong*>;
+using DuplexChallengerShared = DuplexChallengerT<threadgroup uint*, threadgroup ulong*>;
+using DuplexChallengerLocal = DuplexChallengerT<thread uint*, thread ulong*>;
+
+// The challenger on Rust's device buffers (a kernel argument, usually in `constant` memory).
+SP1_FN DuplexChallengerDevice duplex_challenger(DuplexChallengerRaw raw) {
+    DuplexChallengerDevice c;
+    c.sponge_state = raw.sponge_state;
+    c.input_buffer = raw.input_buffer;
+    c.buffer_sizes = raw.buffer_sizes;
+    c.output_buffer = raw.output_buffer;
+    return c;
+}
+
+// ---- MultiField32 challenger (BN254 sponge of width 3, rate 2; KoalaBear inputs and samples) ----
+
+constant constexpr uint MF_WIDTH = p2bn::WIDTH;
+constant constexpr uint MF_RATE = p2bn::RATE;
+constant constexpr uint MF_DUPLEX_ELMS = p2bn::PACK;  // KoalaBear inputs per BN254 element
+constant constexpr uint MF_F_ELMS = 4;                // KoalaBear outputs per BN254 element
+constant constexpr uint MF_INPUT_WORDS = MF_WIDTH * MF_DUPLEX_ELMS;  // 24
+constant constexpr uint MF_OUTPUT_WORDS = MF_WIDTH * MF_F_ELMS;      // 12
+constant constexpr uint MF_SPONGE_WORDS = MF_WIDTH * 8;              // 24
+constant constexpr uint MF_SIZES = 4;
+
+// The BN254 element sum_k canonical(p[k]) 2^(31 k) of the first n (<= 8) KoalaBear words at p
+// (Plonky3 reduce_31; CUDA reduceKoalaBear), from any address space.
+template <typename W>
+SP1_FN bn254_t reduce_koala_bear(W p, ulong n) {
+    uint limbs[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    SP1_UNROLL8(k, {
+        if (ulong(k) < n) {
+            p2bn::pack_at(limbs, kb31_t::from_monty(p[k]), uint(k));
+        }
+    });
+    return p2bn::from_packed(limbs);
+}
+
+// split_32's digit `k` (< 4) of a canonical BN254 value: bits 64k..64k+63, reduced mod p.
+SP1_FN kb31_t split_digit(thread const bn254_t& canonical, uint k) {
+    const ulong digit = ulong(canonical.data[2 * k]) | (ulong(canonical.data[2 * k + 1]) << 32);
+    return kb31_t::from_canonical_u32(uint(digit % ulong(kb31_t::MOD)));
+}
+
+template <typename W, typename S>
+struct MultiField32ChallengerT {
+    W sponge_state;
+    W input_buffer;
+    S buffer_sizes;
+    W output_buffer;
+
+    // The shape the BN254/KoalaBear challenger has (CUDA asserts part of it): 8 inputs per
+    // element, 4 outputs per element, at most 16 pending inputs and 8 ready outputs.
+    SP1_FN bool valid() const thread {
+        return buffer_sizes[2] == MF_DUPLEX_ELMS && buffer_sizes[3] == MF_F_ELMS &&
+               buffer_sizes[0] <= MF_RATE * MF_DUPLEX_ELMS && buffer_sizes[1] <= MF_RATE * MF_F_ELMS;
+    }
+
+    SP1_FN void duplexing() thread {
+        const ulong pending = buffer_sizes[0];
+        bn254_t s0 = bn254_t::load(sponge_state);
+        bn254_t s1 = bn254_t::load(sponge_state + 8);
+        bn254_t s2 = bn254_t::load(sponge_state + 16);
+        // Chunk i of the pending inputs overwrites sponge element i (pending <= 16: chunks 0, 1).
+        if (pending > 0) {
+            s0 = reduce_koala_bear(input_buffer, metal::min(pending, ulong(MF_DUPLEX_ELMS)));
+        }
+        if (pending > MF_DUPLEX_ELMS) {
+            s1 = reduce_koala_bear(input_buffer + MF_DUPLEX_ELMS, pending - MF_DUPLEX_ELMS);
+        }
+        buffer_sizes[0] = 0;
+        p2bn::permute(s0, s1, s2);
+        s0.store(sponge_state);
+        s1.store(sponge_state + 8);
+        s2.store(sponge_state + 16);
+        // The outputs: split_32 of the first RATE elements, 4 digits each, in push order.
+        const bn254_t c0 = s0.to_canonical();
+        const bn254_t c1 = s1.to_canonical();
+        SP1_CHAL_UNROLL4(k, {
+            output_buffer[k] = *split_digit(c0, uint(k));
+            output_buffer[MF_F_ELMS + k] = *split_digit(c1, uint(k));
+        });
+        buffer_sizes[1] = MF_RATE * MF_F_ELMS;
+    }
+
+    // One observation of `value` (`sample` false) or one sample (`sample` true; `value` is
+    // ignored and the sample returned), through a single duplexing site. Every inlined duplexing
+    // carries a BN254 permutation (64 rounds of 8-limb Montgomery arithmetic): with one per call
+    // site, a kernel that observes and samples a few extension elements grows past what the
+    // compiler service and the G-IR scans handle in minutes (notes/X5.md). observe(), sample() and
+    // the extension-element loops below all come here; callers that interleave observations and
+    // samples in a loop can call step() from one site.
+    SP1_FN kb31_t step(bool sample, kb31_t value) thread {
+        if (!sample) {
+            buffer_sizes[1] = 0;
+            const ulong n = buffer_sizes[0];
+            input_buffer[n] = *value;
+            buffer_sizes[0] = n + 1;
+        }
+        // An observation that fills the rate duplexes; a sample duplexes when inputs are pending
+        // or no output is left.
+        const bool duplex = sample ? (buffer_sizes[0] != 0 || buffer_sizes[1] == 0)
+                                   : buffer_sizes[0] == MF_RATE * MF_DUPLEX_ELMS;
+        if (duplex) {
+            duplexing();
+        }
+        if (!sample) {
+            return value;
+        }
+        const ulong last = buffer_sizes[1] - 1;
+        const uint word = output_buffer[last];
+        buffer_sizes[1] = last;
+        return kb31_t::from_raw(word);
+    }
+
+    SP1_FN void observe(kb31_t value) thread { step(false, value); }
+
+    SP1_FN kb31_t sample() thread { return step(true, kb31_t::zero()); }
+
+    // The four coefficients in order, through one step() site.
+    SP1_FN void observe_ext(kb31_extension_t value) thread {
+        // @sp1-loop: 4 iterations around one inlined step(); the coefficient is selected by comparisons, no private array is indexed or stored
+        for (uint k = 0; k < 4; k++) {
+            step(false, k == 0   ? value.value[0]
+                        : k == 1 ? value.value[1]
+                        : k == 2 ? value.value[2]
+                                 : value.value[3]);
+        }
+    }
+
+    // Four samples, coefficient 0 first, through one step() site.
+    SP1_FN kb31_extension_t sample_ext() thread {
+        kb31_t a = kb31_t::zero();
+        kb31_t b = kb31_t::zero();
+        kb31_t c = kb31_t::zero();
+        kb31_t d = kb31_t::zero();
+        // @sp1-loop: 4 iterations around one inlined step(); the results go to four scalars by comparisons, no private array
+        for (uint k = 0; k < 4; k++) {
+            const kb31_t s = step(true, kb31_t::zero());
+            a = k == 0 ? s : a;
+            b = k == 1 ? s : b;
+            c = k == 2 ? s : c;
+            d = k == 3 ? s : d;
+        }
+        return kb31_extension_t(a, b, c, d);
+    }
+
+    SP1_FN uint sample_bits(uint bits) thread {
+        return low_bits(kb31_t::from_monty(*sample()), bits);
+    }
+
+    SP1_FN bool check_witness(uint bits, kb31_t witness) thread {
+        observe(witness);
+        return sample_bits(bits) == 0u;
+    }
+};
+
+using MultiField32ChallengerDevice = MultiField32ChallengerT<device uint*, device ulong*>;
+
+SP1_FN MultiField32ChallengerDevice multi_field32_challenger(MultiField32ChallengerRaw raw) {
+    MultiField32ChallengerDevice c;
+    c.sponge_state = raw.sponge_state;
+    c.input_buffer = raw.input_buffer;
+    c.buffer_sizes = raw.buffer_sizes;
+    c.output_buffer = raw.output_buffer;
+    return c;
+}
+
+// ---- Warp-cooperative duplex challenger (warp_duplex.cuh) ----
+
+// A duplex challenger on a threadgroup copy of the state (the layout of stage()), driven by all 32
+// lanes of one SIMD-group: the permutation is the four-lanes-per-state Poseidon2 of X1
+// (`p2kb::quad`), every aligned quad computing it and lanes 0..3 storing it. Every lane must call
+// every method with the same arguments (control flow depends only on the buffer sizes); every lane
+// returns the sample.
+struct WarpDuplex {
+    threadgroup uint* sp;   // [16] sponge
+    threadgroup uint* in;   // [16] input buffer
+    threadgroup uint* out;  // [16] output buffer
+    threadgroup ulong* sz;  // [2] {input size, output size}
+    uint lane;
+
+    // `sh`: DUPLEX_STAGE_WORDS words of threadgroup memory, `shs`: 2 ulong.
+    template <typename W, typename S>
+    static SP1_FN WarpDuplex stage(thread const DuplexChallengerT<W, S>& g, threadgroup uint* sh,
+                                   threadgroup ulong* shs, uint lane) {
+        if (lane < DUPLEX_WIDTH) {
+            sh[lane] = g.sponge_state[lane];
+            sh[DUPLEX_WIDTH + lane] = g.input_buffer[lane];
+            sh[2 * DUPLEX_WIDTH + lane] = g.output_buffer[lane];
+        }
+        if (lane == 0) {
+            shs[0] = g.buffer_sizes[0];
+            shs[1] = g.buffer_sizes[1];
+        }
+        __syncwarp();
+        WarpDuplex w;
+        w.sp = sh;
+        w.in = sh + DUPLEX_WIDTH;
+        w.out = sh + 2 * DUPLEX_WIDTH;
+        w.sz = shs;
+        w.lane = lane;
+        return w;
+    }
+
+    template <typename W, typename S>
+    SP1_FN void unstage(thread const DuplexChallengerT<W, S>& g) const thread {
+        __syncwarp();
+        if (lane < DUPLEX_WIDTH) {
+            g.sponge_state[lane] = sp[lane];
+            g.input_buffer[lane] = in[lane];
+            g.output_buffer[lane] = out[lane];
+        }
+        if (lane == 0) {
+            g.buffer_sizes[0] = sz[0];
+            g.buffer_sizes[1] = sz[1];
+        }
+    }
+
+    SP1_FN void duplexing() const thread {
+        __syncwarp();
+        const p2kb::quad::ctx<constant uint*> c{p2kb::EXT_RC, lane & 3u, lane};
+        const ulong pending = sz[0];
+        uint x[4];
+#pragma unroll
+        // @sp1-loop: unrolled fixed-count select into the quad's private state; no call
+        for (uint k = 0; k < 4; k++) {
+            const uint i = 4 * c.j + k;
+            x[k] = ulong(i) < pending ? in[i] : sp[i];
+        }
+        p2kb::quad::permute(x, c);
+        __syncwarp();
+        if (lane < 4) {
+#pragma unroll
+            // @sp1-loop: unrolled fixed-count copy out of the private state; no call
+            for (uint k = 0; k < 4; k++) {
+                const uint i = 4 * c.j + k;
+                sp[i] = x[k];
+                out[i] = i < DUPLEX_RATE ? x[k] : 0u;
+            }
+        }
+        if (lane == 0) {
+            sz[0] = 0;
+            sz[1] = DUPLEX_RATE;
+        }
+        __syncwarp();
+    }
+
+    // As DuplexChallengerT::step(): one observation or one sample through one duplexing site.
+    // `sample` must be the same in every lane.
+    SP1_FN kb31_t step(bool sample, kb31_t v) const thread {
+        __syncwarp();
+        if (!sample && lane == 0) {
+            sz[1] = 0;
+            in[sz[0]] = *v;
+            sz[0] = sz[0] + 1;
+        }
+        __syncwarp();
+        const bool duplex = sample ? (sz[0] != 0 || sz[1] == 0) : sz[0] == DUPLEX_RATE;
+        if (duplex) {
+            duplexing();
+        }
+        if (!sample) {
+            return v;
+        }
+        const uint r = out[sz[1] - 1];
+        __syncwarp();
+        if (lane == 0) {
+            sz[1] = sz[1] - 1;
+        }
+        __syncwarp();
+        return kb31_t::from_raw(r);
+    }
+
+    SP1_FN void observe(kb31_t v) const thread { step(false, v); }
+
+    SP1_FN kb31_t sample() const thread { return step(true, kb31_t::zero()); }
+
+    SP1_FN void observe_ext(kb31_extension_t v) const thread {
+        // @sp1-loop: 4 iterations around one inlined step(), the same in every lane; the coefficient is selected by comparisons, no private array is indexed or stored
+        for (uint k = 0; k < 4; k++) {
+            step(false, k == 0   ? v.value[0]
+                        : k == 1 ? v.value[1]
+                        : k == 2 ? v.value[2]
+                                 : v.value[3]);
+        }
+    }
+
+    SP1_FN kb31_extension_t sample_ext() const thread {
+        kb31_t a = kb31_t::zero();
+        kb31_t b = kb31_t::zero();
+        kb31_t c = kb31_t::zero();
+        kb31_t d = kb31_t::zero();
+        // @sp1-loop: 4 iterations around one inlined step(), the same in every lane; the results go to four scalars by comparisons, no private array
+        for (uint k = 0; k < 4; k++) {
+            const kb31_t s = step(true, kb31_t::zero());
+            a = k == 0 ? s : a;
+            b = k == 1 ? s : b;
+            c = k == 2 ? s : c;
+            d = k == 3 ? s : d;
+        }
+        return kb31_extension_t(a, b, c, d);
+    }
+
+    // Not in warp_duplex.cuh (no live caller samples bits on the warp path); the same as the
+    // single-thread challenger's, for the transcript tests.
+    SP1_FN uint sample_bits(uint bits) const thread {
+        return low_bits(kb31_t::from_monty(*sample()), bits);
+    }
+
+    SP1_FN bool check_witness(uint bits, kb31_t witness) const thread {
+        observe(witness);
+        return sample_bits(bits) == 0u;
+    }
+};
+
+// The sum of `v` over the 32 lanes of the SIMD-group, in every lane (warp_duplex.cuh warpSumExt;
+// field addition is order-independent, so the result does not depend on the tree).
+SP1_FN kb31_extension_t warp_sum_ext(kb31_extension_t v) {
+    // Four scalar words (Montgomery form is additive), so no aggregate is written through a call
+    // (with the compiler-inlining G-IR variants, `v += t` on the by-value parameter is ir_scan tier
+    // S, R17b).
+    uint w0 = *v.value[0];
+    uint w1 = *v.value[1];
+    uint w2 = *v.value[2];
+    uint w3 = *v.value[3];
+#define SP1_CHAL_XOR_STEP(O)                                                                      \
+    w0 = kb31_t::add_raw(w0, metal::simd_shuffle_xor(w0, ushort(O)));                            \
+    w1 = kb31_t::add_raw(w1, metal::simd_shuffle_xor(w1, ushort(O)));                            \
+    w2 = kb31_t::add_raw(w2, metal::simd_shuffle_xor(w2, ushort(O)));                            \
+    w3 = kb31_t::add_raw(w3, metal::simd_shuffle_xor(w3, ushort(O)));
+    SP1_CHAL_XOR_STEP(16)
+    SP1_CHAL_XOR_STEP(8)
+    SP1_CHAL_XOR_STEP(4)
+    SP1_CHAL_XOR_STEP(2)
+    SP1_CHAL_XOR_STEP(1)
+#undef SP1_CHAL_XOR_STEP
+    return kb31_extension_t(kb31_t::from_raw(w0), kb31_t::from_raw(w1), kb31_t::from_raw(w2),
+                            kb31_t::from_raw(w3));
+}
+
+}  // namespace sp1chal
