@@ -150,7 +150,23 @@ The reviewer's breakdown (`review-perf-r1/run2.log`, `run3.log`; variants C = ch
 
 (The line is printed by I2b's `zz_memory_report`, still labelled "I2b"; phys_footprint includes the CPU oracle's dense tables.) The device rounds add one buffer of `64 + 4·(3 + (r+1) + 4r + 7r + 4)` words per layer (r rounds: 3.6 KiB at r = 18) and drop nothing the host rounds keep; the GKR-phase shard peak is I6's to measure.
 
-## Gates run
+## Gates run (fix round 1; after merging `zkminer/metal` @ `1dd7bdc93` (I3b) at `fcf688142`; logs `fix1/post-merge/`, pre-merge `fix1/`)
+
+| Gate | Command / setting | Result |
+|---|---|---|
+| G-BX | `gpu-run --light merged.bin --test-threads=1`; also in the parallel all-sys run | 18/18 pass (7 ignored by design) |
+| G-DET | `det.sh`: 20 processes + `SP1_METAL_RESIDENCY=heap` / `set` (`det.log`); `SP1_I2C_DET_REPEATS=1000` in process (`stress-1000.log`) | 22/22 runs 18/18; 1000× identical and equal to the oracle. Positive controls M1, M7a, M8 (pre-merge source, `mut/fix1/`) |
+| G-VAL | `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`, `--test-threads=1` (`gval.log`) | 18/18; no validation message (first pre-merge run failed my own new assertion: the device-round PSO reports 212, not 224, under shader validation; the test accepts 212–224) |
+| G-IR (TU) | `gates_tu.sh <S>`, six settings, pre-merge (`fix1/gates-tu.log`; the script now takes `GATES_TU_DIR`) | all rc 0: A=S=P=I=0 (Z 3 at O0; B/C only in auto-*); metal_audit 13 kernels (3 new `_device_round`), host kernels tg 0 at every setting, max tg 212 (IR); loops 63 sites, 0 unreviewed. The first split (one templated kernel, both instantiations) failed `tg` at O0 and auto-O0 (the unused threadgroup declaration stays in the host IR at -O0): fixed by the body/two-kernel form |
+| G-IR (full O2 + prod) | `GATES_SETTINGS=O2 SP1_METALLIB=<cargo-built sp1_gpu.metallib> tools/metal/metal_gates.sh` (`post-merge/gates.log`) | all 8 steps PASS; prod: 152 kernels, 0 findings, identical to the O2 library. (A pre-merge prod run failed because the cargo metallib was stale from a mutation build; rebuilt, PASS, `fix1/gates.log`) |
+| All sys tests | `gpu-run --light cargo test --release -p sp1-gpu-sys --tests --no-fail-fast` (`post-merge/sys-tests.log`) | 30 of 31 binaries pass; `free_live_blocks` fails under `--light` as at the base and passes under plain `gpu-run` (`free-live-blocks.log`) |
+| Clippy | Metal `--tests --all-features -D warnings`, and `SP1_GPU_BACKEND=none … --tests` | both rc 0; no allow attributes |
+| fmt | `cargo +1.97.1 fmt -p sp1-gpu-sys -- --check` | clean |
+| G-REG non-Metal | `cargo +1.97.1 check -p sp1-gpu-sys --tests --target x86_64-unknown-linux-gnu`; `SP1_GPU_BACKEND=none cargo check --locked --tests -p sp1-gpu-sys` | rc 0 / rc 0 |
+| Table | `gen_kernel_table.py` regenerated after the merge conflict (never hand-merged), `--check` current: 273 getters, 133 ported | — |
+| T2′, C1 | as round 0 (below): not runnable (I4b/I5/I6), owner-blocked | open |
+
+## Gates run (round 0, `cf089f7f1`)
 
 | Gate | Command / setting | Result |
 |---|---|---|
@@ -169,7 +185,7 @@ The reviewer's breakdown (`review-perf-r1/run2.log`, `run3.log`; variants C = ch
 
 ## Verified vs assumed
 
-- **Verified (M5 Max only)**: the device finalize gives, round for round, the messages, challenges and openings of the host rounds and of the CPU dense sumcheck with Plonky3's `DuplexChallenger`, for circuit and first layers, lookahead and not, the circuit→interactions transition, at 1, 2, 3, 512 and production threadgroups, up to 138,542 pairs; the device challenger equals the host challenger after every round; one readback per layer's device block; identical over 22 processes (default, heap, set residency) and 2,000 in-process sumchecks; shader validation clean; the opt-in reads as specified; the trap path faults; 7 of 8 mutations killed, including the release-fence removal.
+- **Verified (M5 Max only)**: the device finalize gives, round for round, the messages, challenges and openings of the host rounds and of the CPU dense sumcheck with Plonky3's `DuplexChallenger`, for circuit and first layers, lookahead and not, the circuit→interactions transition, at 1, 2, 3, 512 and production threadgroups, up to 138,542 pairs; the device challenger equals the host challenger after every round; one readback per layer's device block; identical over 22 processes (default, heap, set residency) and 2,000 in-process sumchecks; shader validation clean; the opt-in reads as specified; the trap path faults; 7 of 8 mutations killed, including the release-fence removal; fix round 1: host-round kernels split from the device-round ones and timed equal to I2b's, the launch path's variant selection and the host variant's guard tested, M1/M7a/M8 killed.
 - **Assumed**:
   - That the test driver's device path equals `sumcheck.rs`'s `materialized_rounds_on_device` (read line by line, same layout and constants). The real prover code is not run on Metal yet: the crate tests stop at `jagged_fold_metadata_kernel` (I4b).
   - The acquire-side fence is needed (M7b survives on M5).
