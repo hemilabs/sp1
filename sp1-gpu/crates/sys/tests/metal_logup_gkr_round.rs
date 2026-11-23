@@ -23,21 +23,33 @@
 //! With `SP1_METAL_PROFILE` counters (always kept; the per-stage table with SP1_METAL_PROFILE=1)
 //! every round's readbacks, host waits and launches are recorded (E-W1b-4) and checked against the
 //! host-round formula; `readbacks_per_round` prints the table for the item note.
+//!
+//! I2c adds the device rounds (`GkrRoundFinalize`, `round.cu:247-364`): `HostRounds` in
+//! `Rounds::Device` mode runs a layer's remaining rounds as `materialized_rounds_on_device` does
+//! (the same buffer layout, round constants, device challenges for the eq folds and the folds, one
+//! readback at the end, then the host replays the messages through its own challenger and checks
+//! the device's challenges). With `Transcript::Duplex` every challenge comes from Plonky3's
+//! KoalaBear `DuplexChallenger` (the prover's), started from a state with pending inputs and ready
+//! outputs; the device-round sumcheck must equal the host-round one and the dense oracle message
+//! for message, challenge for challenge.
 #![cfg(all(target_os = "macos", metal_backend))]
 
 use std::ffi::c_void;
 use std::time::Instant;
+
+use slop_challenger::{CanObserve, CanSample, DuplexChallenger, FieldChallenger};
 
 use slop_algebra::{AbstractExtensionField, AbstractField, Field, PrimeField32};
 use sp1_gpu_sys::kernels;
 use sp1_gpu_sys::metal::launch::profile;
 use sp1_gpu_sys::metal::status;
 use sp1_gpu_sys::runtime::{
-    cuda_free_async, cuda_launch_kernel, cuda_malloc_async, cuda_mem_copy_device_to_host_async,
-    cuda_mem_copy_host_to_device_async, cuda_mem_set_async, cuda_stream_create,
-    cuda_stream_destroy, cuda_stream_synchronize, CudaRustError, CudaStreamHandle, Dim3, KernelPtr,
+    cuda_free_async, cuda_launch_kernel, cuda_malloc_async, cuda_mem_copy_device_to_device_async,
+    cuda_mem_copy_device_to_host_async, cuda_mem_copy_host_to_device_async, cuda_mem_set_async,
+    cuda_stream_create, cuda_stream_destroy, cuda_stream_synchronize, CudaRustError,
+    CudaStreamHandle, Dim3, KernelPtr,
 };
-use sp1_primitives::{SP1ExtensionField, SP1Field};
+use sp1_primitives::{poseidon2_init, SP1ExtensionField, SP1Field, SP1Perm};
 
 type F = SP1Field;
 type EF = SP1ExtensionField;
@@ -269,6 +281,61 @@ fn challenge(seed: &mut u64, message: &[EF; 4]) -> EF {
     rng.ext()
 }
 
+/// The prover's challenger: Plonky3's KoalaBear duplex challenger (width 16, rate 8).
+type Duplex = DuplexChallenger<F, SP1Perm, 16, 8>;
+
+/// Where the challenges come from: the stand-in above (I2b's tests), or the prover's duplex
+/// challenger (`process_univariate_polynomial`: observe the 16 base coefficients, sample an
+/// extension element), which the device rounds continue on the device.
+#[derive(Clone)]
+enum Transcript {
+    Stand(u64),
+    Duplex(Box<Duplex>),
+}
+
+impl Transcript {
+    /// A duplex challenger after a prefix of `seed % 23` observations and `seed % 5` samples, so
+    /// that the device rounds start with pending inputs or ready outputs.
+    fn duplex(seed: u64) -> Self {
+        let mut c = Duplex::new(poseidon2_init());
+        let mut rng = Rng(seed ^ 0xD0_D0);
+        for _ in 0..seed % 23 {
+            c.observe(rng.felt());
+        }
+        for _ in 0..seed % 5 {
+            let _: F = c.sample();
+        }
+        Transcript::Duplex(Box::new(c))
+    }
+
+    fn next(&mut self, message: &[EF; 4]) -> EF {
+        match self {
+            Transcript::Stand(seed) => challenge(seed, message),
+            Transcript::Duplex(c) => {
+                let coefficients: Vec<F> = message
+                    .iter()
+                    .flat_map(|x| AbstractExtensionField::<F>::as_base_slice(x).to_vec())
+                    .collect();
+                c.observe_slice(&coefficients);
+                c.sample_ext_element()
+            }
+        }
+    }
+}
+
+/// How a layer's remaining rounds are finalized: on the host (`fix_and_sum_materialized_round`)
+/// or on the device (`materialized_rounds_on_device`, when at least `DEVICE_ROUNDS_MIN` remain).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rounds {
+    Host,
+    Device,
+}
+
+/// sumcheck.rs `DEVICE_ROUNDS_MIN`.
+const DEVICE_ROUNDS_MIN: usize = 3;
+/// sumcheck.rs `ROUND_CONSTANTS`.
+const ROUND_CONSTANTS: usize = 7;
+
 // ---- layers --------------------------------------------------------------------------------------
 
 /// The raw structs the Rust callers pass (`layer.rs`, `utils/src/jagged.rs`).
@@ -298,7 +365,9 @@ struct DenseRaw {
     height: u64,
 }
 
-/// `GkrRoundFinalize`: all null on host rounds (`GkrRoundFinalize::on_host`).
+/// `GkrRoundFinalize`: constants, state, coefficients, the challenger's sponge_state,
+/// input_buffer, buffer_sizes and output_buffer, counter; all null on host rounds
+/// (`GkrRoundFinalize::on_host`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Finalize([u64; 8]);
@@ -551,6 +620,26 @@ struct RoundStat {
     wall_ns: u64,
 }
 
+/// A round's challenge as the kernels take it (`Challenge::kernel_args`): a value, or (device
+/// rounds) the address of the challenge in device memory, which the kernel reads instead.
+#[derive(Clone, Copy)]
+struct Alpha {
+    value: EF,
+    dev: u64,
+}
+
+impl From<EF> for Alpha {
+    fn from(value: EF) -> Self {
+        Alpha { value, dev: 0 }
+    }
+}
+
+impl Alpha {
+    fn device(dev: u64) -> Self {
+        Alpha { value: EF::zero(), dev }
+    }
+}
+
 struct HostRounds<'s> {
     s: &'s Stream,
     grid: Grid,
@@ -563,7 +652,8 @@ struct HostRounds<'s> {
     point: Vec<EF>,
     eq_adjustment: EF,
     padding_adjustment: EF,
-    seed: u64,
+    fs: Transcript,
+    rounds: Rounds,
     messages: Vec<[EF; 4]>,
     challenges: Vec<EF>,
     stats: Vec<RoundStat>,
@@ -584,7 +674,15 @@ fn partial_lagrange(point: &[EF]) -> Vec<EF> {
 }
 
 impl<'s> HostRounds<'s> {
-    fn new(s: &'s Stream, grid: Grid, l: &HostLayer, point: &[EF], lambda: EF, seed: u64) -> Self {
+    fn new(
+        s: &'s Stream,
+        grid: Grid,
+        l: &HostLayer,
+        point: &[EF],
+        lambda: EF,
+        fs: Transcript,
+        rounds: Rounds,
+    ) -> Self {
         let iv = l.num_interaction_variables as usize;
         let (ip, rp) = point.split_at(iv);
         let eq_i = partial_lagrange(ip);
@@ -606,7 +704,8 @@ impl<'s> HostRounds<'s> {
             point: point.to_vec(),
             eq_adjustment: EF::one(),
             padding_adjustment: EF::one(),
-            seed,
+            fs,
+            rounds,
             messages: Vec::new(),
             challenges: Vec::new(),
             stats: Vec::new(),
@@ -636,7 +735,7 @@ impl<'s> HostRounds<'s> {
 
     /// `process_univariate_polynomial`: observe the message, sample the next challenge.
     fn process(&mut self, message: [EF; 4]) -> EF {
-        let alpha = challenge(&mut self.seed, &message);
+        let alpha = self.fs.next(&message);
         self.messages.push(message);
         self.challenges.push(alpha);
         alpha
@@ -670,30 +769,32 @@ impl<'s> HostRounds<'s> {
     }
 
     /// `DeviceMle::fix_last_variable_constant_padding(alpha, 0)` of one eq polynomial.
-    fn fold_eq(&self, eq: &Dev, len: usize, alpha: EF) -> (Dev, usize) {
+    /// With `alpha_dev` not null, at the challenge in device memory
+    /// (`fix_last_variable_constant_padding_at_device_challenge`).
+    fn fold_eq(&self, eq: &Dev, len: usize, alpha: Alpha) -> (Dev, usize) {
         let out_len = len.div_ceil(2);
         let out = Dev::alloc(out_len * 16, self.s);
-        let (input, output, pad, null, h, w) =
-            (eq.addr(), out.addr(), EF::zero(), 0u64, len as u64, 1u64);
+        let (input, output, pad, h, w) = (eq.addr(), out.addr(), EF::zero(), len as u64, 1u64);
+        let (value, dev) = (alpha.value, alpha.dev);
         launch(
             kernels::mle_fix_last_variable_koala_bear_ext_ext_constant_padding,
             (out_len.div_ceil(BLOCK), 1),
             BLOCK,
-            &[arg(&input), arg(&output), arg(&pad), arg(&alpha), arg(&null), arg(&h), arg(&w)],
+            &[arg(&input), arg(&output), arg(&pad), arg(&value), arg(&dev), arg(&h), arg(&w)],
             0,
             self.s,
         );
         (out, out_len)
     }
 
-    fn fold_eq_row(&mut self, alpha: EF) {
-        let (d, n) = self.fold_eq(&self.eq_row, self.eq_row_len, alpha);
+    fn fold_eq_row(&mut self, alpha: impl Into<Alpha>) {
+        let (d, n) = self.fold_eq(&self.eq_row, self.eq_row_len, alpha.into());
         self.eq_row = d;
         self.eq_row_len = n;
     }
 
-    fn fold_eq_interaction(&mut self, alpha: EF) {
-        let (d, n) = self.fold_eq(&self.eq_interaction, self.eq_interaction_len, alpha);
+    fn fold_eq_interaction(&mut self, alpha: impl Into<Alpha>) {
+        let (d, n) = self.fold_eq(&self.eq_interaction, self.eq_interaction_len, alpha.into());
         self.eq_interaction = d;
         self.eq_interaction_len = n;
     }
@@ -1002,15 +1103,31 @@ impl<'s> HostRounds<'s> {
     /// `fix_and_sum_materialized_round` with the challenge on the host: folds `alpha` and returns
     /// the next message.
     fn fix_and_sum(&mut self, alpha: EF, claim: EF) -> ([EF; 4], &'static str) {
-        let s = self.s;
         let last = self.point.pop().unwrap();
         let padding_adjustment = self.padding_adjustment * eq1(last, alpha);
-        let (null, lambda) = (0u64, self.lambda);
-        let fin = ON_HOST;
+        let (partials, grid, what) = self.fold_and_sum(alpha.into(), ON_HOST);
+        match what {
+            "last circuit layer" => {
+                self.eq_adjustment = padding_adjustment;
+                self.padding_adjustment = EF::one();
+            }
+            _ => self.padding_adjustment = padding_adjustment,
+        }
+        let evals = self.reduce(&partials, 3, grid);
+        (self.finalize(&evals, claim), what)
+    }
+
+    /// `fix_and_sum_materialized_round_partials`: the round's fold and per-block sums at `alpha`,
+    /// finalized on the device by `fin` unless it is `ON_HOST`. Returns the partials, the grid and
+    /// the kind of layer folded.
+    fn fold_and_sum(&mut self, alpha: Alpha, fin: Finalize) -> (Dev, usize, &'static str) {
+        let s = self.s;
+        let lambda = self.lambda;
+        let (alpha, alpha_dev) = (alpha.value, alpha.dev);
         let layer = std::mem::replace(&mut self.layer, Layer::Interactions(Dev::alloc(16, s), 0));
-        let (partials, grid, what) = match layer {
+        match layer {
             Layer::Interactions(guts, height) => {
-                self.fold_eq_interaction(alpha);
+                self.fold_eq_interaction(Alpha { value: alpha, dev: alpha_dev });
                 let output_height = height.div_ceil(2);
                 let out = Dev::alloc(4 * output_height * 16, s);
                 let grid = self
@@ -1034,7 +1151,7 @@ impl<'s> HostRounds<'s> {
                         arg(&g),
                         arg(&o),
                         arg(&alpha),
-                        arg(&null),
+                        arg(&alpha_dev),
                         arg(&h),
                         arg(&oh),
                         arg(&ei),
@@ -1046,13 +1163,12 @@ impl<'s> HostRounds<'s> {
                 );
                 drop(guts);
                 self.layer = Layer::Interactions(out, output_height);
-                self.padding_adjustment = padding_adjustment;
                 (partials, grid, "interactions layer")
             }
             Layer::Circuit(l, 1) => {
                 let height = l.height >> 1;
                 let out = Dev::alloc(4 * height * 16, s);
-                self.fold_eq_row(alpha);
+                self.fold_eq_row(Alpha { value: alpha, dev: alpha_dev });
                 let grid =
                     self.grid.pick(height.div_ceil(2), height.div_ceil(BLOCK).div_ceil(STRIDE));
                 let partials = Self::partials(3, grid, s);
@@ -1066,7 +1182,7 @@ impl<'s> HostRounds<'s> {
                         arg(&u),
                         arg(&dense),
                         arg(&alpha),
-                        arg(&null),
+                        arg(&alpha_dev),
                         arg(&o),
                         arg(&ei),
                         arg(&lambda),
@@ -1077,12 +1193,10 @@ impl<'s> HostRounds<'s> {
                 );
                 drop(l);
                 self.layer = Layer::Interactions(out, height);
-                self.eq_adjustment = padding_adjustment;
-                self.padding_adjustment = EF::one();
                 (partials, grid, "last circuit layer")
             }
             Layer::Circuit(l, rv) => {
-                self.fold_eq_row(alpha);
+                self.fold_eq_row(Alpha { value: alpha, dev: alpha_dev });
                 let height = l.height;
                 let out = DevLayer::output(next_heights(&l.heights), s, false);
                 let grid = self.grid.pick(height >> 1, height.div_ceil(BLOCK).div_ceil(STRIDE));
@@ -1103,7 +1217,7 @@ impl<'s> HostRounds<'s> {
                         arg(&raw),
                         arg(&outraw),
                         arg(&alpha),
-                        arg(&null),
+                        arg(&alpha_dev),
                         arg(&er),
                         arg(&ei),
                         arg(&lambda),
@@ -1114,19 +1228,22 @@ impl<'s> HostRounds<'s> {
                 );
                 drop(l);
                 self.layer = Layer::Circuit(out, rv - 1);
-                self.padding_adjustment = padding_adjustment;
                 (partials, grid, "circuit layer")
             }
             Layer::First(..) => unreachable!(),
-        };
-        let evals = self.reduce(&partials, 3, grid);
-        (self.finalize(&evals, claim), what)
+        }
     }
 
     /// `fix_last_variable_materialized_round` on the interactions layer, then
     /// `get_component_poly_evals` (one readback).
     fn last_fix(&mut self, alpha: EF) -> [EF; 4] {
+        self.last_fold(alpha.into()).download(4, EF::zero()).try_into().unwrap()
+    }
+
+    /// `fix_last_variable_materialized_round` on the interactions layer: the `[4, 1]` evaluations.
+    fn last_fold(&mut self, alpha: Alpha) -> Dev {
         let s = self.s;
+        let (alpha, alpha_dev) = (alpha.value, alpha.dev);
         self.point.pop().unwrap();
         let Layer::Interactions(guts, height) = &self.layer else {
             panic!("the last fix is on an interactions layer (at least two interactions)")
@@ -1135,18 +1252,131 @@ impl<'s> HostRounds<'s> {
         let output_height = height.div_ceil(2);
         let out = Dev::alloc(4 * output_height * 16, s);
         let grid = self.grid.pick(output_height, height.div_ceil(BLOCK * STRIDE));
-        let (g, o, null, h, oh) =
-            (guts.addr(), out.addr(), 0u64, height as u64, output_height as u64);
+        let (g, o, h, oh) = (guts.addr(), out.addr(), height as u64, output_height as u64);
         launch(
             kernels::logup_gkr_fix_last_variable_interactions_layer,
             (grid, 1),
             BLOCK,
-            &[arg(&g), arg(&o), arg(&alpha), arg(&null), arg(&h), arg(&oh)],
+            &[arg(&g), arg(&o), arg(&alpha), arg(&alpha_dev), arg(&h), arg(&oh)],
             0,
             s,
         );
         assert_eq!(output_height, 1);
-        out.download(4, EF::zero()).try_into().unwrap()
+        out
+    }
+
+    /// `materialized_rounds_on_device`: the last `rounds` rounds and the last fix with the
+    /// challenges sampled on the device by the fix-and-sum kernels' finalize (one readback of the
+    /// whole buffer at the end), then the host replays the messages through its own challenger
+    /// and checks that it samples the device's challenges. Returns the component evaluations.
+    fn device_rounds(&mut self, rounds: usize) -> [EF; 4] {
+        let s = self.s;
+        let Transcript::Duplex(duplex) = &self.fs else {
+            panic!("device rounds continue the duplex challenger")
+        };
+        let alpha = *self.challenges.last().unwrap();
+        let round_claim = self.last_claim();
+        let layout = DeviceRoundsLayout { rounds };
+
+        // The round constants, from the point and the layer's shape as the rounds change them.
+        let half = EF::two().inverse();
+        let mut constants = Vec::with_capacity(rounds * ROUND_CONSTANTS);
+        let mut remaining_point = self.point.clone();
+        let mut circuit_row_variables = match &self.layer {
+            Layer::Circuit(_, rv) => Some(*rv),
+            Layer::Interactions(..) => None,
+            Layer::First(..) => unreachable!("the first layer's rounds are the first rounds"),
+        };
+        for _ in 0..rounds {
+            let removed = remaining_point.pop().unwrap();
+            let last = *remaining_point.last().unwrap();
+            let transition = circuit_row_variables == Some(1);
+            circuit_row_variables = circuit_row_variables.filter(|&k| k > 1).map(|k| k - 1);
+            let root = (EF::one() - last) / (EF::one() - last.double());
+            constants.extend([
+                removed,
+                last,
+                if transition { EF::one() } else { EF::zero() },
+                root,
+                (-root).inverse(),
+                (EF::one() - root).inverse(),
+                (half - root).inverse(),
+            ]);
+        }
+
+        // The buffer: the challenger, the counter (0), the state and the first challenge, the
+        // other challenges and the messages (zero), the constants, the evaluations (zero).
+        let mut words = vec![0u32; layout.words()];
+        let width = DeviceRoundsLayout::CHALLENGER_WIDTH;
+        words[..width].copy_from_slice(field_words(&duplex.sponge_state));
+        words[width..width + duplex.input_buffer.len()]
+            .copy_from_slice(field_words(&duplex.input_buffer));
+        words[2 * width..2 * width + duplex.output_buffer.len()]
+            .copy_from_slice(field_words(&duplex.output_buffer));
+        for (i, size) in
+            [duplex.input_buffer.len(), duplex.output_buffer.len()].into_iter().enumerate()
+        {
+            words[3 * width + 2 * i] = size as u32;
+            words[3 * width + 2 * i + 1] = (size as u64 >> 32) as u32;
+        }
+        let ext_words = |index: usize| DeviceRoundsLayout::EXT_START + 4 * index;
+        let start = [round_claim, self.padding_adjustment, self.eq_adjustment];
+        words[ext_words(layout.state())..ext_words(layout.state() + 3)]
+            .copy_from_slice(field_words(&start));
+        words[ext_words(layout.alphas())..ext_words(layout.alphas() + 1)]
+            .copy_from_slice(field_words(&[alpha]));
+        words[ext_words(layout.constants())..ext_words(layout.evaluations())]
+            .copy_from_slice(field_words(&constants));
+        let buffer = Dev::upload(&words, s);
+        let base = buffer.addr();
+        let ext = |index: usize| base + 4 * ext_words(index) as u64;
+
+        for round in 0..rounds {
+            self.point.pop().unwrap();
+            let fin = Finalize([
+                ext(layout.constants() + round * ROUND_CONSTANTS),
+                ext(layout.state()),
+                ext(layout.messages() + 4 * round),
+                base,
+                base + 4 * width as u64,
+                base + 4 * 3 * width as u64,
+                base + 4 * 2 * width as u64,
+                base + 4 * DeviceRoundsLayout::COUNTER as u64,
+            ]);
+            // The partials go when the kernel is done (stream ordered).
+            let (_partials, _grid, _what) =
+                self.fold_and_sum(Alpha::device(ext(layout.alphas() + round)), fin);
+        }
+        let evaluations = self.last_fold(Alpha::device(ext(layout.alphas() + rounds)));
+        // SAFETY: both ranges hold 64 bytes of device memory; stream ordered.
+        ok(unsafe {
+            cuda_mem_copy_device_to_device_async(
+                (ext(layout.evaluations())) as *mut c_void,
+                evaluations.ptr,
+                64,
+                s.0,
+            )
+        });
+        let host = buffer.download(layout.words(), 0u32);
+        drop(evaluations);
+
+        for round in 0..rounds {
+            let message: [EF; 4] =
+                std::array::from_fn(|k| ext_at(&host, layout.messages() + 4 * round + k));
+            assert_eq!(
+                message[0] + eval(&message, EF::one()),
+                self.last_claim(),
+                "the device's round {round} message does not sum to its claim"
+            );
+            let alpha = self.process(message);
+            assert_eq!(
+                alpha,
+                ext_at(&host, layout.alphas() + round + 1),
+                "the device challenger diverged from the host's in round {round}"
+            );
+        }
+        assert_eq!(host[DeviceRoundsLayout::COUNTER], 0, "the finalize resets its counter");
+        std::array::from_fn(|k| ext_at(&host, layout.evaluations() + k))
     }
 
     /// The whole sumcheck: messages, challenges, component evaluations.
@@ -1154,21 +1384,83 @@ impl<'s> HostRounds<'s> {
         sp1_gpu_sys::metal_profile_stage("logup_gkr_sumcheck");
         let num_variables = self.point.len();
         let done = self.first_rounds(claim);
-        for _ in done..num_variables {
+        let remaining = num_variables - done;
+        // `remaining_rounds`: on the device when asked for and worth it.
+        let evals = if self.rounds == Rounds::Device && remaining >= DEVICE_ROUNDS_MIN {
+            self.start_round();
+            let evals = self.device_rounds(remaining);
+            self.end_round("device rounds and openings");
+            evals
+        } else {
+            for _ in done..num_variables {
+                self.start_round();
+                let alpha = *self.challenges.last().unwrap();
+                let round_claim = self.last_claim();
+                let (message, what) = self.fix_and_sum(alpha, round_claim);
+                self.process(message);
+                self.end_round(what);
+            }
             self.start_round();
             let alpha = *self.challenges.last().unwrap();
-            let round_claim = self.last_claim();
-            let (message, what) = self.fix_and_sum(alpha, round_claim);
-            self.process(message);
-            self.end_round(what);
-        }
-        self.start_round();
-        let alpha = *self.challenges.last().unwrap();
-        let evals = self.last_fix(alpha);
-        self.end_round("last fix and openings");
+            let evals = self.last_fix(alpha);
+            self.end_round("last fix and openings");
+            evals
+        };
         self.s.sync();
         Proof { messages: self.messages, challenges: self.challenges, evals, stats: self.stats }
     }
+}
+
+/// sumcheck.rs `DeviceRoundsLayout`: one buffer of u32 words, read back whole at the end: the
+/// challenger (sponge, input and output buffers, then the two buffer lengths as u64s), the
+/// finalize's counter (word 56), then from word 64 extension elements: the state (claim, padding
+/// adjustment, eq adjustment), the challenges, the messages, the round constants, the evaluations.
+struct DeviceRoundsLayout {
+    rounds: usize,
+}
+
+impl DeviceRoundsLayout {
+    const CHALLENGER_WIDTH: usize = 16;
+    const COUNTER: usize = 56;
+    const EXT_START: usize = 64;
+
+    fn state(&self) -> usize {
+        0
+    }
+    fn alphas(&self) -> usize {
+        3
+    }
+    fn messages(&self) -> usize {
+        self.alphas() + self.rounds + 1
+    }
+    fn constants(&self) -> usize {
+        self.messages() + 4 * self.rounds
+    }
+    fn evaluations(&self) -> usize {
+        self.constants() + ROUND_CONSTANTS * self.rounds
+    }
+    fn words(&self) -> usize {
+        Self::EXT_START + 4 * (self.evaluations() + 4)
+    }
+}
+
+/// The Montgomery words of KoalaBear elements or extension elements (sumcheck.rs `field_words`).
+fn field_words<T: Copy>(values: &[T]) -> &[u32] {
+    const { assert!(std::mem::size_of::<F>() == 4 && std::mem::size_of::<EF>() == 16) };
+    assert_eq!(std::mem::size_of::<T>() % 4, 0);
+    // SAFETY: T is F or EF (sizes checked), made of u32s in memory, and u32 needs less alignment.
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), std::mem::size_of_val(values) / 4)
+    }
+}
+
+/// The extension element at extension index `index` of the words read back.
+fn ext_at(words: &[u32], index: usize) -> EF {
+    let at = DeviceRoundsLayout::EXT_START + 4 * index;
+    EF::from_base_fn(|i| {
+        // SAFETY: F is a repr(transparent) u32 holding the Montgomery form the device wrote.
+        unsafe { std::mem::transmute::<u32, F>(words[at + i]) }
+    })
 }
 
 struct Proof {
@@ -1180,10 +1472,10 @@ struct Proof {
 
 // ---- the oracle: the same sumcheck on the padded dense polynomials -------------------------------
 
-fn dense_sumcheck(l: &HostLayer, point: &[EF], lambda: EF, claim: EF, seed: u64) -> Proof {
+fn dense_sumcheck(l: &HostLayer, point: &[EF], lambda: EF, claim: EF, fs: Transcript) -> Proof {
     let [mut n0, mut n1, mut d0, mut d1] = l.dense();
     let mut eq = partial_lagrange(point);
-    let mut seed = seed;
+    let mut fs = fs;
     let mut messages = Vec::new();
     let mut challenges = Vec::new();
     let mut claim = claim;
@@ -1199,7 +1491,7 @@ fn dense_sumcheck(l: &HostLayer, point: &[EF], lambda: EF, claim: EF, seed: u64)
         }
         let message = interpolate(nodes, g);
         assert_eq!(message[0] + eval(&message, EF::one()), claim, "the oracle's own round check");
-        let alpha = challenge(&mut seed, &message);
+        let alpha = fs.next(&message);
         claim = eval(&message, alpha);
         messages.push(message);
         challenges.push(alpha);
@@ -1225,15 +1517,29 @@ fn claim_of(l: &HostLayer, point: &[EF], lambda: EF) -> EF {
 /// opening, and the final claim (`partially_verify_sumcheck_proof` plus the opening check of
 /// `bench_materialized_sumcheck`).
 fn check_sumcheck(l: &HostLayer, grid: Grid, seed: u64) -> Proof {
+    check_sumcheck_with(l, grid, seed, Transcript::Stand(seed), Rounds::Host)
+}
+
+/// [`check_sumcheck`] with the given challenger and round mode.
+fn check_sumcheck_with(
+    l: &HostLayer,
+    grid: Grid,
+    seed: u64,
+    fs: Transcript,
+    rounds: Rounds,
+) -> Proof {
     let mut rng = Rng(seed);
     let num_variables = (l.num_row_variables + l.num_interaction_variables) as usize;
     let point: Vec<EF> = (0..num_variables).map(|_| rng.ext()).collect();
     let lambda = rng.ext();
     let claim = claim_of(l, &point, lambda);
     let s = Stream::new();
-    let got = HostRounds::new(&s, grid, l, &point, lambda, seed).run(claim);
-    let want = dense_sumcheck(l, &point, lambda, claim, seed);
-    let case = format!("heights {:?} rv {} grid {grid:?}", l.heights, l.num_row_variables);
+    let got = HostRounds::new(&s, grid, l, &point, lambda, fs.clone(), rounds).run(claim);
+    let want = dense_sumcheck(l, &point, lambda, claim, fs);
+    let case = format!(
+        "heights {:?} rv {} grid {grid:?} rounds {rounds:?}",
+        l.heights, l.num_row_variables
+    );
     assert_eq!(got.messages.len(), num_variables, "{case}: rounds");
     for (r, (g, w)) in got.messages.iter().zip(&want.messages).enumerate() {
         assert_eq!(g, w, "{case}: first different message at round {r}");
@@ -1511,7 +1817,7 @@ fn child_readbacks_per_round() {
     }
 }
 
-// ---- device rounds are refused --------------------------------------------------------------------
+// ---- child processes ---------------------------------------------------------------------------------
 
 fn is_child() -> bool {
     std::env::var("I2B_CHILD").is_ok_and(|v| v == "1")
@@ -1528,21 +1834,53 @@ fn run_child(name: &str) -> (bool, String) {
     (out.status.success(), text)
 }
 
-/// `logup_gkr_device_rounds()` is 0 on Metal; a fix-and-sum launch that asks for a device round
-/// anyway (a non-null `GkrRoundFinalize::counter`) fails the request with the kernel's name instead
-/// of returning an unfinalized round (positive control; the null-counter launches of the other
-/// tests are the negative one). In a child process: the fault is a sticky device error.
+/// `logup_gkr_device_rounds()` is 0 by default on Metal (host rounds) and 1 with
+/// `SP1_METAL_GKR_DEVICE_ROUNDS=1` (I2c's opt-in), read once per process: in child processes.
 #[test]
-fn device_round_requests_fail_loudly() {
+fn device_rounds_entry_point_is_opt_in() {
+    for (value, want) in [(None, "0"), (Some("0"), "0"), (Some("true"), "0"), (Some("1"), "1")] {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "child_entry_point", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("I2B_CHILD", "1");
+        match value {
+            Some(v) => cmd.env(sp1_gpu_sys::metal::entry::LOGUP_GKR_DEVICE_ROUNDS_ENV, v),
+            None => cmd.env_remove(sp1_gpu_sys::metal::entry::LOGUP_GKR_DEVICE_ROUNDS_ENV),
+        };
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(
+            text.contains(&format!("I2c logup_gkr_device_rounds = {want}")),
+            "{value:?}: {text}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "child process of device_rounds_entry_point_is_opt_in"]
+fn child_entry_point() {
+    assert!(is_child());
     // SAFETY: takes nothing.
-    assert_eq!(unsafe { kernels::logup_gkr_device_rounds() }, 0);
-    let (okay, out) = run_child("child_device_round_request");
+    let v = unsafe { kernels::logup_gkr_device_rounds() };
+    // SAFETY: takes nothing; the value is read once per process.
+    assert_eq!(unsafe { kernels::logup_gkr_device_rounds() }, v);
+    println!("I2c logup_gkr_device_rounds = {v}");
+}
+
+/// A fix-and-sum launch asked to finalize its round on the device (a non-null
+/// `GkrRoundFinalize::counter`) without a device challenge (`alphaDev` null, which the prover
+/// never sends) fails the request with the kernel's name and FAULT_TRAP instead of writing
+/// through a null pointer (positive control of the fault path). In a child process: the fault is
+/// a sticky device error.
+#[test]
+fn device_round_without_a_device_challenge_traps() {
+    let (okay, out) = run_child("child_device_round_without_challenge");
     assert!(okay, "child failed:\n{out}");
 }
 
 #[test]
-#[ignore = "child process of device_round_requests_fail_loudly"]
-fn child_device_round_request() {
+#[ignore = "child process of device_round_without_a_device_challenge_traps"]
+fn child_device_round_without_challenge() {
     assert!(is_child());
     let s = Stream::new();
     let input: Vec<EF> = (0..16).map(EF::from_canonical_u32).collect();
@@ -1595,10 +1933,257 @@ fn child_device_round_request() {
         message_of(launched)
     }
     .expect("the request must fail");
-    assert!(e.contains("logup_gkr_fix_and_sum_interactions_layer") && e.contains("0x100"), "{e}");
+    println!("I2c trap: {e}");
+    assert!(e.contains("logup_gkr_fix_and_sum_interactions_layer"), "{e}");
+    assert!(e.contains("0x2") && !e.contains("0x100"), "{e}");
     sp1_gpu_sys::metal::stream::clear_device_error();
     std::mem::forget(s);
     std::mem::forget((din, dout, deq, counter, partials));
+}
+
+// ---- device rounds (I2c) ----------------------------------------------------------------------------
+
+/// Runs the sumcheck with the duplex challenger on host rounds and on device rounds; both must
+/// equal the dense oracle (checked by `check_sumcheck_with`) and each other, message for message.
+/// Returns whether the device path was taken (at least `DEVICE_ROUNDS_MIN` remaining rounds).
+fn check_device_rounds(l: &HostLayer, grid: Grid, seed: u64) -> bool {
+    let host = check_sumcheck_with(l, grid, seed, Transcript::duplex(seed), Rounds::Host);
+    let device = check_sumcheck_with(l, grid, seed, Transcript::duplex(seed), Rounds::Device);
+    let case = format!("heights {:?} rv {} grid {grid:?}", l.heights, l.num_row_variables);
+    assert_eq!(device.messages, host.messages, "{case}: messages");
+    assert_eq!(device.challenges, host.challenges, "{case}: challenges");
+    assert_eq!(device.evals, host.evals, "{case}: evaluations");
+    // (The readback count of the device rounds is checked in a child process,
+    // `readbacks_per_device_round`: the counters are process-wide.)
+    device.stats.iter().any(|r| r.what == "device rounds and openings")
+}
+
+const DEVICE_GRIDS: [Grid; 5] =
+    [Grid::Production, Grid::Fixed(1), Grid::Fixed(2), Grid::Fixed(3), Grid::Fixed(512)];
+
+#[test]
+fn device_rounds_circuit_layers_match_host_rounds() {
+    let mut on_device = 0;
+    for (i, &(heights, rv)) in SHAPES.iter().enumerate() {
+        let mut rng = Rng(1100 + i as u64);
+        let l = HostLayer::random_circuit(&mut rng, heights, rv);
+        for grid in DEVICE_GRIDS {
+            on_device += usize::from(check_device_rounds(&l, grid, 1107 + i as u64));
+        }
+    }
+    // Every shape but [2, 2] (3 variables, 2 remaining rounds) and [4, 2] runs on the device.
+    assert!(on_device >= 5 * DEVICE_GRIDS.len(), "{on_device}");
+}
+
+#[test]
+fn device_rounds_first_layers_match_host_rounds() {
+    let mut on_device = 0;
+    for (i, &(heights, rv)) in SHAPES.iter().enumerate() {
+        let mut rng = Rng(1200 + i as u64);
+        let l = HostLayer::random_first(&mut rng, heights, rv);
+        for grid in DEVICE_GRIDS {
+            on_device += usize::from(check_device_rounds(&l, grid, 1217 + i as u64));
+        }
+    }
+    assert!(on_device >= 5 * DEVICE_GRIDS.len(), "{on_device}");
+}
+
+/// Circuit layers of one row variable: the first device round is the transition into the
+/// interactions layer (`consts[2]` = 1: eq adjustment = padding, padding = 1).
+#[test]
+fn device_rounds_one_row_variable_transition_matches_host_rounds() {
+    for (i, ncols) in [5usize, 8, 33, 64].into_iter().enumerate() {
+        let mut rng = Rng(1300 + i as u64);
+        let heights = vec![2u32; ncols];
+        let mut l = HostLayer::random_circuit(&mut rng, &heights, None);
+        l.num_row_variables = 1;
+        let h = l.height();
+        for c in 0..ncols {
+            for e in [4 * c + 2, 4 * c + 3] {
+                l.layer[e] = EF::zero();
+                l.layer[2 * h + e] = EF::zero();
+                l.layer[4 * h + e] = EF::one();
+                l.layer[6 * h + e] = EF::one();
+            }
+        }
+        for grid in DEVICE_GRIDS {
+            assert!(check_device_rounds(&l, grid, 1361 + i as u64), "ncols {ncols}");
+        }
+    }
+}
+
+/// The 138,542-pair layer (18 + 3 variables): 512-threadgroup launches in the first device
+/// rounds.
+#[test]
+fn device_rounds_large_layer_matches_host_rounds() {
+    let mut rng = Rng(1400);
+    let l = HostLayer::random_circuit(&mut rng, &[65538, 3000, 30002, 2, 40000], None);
+    assert!(check_device_rounds(&l, Grid::Production, 1431));
+    let f = HostLayer::random_first(&mut rng, &[65538, 3000, 30002, 2, 40000], None);
+    assert!(check_device_rounds(&f, Grid::Production, 1432));
+}
+
+/// G-DET within the process: 20 device-round sumchecks of one layer are identical (and equal
+/// the host rounds and the oracle each time); `SP1_I2C_DET_REPEATS` raises the count for the
+/// stress run of the note.
+#[test]
+fn device_rounds_are_identical_across_runs() {
+    let repeats: usize =
+        std::env::var("SP1_I2C_DET_REPEATS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let mut rng = Rng(1500);
+    let l = HostLayer::random_circuit(&mut rng, &[258, 1026, 256, 64, 1024, 256, 66], None);
+    let mut rng = Rng(1501);
+    let point: Vec<EF> = (0..(l.num_row_variables + l.num_interaction_variables) as usize)
+        .map(|_| rng.ext())
+        .collect();
+    let lambda = rng.ext();
+    let claim = claim_of(&l, &point, lambda);
+    let want = dense_sumcheck(&l, &point, lambda, claim, Transcript::duplex(1501));
+    let s = Stream::new();
+    for run in 0..repeats {
+        for grid in [Grid::Production, Grid::Fixed(512)] {
+            let got = HostRounds::new(
+                &s,
+                grid,
+                &l,
+                &point,
+                lambda,
+                Transcript::duplex(1501),
+                Rounds::Device,
+            )
+            .run(claim);
+            assert_eq!(got.messages, want.messages, "run {run} {grid:?}");
+            assert_eq!(got.challenges, want.challenges, "run {run} {grid:?}");
+            assert_eq!(got.evals, want.evals, "run {run} {grid:?}");
+        }
+    }
+}
+
+/// E-W1b-4 for the device rounds: a layer's device rounds and openings read back once and wait
+/// once, where host rounds read back once per round. In a child process (the counters are
+/// process-wide); the table goes to stdout for the note.
+#[test]
+fn readbacks_per_device_round() {
+    let (okay, out) = run_child("child_readbacks_per_device_round");
+    println!("{out}");
+    assert!(okay, "child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of readbacks_per_device_round"]
+fn child_readbacks_per_device_round() {
+    assert!(is_child());
+    for (name, heights, first) in [
+        ("circuit layer, lookahead", &[92u32, 100, 278, 220, 82, 82][..], false),
+        ("first layer, lookahead", &[92, 100, 278, 220, 82, 82][..], true),
+        ("circuit layer, no lookahead", &[4, 6, 2][..], false),
+        ("large circuit layer", &[65538, 3000, 30002, 2, 40000][..], false),
+    ] {
+        let mut rng = Rng(1700);
+        let l = if first {
+            HostLayer::random_first(&mut rng, heights, None)
+        } else {
+            HostLayer::random_circuit(&mut rng, heights, None)
+        };
+        for rounds in [Rounds::Host, Rounds::Device] {
+            let proof =
+                check_sumcheck_with(&l, Grid::Production, 1751, Transcript::duplex(1751), rounds);
+            let readbacks: u64 = proof.stats.iter().map(|r| r.readbacks).sum();
+            let waits: u64 = proof.stats.iter().map(|r| r.host_waits - r.debug_waits).sum();
+            println!(
+                "I2c readbacks {name} {rounds:?}: {} rounds, {readbacks} readbacks, {waits} host waits",
+                proof.messages.len()
+            );
+            if rounds == Rounds::Device {
+                let r = proof.stats.last().unwrap();
+                assert_eq!(r.what, "device rounds and openings", "{name}");
+                println!(
+                    "I2c device block {name}: readbacks {} host_waits {} launches {} counted wait \
+                     {:.1} us wall {:.1} us",
+                    r.readbacks,
+                    r.host_waits - r.debug_waits,
+                    r.launches,
+                    r.wait_ns as f64 / 1e3,
+                    r.wall_ns as f64 / 1e3
+                );
+                assert_eq!(r.readbacks, 1, "{name}: {r:?}");
+                assert!(r.host_waits - r.debug_waits <= 1, "{name}: {r:?}");
+            }
+        }
+    }
+}
+
+/// The measured win (for the note; `--ignored`, in its own process, nothing else on the GPU):
+/// whole sumchecks of circuit layers of 2^8 .. 2^20 pairs, host rounds and device rounds
+/// interleaved, median wall time and the host waits and readbacks of each.
+#[test]
+#[ignore = "measurement for the item note"]
+fn device_rounds_win() {
+    let reps: usize =
+        std::env::var("SP1_I2C_WIN_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+    let s = Stream::new();
+    for log_pairs in [8u32, 12, 16, 18, 20] {
+        // Eight columns of 2^log_pairs / 8 pairs each (3 interaction variables).
+        let heights = vec![1u32 << (log_pairs - 3); 8];
+        let mut rng = Rng(1600 + u64::from(log_pairs));
+        let l = HostLayer::random_circuit(&mut rng, &heights, None);
+        let point: Vec<EF> = (0..(l.num_row_variables + l.num_interaction_variables) as usize)
+            .map(|_| rng.ext())
+            .collect();
+        let lambda = rng.ext();
+        let claim = rng.ext();
+        // `SP1_I2C_WIN_MODES=host` times host rounds only (the A/B of the kernels' host-round
+        // cost against a build without the device finalize).
+        let host_only = std::env::var("SP1_I2C_WIN_MODES").is_ok_and(|v| v == "host");
+        let mut results: Vec<(Rounds, Vec<f64>, u64, u64)> = Vec::new();
+        for mode in [Rounds::Host, Rounds::Device] {
+            if mode == Rounds::Device && host_only {
+                continue;
+            }
+            results.push((mode, Vec::new(), 0, 0));
+        }
+        let mut reference: Option<Vec<[EF; 4]>> = None;
+        for rep in 0..reps + 1 {
+            for (mode, times, waits, readbacks) in results.iter_mut() {
+                let t = Instant::now();
+                let proof = HostRounds::new(
+                    &s,
+                    Grid::Production,
+                    &l,
+                    &point,
+                    lambda,
+                    Transcript::duplex(7),
+                    *mode,
+                )
+                .run(claim);
+                let wall = t.elapsed().as_secs_f64() * 1e3;
+                // The claim is random, so the messages are not a valid proof; both modes must
+                // still produce the same ones.
+                match &reference {
+                    None => reference = Some(proof.messages.clone()),
+                    Some(r) => assert_eq!(&proof.messages, r, "{mode:?}"),
+                }
+                if rep == 0 {
+                    continue; // warm-up (pipelines, allocator)
+                }
+                times.push(wall);
+                *waits = proof.stats.iter().map(|r| r.host_waits - r.debug_waits).sum();
+                *readbacks = proof.stats.iter().map(|r| r.readbacks).sum();
+            }
+        }
+        for (mode, times, waits, readbacks) in results.iter_mut() {
+            times.sort_by(f64::total_cmp);
+            println!(
+                "I2c win 2^{log_pairs} pairs ({} rounds): {mode:?} median {:.3} ms (min {:.3}, \
+                 max {:.3}, n {}) host_waits {waits} readbacks {readbacks}",
+                point.len(),
+                times[times.len() / 2],
+                times[0],
+                times[times.len() - 1],
+                times.len()
+            );
+        }
+    }
 }
 
 // ---- G-MEM -----------------------------------------------------------------------------------------

@@ -990,7 +990,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::Bytes { size: 32, align: 8, ptrs: false }, ArgKind::Bytes { size: 32, align: 8, ptrs: false }, ArgKind::Ext, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ext, ArgKind::Bytes { size: 64, align: 8, ptrs: true }],
         max_tg: 1024,
-        static_tg_bytes: 0,
+        static_tg_bytes: 224,
         simd32: true,
     },
     KernelDesc {
@@ -1010,7 +1010,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ext, ArgKind::Ptr, ArgKind::U64, ArgKind::U64, ArgKind::Ptr, ArgKind::Ext, ArgKind::Bytes { size: 64, align: 8, ptrs: true }],
         max_tg: 1024,
-        static_tg_bytes: 0,
+        static_tg_bytes: 224,
         simd32: true,
     },
     KernelDesc {
@@ -1020,7 +1020,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::Bytes { size: 16, align: 8, ptrs: false }, ArgKind::Ext, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ext, ArgKind::Bytes { size: 64, align: 8, ptrs: true }],
         max_tg: 1024,
-        static_tg_bytes: 0,
+        static_tg_bytes: 224,
         simd32: true,
     },
     KernelDesc {
