@@ -52,7 +52,7 @@ fn memory_line(label: &str, phase: &str) {
     let (cur_mib, peak_mib) = sp1_gpu_cudart::vram_snapshot_mib();
     let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
     let (fp, fp_max) = phys_footprint();
-    println!(
+    eprintln!(
         "G-MEM {label} {phase}: cudart live {cur_mib} MiB (phase peak {peak_mib} MiB), budget - \
          free {:.2} GiB, phys_footprint {:.2} GiB (lifetime max {:.2} GiB)",
         gib((total - free) as u64),

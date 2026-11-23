@@ -2260,7 +2260,7 @@ async fn commit_metal(
             out.push(CommitRun {
                 vk,
                 public_values,
-                main_commitment: main_commitment.into(),
+                main_commitment,
                 chips,
                 setup_secs,
                 commit_secs,
