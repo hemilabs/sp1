@@ -126,11 +126,12 @@ impl fmt::Display for AllocError {
             Self::OverBudget { bytes, in_use, limit } => write!(
                 f,
                 "a {:.3} GiB allocation does not fit in the Metal working-set budget: \
-                 {:.3} GiB in use of {:.3} GiB ({} or recommendedMaxWorkingSetSize)",
+                 {:.3} GiB in use of {:.3} GiB ({}, {} or recommendedMaxWorkingSetSize)",
                 *bytes as f64 / GIB,
                 *in_use as f64 / GIB,
                 *limit as f64 / GIB,
-                budget::MAX_WORKING_SET_ENV
+                budget::MAX_WORKING_SET_ENV,
+                budget::MAX_WORKING_SET_ALIAS_ENV
             ),
             Self::OutOfMemory { bytes } => {
                 write!(f, "Metal could not allocate a {bytes}-byte buffer, with the cache released")
