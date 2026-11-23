@@ -195,6 +195,10 @@ pub fn generate_gkr_circuit<'a, A: MachineAir<Felt>>(
     backend: TaskScope,
 ) -> (DeviceLogUpGkrOutput<Ext>, LogUpCudaCircuit<'a, TaskScope>) {
     let CudaLogUpGkrOptions { recompute_first_layer, num_row_variables } = options;
+    // The SP1_METAL_PROFILE stage of the circuit generation (E-W1b-6; I2a). The sumcheck rounds
+    // that follow name their own stage (I2b).
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage("logup_gkr_circuit");
     // The first-layer kernel indexes `partial_lagrange(beta_seed)` by value position without
     // bounds checks, so a seed too short for the widest interaction reads past the buffer.
     let max_interaction_arity = chips
