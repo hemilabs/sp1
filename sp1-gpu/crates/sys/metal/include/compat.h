@@ -237,10 +237,10 @@ SP1_FN void check_shufflable() {
         }                                                                                         \
         return out.value;                                                                         \
     }
-SP1_DEFINE_WORD_SHUFFLE(shuffle, metal::simd_shuffle)
-SP1_DEFINE_WORD_SHUFFLE(shuffle_down, metal::simd_shuffle_down)
-SP1_DEFINE_WORD_SHUFFLE(shuffle_up, metal::simd_shuffle_up)
-SP1_DEFINE_WORD_SHUFFLE(shuffle_xor, metal::simd_shuffle_xor)
+SP1_DEFINE_WORD_SHUFFLE(shuffle, metal::simd_shuffle)  // @sp1-loop: unrolled word copy, no call
+SP1_DEFINE_WORD_SHUFFLE(shuffle_down, metal::simd_shuffle_down)  // @sp1-loop: unrolled word copy, no call
+SP1_DEFINE_WORD_SHUFFLE(shuffle_up, metal::simd_shuffle_up)  // @sp1-loop: unrolled word copy, no call
+SP1_DEFINE_WORD_SHUFFLE(shuffle_xor, metal::simd_shuffle_xor)  // @sp1-loop: unrolled word copy, no call
 #undef SP1_DEFINE_WORD_SHUFFLE
 
 // Shuffles within segments of `width` lanes (a power of two up to 32), with CUDA's rules
@@ -377,10 +377,10 @@ SP1_FN uint __activemask() {
         return atomicCAS(reinterpret_cast<AS AT*>(p), cmp, val);                                  \
     }
 
-SP1_DEFINE_ATOMICS(device, uint, metal::atomic_uint)
-SP1_DEFINE_ATOMICS(device, int, metal::atomic_int)
-SP1_DEFINE_ATOMICS(threadgroup, uint, metal::atomic_uint)
-SP1_DEFINE_ATOMICS(threadgroup, int, metal::atomic_int)
+SP1_DEFINE_ATOMICS(device, uint, metal::atomic_uint)  // @sp1-loop: CAS retry on scalars
+SP1_DEFINE_ATOMICS(device, int, metal::atomic_int)  // @sp1-loop: CAS retry on scalars
+SP1_DEFINE_ATOMICS(threadgroup, uint, metal::atomic_uint)  // @sp1-loop: CAS retry on scalars
+SP1_DEFINE_ATOMICS(threadgroup, int, metal::atomic_int)  // @sp1-loop: CAS retry on scalars
 #undef SP1_DEFINE_ATOMICS
 #undef SP1_DEFINE_ATOMIC_RMW
 
@@ -626,6 +626,7 @@ struct plus {
 /// differ in the last bits from CUDA.
 template <uint Size, typename T, typename Op>
 SP1_FN T reduce(thread const thread_block_tile<Size>& group, T val, Op op) {
+    // @sp1-loop: unrolled butterfly on one by-value T, no private array
     _Pragma("unroll") for (uint offset = Size / 2; offset > 0; offset /= 2) {
         val = op(val, group.shfl_xor(val, offset));
     }

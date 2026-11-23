@@ -7933,6 +7933,7 @@ dependencies = [
  "slop-dft",
  "slop-koala-bear 6.8.1",
  "slop-matrix",
+ "slop-symmetric 6.8.1",
  "sp1-core-executor",
  "sp1-core-machine",
  "sp1-hypercube",
