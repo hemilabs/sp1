@@ -161,9 +161,10 @@ struct bn254_t {
     }
 
     // A canonical integer x (< 2^256, reduced mod r) to Montgomery form.
+    // (Written as one product, not `x.to_montgomery(); return x;`: with the compiler-inlining G-IR
+    // variants the by-value parameter written through a call is ir_scan tier S, R17b; X2.)
     static SP1_FIELD_INLINE bn254_t from_canonical_limbs(bn254_t x) {
-        x.to_montgomery();
-        return x;
+        return x * load(sp1_bn254_fr_detail::R_RR);
     }
     static SP1_FIELD_INLINE bn254_t from_canonical_u32(uint x) {
         return from_canonical_limbs(from_limbs(x, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
@@ -215,10 +216,13 @@ struct bn254_t {
             s.data[i] = sp1_bn254_fr_detail::subb(t.data[i], sp1_bn254_fr_detail::R_MOD[i], borrow);
         });
         bool do_sub = (hi != 0u) || (borrow == 0u);
+        // Into a fresh value, not back into the by-value parameter `t` (ir_scan tier S with the
+        // compiler-inlining G-IR variants: a parameter written after a call and read; X2).
+        bn254_t r;
         SP1_UNROLL8(i, {
-            t.data[i] = do_sub ? s.data[i] : t.data[i];
+            r.data[i] = do_sub ? s.data[i] : t.data[i];
         });
-        return t;
+        return r;
     }
 
     // --- arithmetic ---
@@ -316,6 +320,7 @@ struct bn254_t {
     // 1 / this = this^(r-2) (left-to-right binary); 0 maps to 0.
     SP1_FIELD_INLINE bn254_t inv() const {
         bn254_t result = *this; // bit 253 of r - 2 is its top bit
+        // @sp1-loop: Fermat inverse, square-and-multiply on one by-value bn254_t (8 leaves); production: every SP1_FIELD_INLINE op is always_inline, so no call stays in the loop (R17 needs one); auto-* variants: tier B/C only (X2 review, E-W1-9)
         for (int bit = 252; bit >= 0; bit--) {
             result = result.sqr();
             if ((sp1_bn254_fr_detail::R_MINUS_2[bit >> 5] >> (bit & 31)) & 1u) {

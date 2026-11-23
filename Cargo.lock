@@ -7462,6 +7462,7 @@ version = "6.8.1"
 dependencies = [
  "slop-algebra 6.8.1",
  "slop-alloc",
+ "slop-bn254 6.8.1",
  "slop-challenger 6.8.1",
  "slop-koala-bear 6.8.1",
  "slop-poseidon2 6.8.1",

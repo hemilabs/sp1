@@ -141,6 +141,7 @@ struct septic_kb31_t {
     friend SP1_FIELD_INLINE septic_kb31_t operator^(septic_kb31_t a, uint e) {
         septic_kb31_t result = one();
         septic_kb31_t base = a;
+        // @sp1-loop: square-and-multiply on two by-value aggregates (septic base field / Cipolla pair); production: every SP1_FIELD_INLINE op is always_inline, so no call stays in the loop (R17 needs one); auto-* variants: tier B/C only (X2 review, E-W1-9)
         while (e != 0u) {
             if (e & 1u) {
                 result *= base;
@@ -277,6 +278,7 @@ struct bb31_cipolla_t {
     SP1_FIELD_INLINE bb31_cipolla_t pow(uint e, septic_kb31_t nonresidue) const {
         bb31_cipolla_t result = one();
         bb31_cipolla_t base = *this;
+        // @sp1-loop: square-and-multiply on two by-value aggregates (septic base field / Cipolla pair); production: every SP1_FIELD_INLINE op is always_inline, so no call stays in the loop (R17 needs one); auto-* variants: tier B/C only (X2 review, E-W1-9)
         while (e != 0u) {
             if (e & 1u) {
                 result = result.mul_ext(base, nonresidue);
@@ -526,6 +528,7 @@ struct kb31_septic_extension_t {
 
         kb31_septic_extension_t n_iter = *this;
         kb31_septic_extension_t n_power = *this;
+        // @sp1-loop: fixed 29 squarings of two septic aggregates; production: every SP1_FIELD_INLINE op is always_inline, so no call stays in the loop (R17 needs one); auto-* variants: tier B/C only (X2 review, E-W1-9)
         for (int i = 1; i < 30; i++) {
             n_iter *= n_iter;
             if (i >= 23) {
@@ -545,6 +548,7 @@ struct kb31_septic_extension_t {
         septic_kb31_t g = septic_kb31_t::from_canonical_u32(3u); // KoalaBear::generator()
         septic_kb31_t a = septic_kb31_t::one();
         septic_kb31_t nonresidue = septic_kb31_t::one() - base;
+        // @sp1-loop: Cipolla non-residue search on scalar base-field values; production: every SP1_FIELD_INLINE op is always_inline, so no call stays in the loop (R17 needs one); auto-* variants: tier B/C only (X2 review, E-W1-9)
         while ((nonresidue ^ ((septic_kb31_t::MOD - 1u) >> 1)) == septic_kb31_t::one()) {
             a *= g;
             nonresidue = a.square() - base;
