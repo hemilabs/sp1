@@ -34,8 +34,9 @@ pub const MAX_WORKING_SET_ALIAS_ENV: &str = "RISC0_METAL_MAX_WORKING_SET_BYTES";
 pub const HOST_RESERVE_ENV: &str = "SP1_METAL_HOST_RESERVE_BYTES";
 
 /// The most the allocator keeps in its cache of freed device blocks, in bytes (same suffixes);
-/// default half the budget. A freed block past it is released (after the GPU is idle). The
-/// cache never stops an allocation: blocks are evicted when one would not fit.
+/// default half the budget, or the prover's Metal tier's cap ([`set_pool_cap_default`], Z0). A
+/// freed block past it is released (after the GPU is idle). The cache never stops an allocation:
+/// blocks are evicted when one would not fit.
 pub const POOL_CAP_ENV: &str = "SP1_METAL_POOL_CACHE_BYTES";
 
 /// What the budget is checked against: `device` (default), the device's `currentAllocatedSize`
@@ -193,6 +194,18 @@ pub fn set_limit_override(limit: Option<u64>) {
     LIMIT_OVERRIDE.store(limit.unwrap_or(0), Ordering::SeqCst);
 }
 
+/// [`set_pool_cap_default`]'s value; `u64::MAX` when there is none.
+static POOL_CAP_DEFAULT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Sets the cache cap the allocator uses when [`POOL_CAP_ENV`] is unset, for the rest of the
+/// process (`None` restores the default of half the budget); it is never above half the budget.
+/// Z0: the prover's Metal tier sets it when the worker is built (`MetalTier::pool_cache_bytes`
+/// in sp1-gpu-prover), so the 32-48 GB tier at 2^28 keeps its freed blocks within the cap
+/// instead of up to 14 GiB of a 28 GiB budget. A set [`POOL_CAP_ENV`] still decides.
+pub fn set_pool_cap_default(cap: Option<u64>) {
+    POOL_CAP_DEFAULT.store(cap.unwrap_or(u64::MAX), Ordering::SeqCst);
+}
+
 /// Replaces [`BUDGET_SCOPE_ENV`] for the rest of the process (`None` restores it).
 pub fn set_scope_override(scope: Option<BudgetScope>) {
     let v = match scope {
@@ -226,7 +239,9 @@ pub fn budget() -> Option<Budget> {
         device_working_set: device.working_set,
         max_buffer_length: device.max_buffer_length,
         host_reserve: env.host_reserve.unwrap_or(DEFAULT_HOST_RESERVE),
-        pool_cap: env.pool_cap.unwrap_or(limit / 2),
+        pool_cap: env
+            .pool_cap
+            .unwrap_or_else(|| POOL_CAP_DEFAULT.load(Ordering::SeqCst).min(limit / 2)),
         scope,
     })
 }

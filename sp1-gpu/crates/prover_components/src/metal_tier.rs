@@ -100,6 +100,11 @@ pub struct MetalTier {
     /// host-memory figure falls with the prover's own start-up buffers. The core-count rule still
     /// applies (3 from 12 cores). `SP1_WORKER_RECORD_TURNS` overrides it.
     pub max_record_turns: usize,
+    /// The most the Metal allocator keeps cached of freed device blocks, in bytes (Z0), never more
+    /// than its default of half the budget; `None` keeps that default. The cached blocks stay
+    /// GPU-resident (wired), so at 2^28 on a 28 GiB budget the default 14 GiB cache took the
+    /// server past memguard's lines. `SP1_METAL_POOL_CACHE_BYTES` overrides it.
+    pub pool_cache_bytes: Option<u64>,
 }
 
 /// The Metal tier table, smallest first. Every tier has `trace_buffers <= 2`, single stream, no
@@ -128,6 +133,9 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         wrap_persistent_pk: false,
         // CUDA's memory term on a 16-18 GiB budget (16 / 8 GiB a turn).
         max_record_turns: 2,
+        // The allocator's default (half the budget: 8 GiB at 16 GiB), measured by V8 and the
+        // W3b gate.
+        pool_cache_bytes: None,
     },
     MetalTier {
         name: "32-48 GB (first tuned tier)",
@@ -161,11 +169,26 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         recursion_prover_buffer_size: 2,
         trace_chunk_slots: METAL_TRACE_CHUNK_SLOTS,
         normalize_program_cache_size: METAL_NORMALIZE_PROGRAM_CACHE_SIZE,
-        shrink_persistent_pk: true,
-        wrap_persistent_pk: true,
+        // Z0: off. The kept shrink and wrap keys added about 2 GiB GPU-resident at 2^28 (18.9
+        // against 16.9 GiB peak, 21.7-22.6 against 20.2-20.6 GiB footprint) and memguard stopped
+        // both processes that kept them; they do not enter `stark_secs` (notes/Z0.md).
+        shrink_persistent_pk: false,
+        wrap_persistent_pk: false,
         // What this Mac (18 cores) took before the host-memory figure existed, and what P1-EXEC
         // measured (K=3: 70.5 M cycles/s CPU tracegen vs 41.4 at K=1). K=2 is not measured.
         max_record_turns: 3,
+        // Z0: 4 GiB instead of half the budget (14 GiB on this Mac). With the default every 2^28
+        // process at this Mac's 28.08 GiB budget was SIGKILLed by memguard in its first scored
+        // proof or its warm-up (V8 3/3; Z0 3/3: no persistent keys, plus one recursion worker,
+        // plus core buffer 1 and 2 record turns). With 4 GiB and no persistent keys: 6 of 6
+        // processes (5 with the variables, 1 with this row as the default) completed 2 warm-ups,
+        // 5-6 scored zkop-mix(3202) proofs and a Groth16, GPU-resident peak 16.69-16.97 GiB, server-group
+        // phys_footprint at most 20.6 GiB (budget - 3 GiB = 25.08), no kill (memguard paused 3
+        // of them once for 5 s at a wiring burst, with other agents' memory in use);
+        // `stark_secs` 18.30-18.58 s in the low-load runs, against 22.50-22.65 s for the 2^27
+        // settings at the same budget. 2 GiB fit too (19.9 GiB) but ran 20.1-20.5 s; 8 GiB was
+        // killed.
+        pool_cache_bytes: Some(4 * GIB),
     },
     MetalTier {
         name: "64 GB+ (high end)",
@@ -190,21 +213,40 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         // The core-count rule's most below 32 cores; budgets of 40 GiB or more would allow 5 by
         // CUDA's memory term. More turns are PAR8's.
         max_record_turns: 3,
+        // The allocator's default (no hardware to measure).
+        pool_cache_bytes: None,
     },
 ];
 
-/// The working-set budget is below the Metal prover's minimum: the clean refusal for 16 GB Macs
-/// (PLAN 2.1) in place of CUDA's "Unsupported GPU memory" panic.
+/// The Metal prover refuses to size itself: the working-set budget is below the Metal prover's
+/// minimum (the clean refusal for 16 GB Macs, PLAN 2.1, in place of CUDA's "Unsupported GPU
+/// memory" panic), or [`METAL_TIER_SETTINGS`] has a value that is not one of its settings (Z0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetalSizingError {
     /// The budget the runtime reported, in bytes.
     pub budget: u64,
     /// The least budget accepted, in bytes.
     pub min_budget: u64,
+    /// Whether the refusal is for an invalid [`METAL_TIER_SETTINGS`] value rather than the budget.
+    pub invalid_tier_settings: bool,
+}
+
+impl MetalSizingError {
+    /// The budget refusal: `budget` is below [`METAL_MIN_BUDGET`].
+    pub const fn below_minimum(budget: u64) -> Self {
+        Self { budget, min_budget: METAL_MIN_BUDGET, invalid_tier_settings: false }
+    }
 }
 
 impl fmt::Display for MetalSizingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.invalid_tier_settings {
+            return write!(
+                f,
+                "{METAL_TIER_SETTINGS} must be one of 2^27, 2^28 or auto (unset or empty is \
+                 auto): the SP1 Metal prover does not start with any other value"
+            );
+        }
         // Rounded down to hundredths, so that a budget just under the minimum never prints as
         // equal to it (14 GiB - 1 byte reads 13.99).
         let gib = |b: u64| (b as f64 / GIB as f64 * 100.0).floor() / 100.0;
@@ -231,7 +273,82 @@ pub fn metal_tier(budget: u64) -> Result<MetalTier, MetalSizingError> {
         .rev()
         .find(|tier| budget >= tier.min_budget)
         .copied()
-        .ok_or(MetalSizingError { budget, min_budget: METAL_MIN_BUDGET })
+        .ok_or(MetalSizingError::below_minimum(budget))
+}
+
+/// Z0 (docs/metal-port/notes/Z0.md): the server-side selector of the tier's settings, read once
+/// per sizing decision by `builder.rs`'s `metal_sizing`. zk-miner sets it on the server it starts,
+/// from the host's available memory, to force either setting independent of the budget:
+/// - `2^27`: the 24 GB tier's full settings ([`METAL_TIERS`]`[0]`);
+/// - `2^28`: the 32-48 GB tier's settings ([`METAL_TIERS`]`[1]`);
+/// - `auto`, empty or unset: the tier of the working-set budget ([`metal_tier`]), as before Z0.
+///
+/// A budget below [`METAL_MIN_BUDGET`] is refused whatever the selector says (owner decision D2),
+/// and any other value is refused ([`MetalSizingError::invalid_tier_settings`]), never silently
+/// taken as `auto`. The selector does not change the budget the allocator works with.
+pub const METAL_TIER_SETTINGS: &str = "SP1_METAL_TIER_SETTINGS";
+
+/// The values of [`METAL_TIER_SETTINGS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetalTierSettings {
+    /// The tier of the working-set budget.
+    Auto,
+    /// The 24 GB tier's full settings: 2^27 element threshold.
+    Pow27,
+    /// The 32-48 GB tier's settings: 2^28 element threshold.
+    Pow28,
+}
+
+impl MetalTierSettings {
+    /// Parses a [`METAL_TIER_SETTINGS`] value (surrounding blanks and case ignored); `None` for a
+    /// value that is not one of `2^27`, `2^28`, `auto` or empty. An unset variable is `Auto`.
+    pub fn parse(value: Option<&str>) -> Option<Self> {
+        let Some(value) = value else { return Some(Self::Auto) };
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "2^27" => Some(Self::Pow27),
+            "2^28" => Some(Self::Pow28),
+            _ => None,
+        }
+    }
+
+    /// The value as [`METAL_TIER_SETTINGS`] spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pow27 => "2^27",
+            Self::Pow28 => "2^28",
+        }
+    }
+}
+
+/// The tier for a working-set budget of `budget` bytes under the selector `settings`: the
+/// budget's tier for `Auto`, else the forced row. Below [`METAL_MIN_BUDGET`] every selector gets
+/// the refusal.
+pub fn metal_tier_with_settings(
+    budget: u64,
+    settings: MetalTierSettings,
+) -> Result<MetalTier, MetalSizingError> {
+    let by_budget = metal_tier(budget)?;
+    Ok(match settings {
+        MetalTierSettings::Auto => by_budget,
+        MetalTierSettings::Pow27 => METAL_TIERS[0],
+        MetalTierSettings::Pow28 => METAL_TIERS[1],
+    })
+}
+
+/// [`metal_tier_with_settings`] for the raw [`METAL_TIER_SETTINGS`] value (`None` when unset),
+/// with an invalid value refused.
+pub fn metal_tier_for_env(
+    budget: u64,
+    settings: Option<&str>,
+) -> Result<MetalTier, MetalSizingError> {
+    let settings = MetalTierSettings::parse(settings).ok_or(MetalSizingError {
+        budget,
+        min_budget: METAL_MIN_BUDGET,
+        invalid_tier_settings: true,
+    })?;
+    metal_tier_with_settings(budget, settings)
 }
 
 /// Defensive slack on the executor's trace-area estimate for core shards (E-W2-8, V3): one core
@@ -309,7 +426,7 @@ mod tests {
         // A 16 GB Mac (about 10.7 GiB), zero (unknown) and one byte under the floor.
         for budget in [10_700_000_000u64, 0, METAL_MIN_BUDGET - 1, 11 * GIB] {
             let err = metal_tier(budget).unwrap_err();
-            assert_eq!(err, MetalSizingError { budget, min_budget: METAL_MIN_BUDGET });
+            assert_eq!(err, MetalSizingError::below_minimum(budget));
             let msg = err.to_string();
             assert!(msg.contains("below the SP1 Metal prover's minimum"), "{msg}");
             assert!(msg.contains("SP1_METAL_MAX_WORKING_SET_BYTES"), "{msg}");
@@ -440,5 +557,77 @@ mod tests {
             startup_trace_buffer_bytes(mid, METAL_TIERS[1].trace_buffers, true),
             1_627_389_952
         );
+    }
+
+    #[test]
+    fn only_the_2p28_tier_caps_the_allocator_cache() {
+        // Z0: the 24 GB and 64 GB+ tiers keep the allocator's default (half the budget).
+        assert_eq!(METAL_TIERS[0].pool_cache_bytes, None);
+        assert_eq!(METAL_TIERS[2].pool_cache_bytes, None);
+        let cap = METAL_TIERS[1].pool_cache_bytes.expect("the 2^28 tier caps the cache");
+        // Z0's measured choice, with the persistent shrink/wrap keys off on that tier.
+        assert_eq!(cap, 4 * GIB);
+        assert!(!METAL_TIERS[1].shrink_persistent_pk && !METAL_TIERS[1].wrap_persistent_pk);
+        // Below the default at the tier's least budget, so the cap takes effect there.
+        assert!(cap < METAL_MID_TIER_MIN_BUDGET / 2, "{cap}");
+        assert!(cap >= GIB, "{cap}");
+    }
+
+    #[test]
+    fn the_tier_settings_selector_parses_its_three_values() {
+        use MetalTierSettings::*;
+        let p = MetalTierSettings::parse;
+        assert_eq!(p(None), Some(Auto));
+        for v in ["", " ", "auto", "AUTO", " Auto "] {
+            assert_eq!(p(Some(v)), Some(Auto), "{v:?}");
+        }
+        assert_eq!(p(Some("2^27")), Some(Pow27));
+        assert_eq!(p(Some(" 2^28\n")), Some(Pow28));
+        for v in ["27", "28", "2^26", "2^29", "134217728", "2**27", "24GB", "2^27,2^28", "on"] {
+            assert_eq!(p(Some(v)), None, "{v:?}");
+        }
+        for s in [Auto, Pow27, Pow28] {
+            assert_eq!(p(Some(s.as_str())), Some(s));
+        }
+    }
+
+    #[test]
+    fn the_tier_settings_selector_forces_either_row_independent_of_the_budget() {
+        use MetalTierSettings::*;
+        // This Mac (28.08 GiB), the 24 GB tier (16 GiB), the floor, and a 64 GB Mac.
+        for budget in [30_150_672_384u64, 16 * GIB, METAL_MIN_BUDGET, 48 * GIB, u64::MAX] {
+            assert_eq!(metal_tier_with_settings(budget, Pow27), Ok(METAL_TIERS[0]), "{budget}");
+            assert_eq!(metal_tier_with_settings(budget, Pow28), Ok(METAL_TIERS[1]), "{budget}");
+            assert_eq!(metal_tier_with_settings(budget, Auto), metal_tier(budget), "{budget}");
+            assert_eq!(metal_tier_for_env(budget, None), metal_tier(budget), "{budget}");
+            assert_eq!(metal_tier_for_env(budget, Some("2^27")), Ok(METAL_TIERS[0]));
+            assert_eq!(metal_tier_for_env(budget, Some("2^28")), Ok(METAL_TIERS[1]));
+        }
+        assert_eq!(METAL_TIERS[0].element_threshold, 1 << 27);
+        assert_eq!(METAL_TIERS[1].element_threshold, 1 << 28);
+        // Below the floor (a 16 GB Mac) no selector gets past D2's refusal.
+        for s in [Auto, Pow27, Pow28] {
+            for budget in [0, 10_700_000_000, METAL_MIN_BUDGET - 1] {
+                assert_eq!(
+                    metal_tier_with_settings(budget, s),
+                    Err(MetalSizingError::below_minimum(budget))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_tier_settings_value_is_refused_not_taken_as_auto() {
+        for budget in [30_150_672_384u64, 0] {
+            let err = metal_tier_for_env(budget, Some("2^29")).unwrap_err();
+            assert!(err.invalid_tier_settings);
+            assert_eq!((err.budget, err.min_budget), (budget, METAL_MIN_BUDGET));
+            let msg = err.to_string();
+            assert!(msg.starts_with("SP1_METAL_TIER_SETTINGS must be one of 2^27, 2^28 or auto"));
+            assert!(!msg.contains("16 GB"), "{msg}");
+        }
+        // The budget refusal says nothing about the selector.
+        assert!(!MetalSizingError::below_minimum(0).invalid_tier_settings);
+        assert!(!MetalSizingError::below_minimum(0).to_string().contains(METAL_TIER_SETTINGS));
     }
 }

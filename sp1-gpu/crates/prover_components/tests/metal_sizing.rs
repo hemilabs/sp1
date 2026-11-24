@@ -32,6 +32,8 @@ const SIZING_ENV: &[&str] = &[
     "SP1_GPU_RECOMPUTE_FIRST_LAYER",
     "SP1_GPU_RECURSION_STREAM",
     "SP1_WORKER_RECORD_TURNS",
+    // Z0's selector.
+    "SP1_METAL_TIER_SETTINGS",
 ];
 
 fn metal() -> bool {
@@ -120,6 +122,76 @@ fn metal_sizing_cases() {
     );
 }
 
+/// Z0: `SP1_METAL_TIER_SETTINGS` forces either setting through the real runtime budget, whatever
+/// the budget's own tier, and is refused when invalid or below the 24 GB tier's floor.
+#[test]
+fn metal_tier_settings_selector() {
+    if !metal() || is_child() {
+        return;
+    }
+    const SEL: &str = "SP1_METAL_TIER_SETTINGS";
+    // This Mac's own budget (28.08 GiB, the 2^28 tier by budget) forced to 2^27, and the 24 GB
+    // tier's budget forced to 2^28; auto and empty keep the budget's tier.
+    run_child("child_tier", &[(SEL, "2^27"), ("V1P_EXPECT_TIER", "0")]);
+    run_child("child_tier", &[(SEL, "2^28"), ("V1P_EXPECT_TIER", "1")]);
+    run_child("child_tier", &[(SEL, "auto"), ("V1P_EXPECT_TIER", "1")]);
+    run_child(
+        "child_tier",
+        &[(SEL, "2^28"), ("SP1_METAL_MAX_WORKING_SET_BYTES", "16G"), ("V1P_EXPECT_TIER", "1")],
+    );
+    run_child(
+        "child_tier",
+        &[(SEL, ""), ("SP1_METAL_MAX_WORKING_SET_BYTES", "16G"), ("V1P_EXPECT_TIER", "0")],
+    );
+    // The forced row's threshold and record gate reach the prover's options.
+    run_child("child_threshold", &[(SEL, "2^27"), ("V1P_EXPECT_THRESHOLD", "134217728")]);
+    run_child(
+        "child_threshold",
+        &[
+            (SEL, "2^28"),
+            ("SP1_METAL_MAX_WORKING_SET_BYTES", "16G"),
+            ("V1P_EXPECT_THRESHOLD", "268435456"),
+        ],
+    );
+    run_child("child_record_turns", &[(SEL, "2^27"), ("V1P_EXPECT_CAP", "2")]);
+    // D2: a 16 GB Mac is refused whatever the selector says.
+    let sixteen_gb = ((10.7 * GIB as f64) as u64).to_string();
+    for sel in ["2^27", "2^28"] {
+        run_child("child_refuses", &[(SEL, sel), ("SP1_METAL_MAX_WORKING_SET_BYTES", &sixteen_gb)]);
+    }
+    // The 2^28 row's allocator cache cap gives way to a set SP1_METAL_POOL_CACHE_BYTES.
+    run_child("child_pool_cache_env_wins", &[(SEL, "2^28"), ("SP1_METAL_POOL_CACHE_BYTES", "1G")]);
+    // Any other value is refused, never taken as auto.
+    for sel in ["2^29", "27", "fast"] {
+        run_child("child_refuses_tier_settings", &[(SEL, sel)]);
+    }
+}
+
+#[test]
+fn child_pool_cache_env_wins() {
+    if !is_child() {
+        return;
+    }
+    let tier = metal_sizing().unwrap();
+    assert!(tier.pool_cache_bytes.is_some());
+    sp1_gpu_prover::register_metal_pool_cache(&tier);
+    assert_eq!(sp1_gpu_cudart::sys::metal_pool_cache_cap(), Some(GIB));
+}
+
+#[test]
+fn child_refuses_tier_settings() {
+    if !is_child() {
+        return;
+    }
+    let err = check_gpu_sizing().unwrap_err();
+    assert!(err.invalid_tier_settings);
+    assert_eq!(metal_sizing().unwrap_err(), err);
+    assert_eq!(try_local_gpu_opts().unwrap_err(), err);
+    let msg = err.to_string();
+    assert!(msg.contains("SP1_METAL_TIER_SETTINGS must be one of 2^27, 2^28 or auto"), "{msg}");
+    eprintln!("refusal: {msg}");
+}
+
 /// E-W0-10: the final wrap's host-memory choices are made from the working-set budget on Metal.
 #[test]
 fn metal_host_memory_query() {
@@ -204,6 +276,13 @@ fn child_tier() {
     let tier = METAL_TIERS[expect];
     check_gpu_sizing().unwrap();
     assert_eq!(metal_sizing().unwrap(), tier);
+    // Z0: the tier's allocator cache cap, once registered (half the budget when it has none).
+    let (_, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    let half = total as u64 / 2;
+    assert_eq!(sp1_gpu_cudart::sys::metal_pool_cache_cap(), Some(half));
+    sp1_gpu_prover::register_metal_pool_cache(&tier);
+    let want = tier.pool_cache_bytes.map_or(half, |c| c.min(half));
+    assert_eq!(sp1_gpu_cudart::sys::metal_pool_cache_cap(), Some(want));
     let opts = try_local_gpu_opts().unwrap();
     assert_eq!(opts.sharding_threshold.element_threshold, tier.element_threshold);
     assert!(opts.drop_ldes && opts.recompute_gkr_trace);

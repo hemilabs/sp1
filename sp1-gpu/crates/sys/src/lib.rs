@@ -223,6 +223,33 @@ impl MetalProfileTotals {
     }
 }
 
+/// Z0: the Metal allocator's cache cap when `SP1_METAL_POOL_CACHE_BYTES` is unset, for the rest of
+/// the process (`metal::budget::set_pool_cap_default`; `None` restores half the budget). The
+/// prover's Metal tier sets it; a no-op on macOS builds of the other backends.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_set_pool_cache_default(cap: Option<u64>) {
+    metal::budget::set_pool_cap_default(cap);
+}
+
+/// See the Metal build's function: nothing to set here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_set_pool_cache_default(cap: Option<u64>) {
+    let _ = cap;
+}
+
+/// Z0: the Metal allocator's cache cap in effect (`metal::budget::Budget::pool_cap`), or `None`
+/// without a Metal device and on macOS builds of the other backends.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_pool_cache_cap() -> Option<u64> {
+    metal::budget::budget().map(|b| b.pool_cap)
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_pool_cache_cap() -> Option<u64> {
+    None
+}
+
 /// The `SP1_METAL_PROFILE` per-stage report (cumulative since process start) when
 /// `SP1_METAL_PROFILE=1`, else `None`; `None` on macOS builds of the other backends. The server
 /// prints it after each proof (V8), since a server stopped by its client never runs the atexit

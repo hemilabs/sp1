@@ -75,6 +75,59 @@ fn environment_sets_the_budget() {
     run_child("child_above_device_is_capped", &[(budget::MAX_WORKING_SET_ENV, "1T")]);
 }
 
+/// Z0: the prover's tier sets the cache cap when `SP1_METAL_POOL_CACHE_BYTES` is unset; the
+/// variable still decides, and the default never goes above half the budget.
+#[test]
+fn the_tier_sets_the_pool_cap_default() {
+    if std::env::var(CHILD).is_ok() {
+        return;
+    }
+    let scope = (budget::BUDGET_SCOPE_ENV, "allocator");
+    run_child("child_pool_cap_default", &[(budget::MAX_WORKING_SET_ENV, "64M"), scope]);
+    run_child(
+        "child_pool_cap_env_beats_the_default",
+        &[(budget::MAX_WORKING_SET_ENV, "64M"), (budget::POOL_CAP_ENV, "24M"), scope],
+    );
+}
+
+#[test]
+fn child_pool_cap_default() {
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
+    let cap = || budget::budget().unwrap().pool_cap;
+    assert_eq!(cap(), 32 * MIB);
+    budget::set_pool_cap_default(Some(4 * MIB));
+    assert_eq!(cap(), 4 * MIB);
+    budget::set_pool_cap_default(Some(0));
+    assert_eq!(cap(), 0);
+    // Never above half the budget.
+    budget::set_pool_cap_default(Some(48 * MIB));
+    assert_eq!(cap(), 32 * MIB);
+    sp1_gpu_sys::metal_set_pool_cache_default(Some(8 * MIB));
+    assert_eq!(cap(), 8 * MIB);
+    // A freed block past the cap is released, not cached: with an 8 MiB cap a 16 MiB block
+    // leaves the cache empty.
+    let s = CudaStreamHandle(ptr::without_provenance_mut(1));
+    unsafe {
+        let mut p: *mut c_void = ptr::null_mut();
+        assert!(cuda_malloc_async(&mut p, 16 * MIB as usize, s) == SUCCESS);
+        assert!(sp1_gpu_sys::runtime::cuda_free_async(p, s) == SUCCESS);
+    }
+    assert_eq!(alloc::stats().cached_bytes, 0);
+    budget::set_pool_cap_default(None);
+    assert_eq!(cap(), 32 * MIB);
+}
+
+#[test]
+fn child_pool_cap_env_beats_the_default() {
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
+    budget::set_pool_cap_default(Some(4 * MIB));
+    assert_eq!(budget::budget().unwrap().pool_cap, 24 * MIB);
+}
+
 /// T4: gpu-run's variable sets the budget when the SP1 one is unset or malformed, and never
 /// beats a valid SP1 value.
 #[test]

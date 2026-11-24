@@ -30,8 +30,9 @@ use sp1_prover::{
 
 use crate::{
     apply_metal_worker_config, check_gpu_sizing, local_gpu_opts, metal_sizing,
-    metal_tier::MetalSizingError, register_metal_host_memory, register_metal_record_turns,
-    try_core_prover_and_verifier, CudaProverCoreComponents, SP1CudaProverComponents,
+    metal_tier::MetalSizingError, register_metal_host_memory, register_metal_pool_cache,
+    register_metal_record_turns, try_core_prover_and_verifier, CudaProverCoreComponents,
+    SP1CudaProverComponents,
 };
 
 /// The variable that selects the hybrid in `sp1-gpu-server` on Metal.
@@ -111,6 +112,7 @@ pub async fn try_metal_hybrid_worker_builder_with_machine(
     let tier = metal_sizing()?;
     register_metal_host_memory();
     register_metal_record_turns(&tier);
+    register_metal_pool_cache(&tier);
     register_final_wrap_hooks();
 
     // As on the Metal prover: the tier decides whether the wrap prover keeps its key (on the CPU
