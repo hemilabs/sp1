@@ -1206,3 +1206,160 @@ Metal runs under exclusive `gpu-run` (16 GiB = 24 GB tier) unless stated)
   - All 37 item worktrees `deps/sp1-wt-*` (the 26 of E-W1b-14, G0 included, plus the 11 W2 I-items) are merged into `zkminer/metal`, and none
     has a target dir. They can be removed with `git worktree remove` (branches kept). P1-BUILD and P1-PROF
     hold uncommitted W0 instrumentation, saved as patches (E-W1b-14), so they need `--force`.
+
+## Errata after Wave 3 (2026-11-24)
+
+The W3→W4 gate ran on 2026-11-24 (13:04–13:45 UTC; 06:04–06:45 local) on `zkminer/metal` at `90504778c`,
+the V4 merge. The gate's own commit after it changes docs only. PLAN §6 states no W3→W4 gate, so the gate
+used these bullets: the Metal server builds and runs on macOS; a `zkop-mix` compressed proof with core,
+compress, shrink and wrap on Metal verifies and is byte-equal in deterministic-grind mode; a Groth16 proof
+verifies; V3's sizing table is published; V7 and SEC1 have no open blocker or major finding; no open P0.
+**Verdict: NOT PASSED.** Two bullets fail because V5 is not merged, and V7 and SEC1 did not run. Every check
+that could run on the merged tree passed. The partial W4 start in E-W3-6 is possible. The plan body above is
+unchanged. Gate logs: `scratch/sp1/W3/GATE/` (`env.sh` holds the setup, `GATE.log` the index). Per-item
+merge logs: `scratch/sp1/W3/merge-<ID>.log`. Numbers: `BASELINES-SP1.md` "Wave 3" and "E2E". PARITY rows:
+`PARITY.md` §1b (H1f, V4, T1b) and §2 "Added at the W3 gate".
+
+**Merged (7 of 11):** H1f `566710c9a`, T1b `750fcd154`, V0 `e59da461f`, V2 `6ab801f97`, V6 `7e41192e5`,
+V3 `6de41a101`, V4 `90504778c`. Each merge passed its four merge gates. No kernel, `kernels/table.rs` or
+`EXPECTED` change was needed (273 getters). The one conflict, in `BASELINES-SP1.md` at V4, was resolved by
+keeping both sections.
+
+**Not merged (4):**
+- **V5** (shrink + wrap STARK on Metal; branch `sp1metal/V5` at `9da4c4f79`, 3 review rounds). One major
+  finding remains, a G-REG failure. The branch adds two `sys::BACKEND` comparisons without the H3
+  citation `Metal arm (docs/metal-port/PLAN.md H3`:
+  - `server/src/main.rs:81` (`restart_without_malloc_large_cache`, fix round 2);
+  - `shard_prover/src/prover.rs:156` (the `idle_trace_buffers::register` guard, fix round 1).
+
+  As a result `sp1-gpu-sys` `tests/metal_policy_arms.rs` fails on the branch ("77 sites, 75 armed"). On
+  `zkminer/metal` it passes (74/74 at this gate). The fix is two comment lines. By V5's own (unmerged)
+  record, the functional acceptance otherwise holds: shrink, wrap and chained shrink-wrap byte-equal to
+  the CPU in det mode (20/20 per fixture), and a server Groth16 with the Metal wrap that verifies in
+  26.4–27.7 s client for zkop-mix(200).
+- **V7, SEC1, V8:** not started, because they depend on V5 (PLAN §6).
+
+**Gate bullets, as checked at this gate** (release, `CARGO_TARGET_DIR=target-merge`, memguard running)
+
+| Bullet | Verdict | Evidence |
+|---|---|---|
+| `sp1-gpu-server-metal` builds and runs on macOS | **PASS** | release server current at `90504778c` (`logs/build-server.log`). 4 server processes at this gate, 3 at the 24 GB tier and 1 at the 32-48 GB tier; all started, ran Setup and proved (`e2e/`) |
+| `zkop-mix` compressed proof (core, compress, shrink, wrap on Metal) verifies, byte-equal in det mode | **FAIL (partial)** | **Core + compress on Metal: PASS.** Through the server, zkop-mix(3202) gave 4+2 compressed proofs and zkop-mix(200) the T2′ runs; all verify. T2′ det: whole compressed proof byte-equal to `compress-cpu-det` for zkop and fib (3/3 each); lift 3/3; core shard 5/5 per fixture; race 2/2 verify; 16 GiB budget 2/2 byte-equal (`t2p/`). **Shrink + wrap on Metal: not on the merged tree** (V5) |
+| A Groth16 proof verifies | **PASS (hybrid only)** | V2's hybrid E2E (Metal core, CPU compress/shrink/wrap, gnark CPU): 108.756 s client, node verifier accepts, 356-byte seal accepted, altered seal and public values rejected (`e2e/groth16-hybrid.log`). A Groth16 with the Metal wrap exists only on the V5 branch |
+| V3 sizing table published | **PASS, with a correction** | `BASELINES` "W3 V3", `metal_tier.rs`, PARITY V3 rows. The 32-48 GB tier row is core-only. A compressed proof at that tier was SIGKILLed at this gate (E-W3-2) |
+| V7 and SEC1 have no open blocker or major finding | **FAIL (not run)** | both depend on V5 |
+| No open P0 | **PASS** | No nondeterminism beyond the grind: all det runs above byte-equal, repeats identical. **No gate failures:** <br>– `sp1-gpu-sys` under `--light`: 337 pass, 1 fail, 50 ignored. The fail is `free_live_blocks`, which is over the light budget and passes exclusive.<br>– Strict ABI 333/333 symbols; H3 scan 74/74 sites armed.<br>– `make metal-gates` split per setting with `SP1_METALLIB`: verdict PASS, every step of the six settings plus loops and prod, all at `90504778c` in one sequence. E-W2-5's `lib-O0` false positive is gone after T1b.<br>– `T3-status.md` rewritten from a full run: 600 rows, 498 pass, 0 fail, 22 unported, 80 ignored.<br>**G-VAL:** core fib, core zkop and compressed fib under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1` were all accepted byte-equal, with no validation message, fault word or pointer report (`gval/`). **G-BUD:** clean refusal at 10.7 GiB from both the core prover and the worker builder |
+| (extra) non-Metal behaviour | **PASS (Mac preflight only)** | `c1-preflight.sh --allow-dirty` (only the gate's doc edits; `target-merge/` excluded): lockfile pass, audit pass (279 files), `cargo check` cuda/hip/sycl pass (`c1-preflight/summary.txt`). Each merge also ran `SP1_GPU_BACKEND=none` and x86_64-linux checks, except sp1-cuda, sp1-gpu-server and sp1-gpu-prover, which need ring's C cross compiler. Linux and Windows builds are still OWNER-BLOCKED |
+
+**What changes for W4, W5 and W6**
+- **E-W3-1. Headline E2E figures** (BASELINES "E2E"; the server's client time, not the worker's
+  `stark_secs`):
+  - zkop-mix(3202) compressed through the server at the 24 GB tier: **23.340 s** median of runs 1–3
+    (23.27–23.37 s; run 0 23.45 s). That is **2.14 M c/s**, derived as 50,007,139 / median.
+  - Against the CPU's 441.4 s this is **18.9×**. M-1 is met and M-2 exceeded. **M-3 is at 79 %**, 4.84 s
+    short of 18.5 s.
+  - GPU-resident peak 12.82 GiB; server `phys_footprint` 16.38 → 16.90 GiB over 4 proofs.
+  - Server start + Setup 4.40–4.68 s.
+  - Load average 3–8, so not a quiet machine.
+- **E-W3-2. New blocker for ZS3/ZS12: the 32-48 GB tier fails the scoring input under memguard.**
+  - What happened: at the `--budget 24G` stand-in for this Mac's own tier (2^28 threshold), run 0 of the
+    compressed zkop-mix(3202) proof took 26.885 s, including a 5.1 s SIGSTOP. Run 1 was SIGSTOPped again
+    and then SIGKILLed.
+  - Memory: GPU-resident 20.50 GiB; `phys_footprint` 24.51 GiB after run 0 and 25.14 GiB at the kill.
+    V3 sized the tier on core-only proofs (18.81 / 24.40 GiB). Compress adds about 1.7 GiB GPU-resident.
+  - The 2^28 setting is not shown to be faster. The 2^27 setting completes the same input in 23.3 s and
+    stays at 16.9 GiB. **Owner decision (a) below.**
+- **E-W3-3. Where the time goes** (BASELINES "E2E" per-phase table). The proof is a serialized chain of
+  22 `ProveShard` tasks, each a core shard plus its lift. They take 1.04–1.05 s on average, 23.05 s in
+  all. The idle gaps between them are 0.01 s. Execution and the 7 compose tasks run alongside the chain;
+  only a 0.34 s tail is left after it. So W6 ranks:
+  - (i) O7 / overlap of the core and lift work (one core worker today);
+  - (ii) the lift itself: 0.38 s, about 37 % of each task; O11, normalize setup per shard;
+  - (iii) the core shard stages: LogUp-GKR, commit, basefold (E-W2-2).
+
+  Compose is not on the critical path at this input.
+- **E-W3-4. Errata closed in W3.**
+  - E-W2-1: the 2^28 shard was measured (V3).
+  - E-W2-5: closed by T1b's fold. `lib-O0` and `lib-auto-O0` PASS at this gate.
+  - E-W2-6: closed by H1f, with a test-side fix (T3 0 fail). The owner still has to confirm the
+    classification, decision (e).
+  - E-W2-8: both buffers are sized and the device-dense bound has its own message (V3).
+  - E-W2-9: partly. `SP1_METAL_MEM_SAMPLE_MS` gives time-resolved `phys_footprint`. `metal_phases` still
+    does not report the per-phase `peak_live_device_bytes`. Host growth is attributed to libmalloc's
+    large-block cache (V3); V5's unmerged `MallocLargeCache=0` re-exec flattens it in V5's runs.
+- **E-W3-5. Numbers that change W5.**
+  - Hybrid Groth16 at this gate: 108.8 s client for zkop-mix(200). The CPU wrap STARK is most of it.
+  - With V5's Metal wrap (unmerged): 26.4–27.7 s, of which gnark proving is about 14.3 s. gnark is
+    therefore the larger part of the wrap time once V5 lands, which is the B-wave's case.
+  - V6: releasing the pools before gnark lowers the group peak, but it does not change `GOMEMLIMIT`,
+    because the footprint drops asynchronously (PARITY §2 W3 row). B5 must not count on it.
+- **E-W3-6. W4 can start in part.**
+  - Can start, because they need only V0, V4 or P1-ELF: ZS1, ZS2, ZS5, ZS8, KS1 and ZS9. ZS4 needs V4
+    (merged) and ZS3.
+  - Waiting: ZS3 waits for decision (a). ZS12 and ZS10 wait for V5 and V8. ZS6/ZS7 follow ZS5.
+- **E-W3-7. Review findings carried, not blocking.** PARITY §2 "Added at the W3 gate" has the
+  parity-relevant ones. The rest:
+  - **T1b:** `metal_gates.sh` status files carry no revision, so a reused LOG dir can combine PASS lines
+    from different commits, or keep a PASS from a killed rerun. At this gate every step ran once, in one
+    sequence, at one clean commit (`gates/env.log`).
+  - **T1b:** ir-O0 takes 307–431 s against the 590 s per-command limit and cannot be split further. The
+    fix is to memoise `reach_blocks` or skip tier Z (T1 tooling).
+  - **T1b:** the one-element fold does not cover `struct[1]` threadgroup arrays.
+  - **V0 / V3:** the server and prover crates are not cross-checked for Linux here (ring); C1 covers them.
+  - **V4:** the server test ran on a binary built at the merge base. The gate reran it on `90504778c`
+    (E-W3-1).
+  - **V6:** the cold `--prepare` time depends on the page cache: 8.7–9.6 s warm cache, 21.5 s in a
+    review run.
+  - **H1f:** the wake-up figures in its note are about 20 % low (10.6 vs 8 ms per resident GiB).
+  - **H1f:** effect (B), after 70 ms idle, is intermittent and not characterised. W6 should not rank
+    overlap work on it.
+
+**New blockers**
+- **E-W3-8.** The blockers:
+  - V5's G-REG fix (two comments), then the re-merge, then V7, SEC1 and V8 (the W3 remainder).
+  - E-W3-2, the 32-48 GB tier sizing (ZS3/ZS12).
+  - C1 is still OWNER-BLOCKED (E-W1b-1). It must be green before anything is pushed or shipped.
+  - P1-M14 is still pending (E-W2-12).
+
+  No P0.
+
+**Owner decisions needed**
+- **E-W3-9.**
+  - **(a) Tier on 36 GB Macs.** Options:
+    - keep the 32-48 GB tier at 2^28 and accept memguard's line as a dev-only limit (the product has no
+      memguard, but ZS2's self-cap must allow ≥ 25.2 GiB);
+    - move 32-48 GB budgets to the 2^27 settings, which are measured at 23.3 s and 16.9 GiB;
+    - lower the recursion pool at 2^28.
+
+    The gate's evidence favours 2^27 until 2^28 has a measured, unpaused compressed figure.
+  - **(b) Running V5's fix round 3 and re-merging it** before W4 work that needs the full path, with V7,
+    SEC1 and V8 after it.
+  - **(c) Partial W4 start** per E-W3-6, in parallel with (b).
+  - **(d) The canonical T2′ fixture root (`~/zkminer/fixtures/sp1/t2p`) already holds V5's shrink and wrap
+    goldens and its `README.md` / `restore.sh` edits, from an unmerged item.** V5 reports that the earlier
+    goldens compared equal and were not touched. Accept, or restore them from V5's scratch copy.
+  - **(e) Carried:**
+    - the H1f/E-W2-6 classification and test-side fix (E-W2-10 e);
+    - the I2c device-rounds and I4b look-back defaults (E-W2-10 a, b);
+    - the unsigned E-W1b-11 items;
+    - the ungated W2 fork changes (E-W2-10 d);
+    - V2's macOS host-memory behaviour change for CPU-only processes (PARITY V2 row).
+  - **(f) Whether M-3 is still the bar.** Today 2.14 M c/s gives a blended Mac score of
+    sqrt(2.14 × 2.72) ≈ 2.41 M zkOP/s against 2.72 for RISC Zero alone (PLAN §8 analysis, derived). This
+    is the input to the ship decision after W6.
+
+**Process and environment**
+- **E-W3-10. Gate commands on this Mac.**
+  - The zsh tool shell does not word-split `$VAR` (`make $M` and `t2p.sh $c` failed at first). Run the
+    gate scripts under bash (`GATE/tools/gates.sh`) or use `${=c}`.
+  - c1-preflight treats the untracked `target-merge/` as part of the tree. The gate added `/target-merge/`
+    to `.git/info/exclude` for the run and then restored the file.
+  - The E2E runner is `GATE/tools/e2e.sh`. The test binaries live under `target-merge/release/build/*/out/`.
+- **E-W3-11. Disk and worktrees.**
+  - 51 GiB free on `/System/Volumes/Data` before the commit.
+  - `target-merge` holds 90 GB.
+  - 45 item worktrees `deps/sp1-wt-*`. 44 are merged into `zkminer/metal` and have no target dir: the 37
+    of E-W2-14 plus H1f, T1b, V0, V2, V3, V4 and V6. They can be removed with `git worktree remove`,
+    branches kept; P1-BUILD and P1-PROF need `--force` (E-W1b-14).
+  - `deps/sp1-wt-V5` is unmerged. It holds a 34 GB `target/`, which can be deleted to free disk if needed
+    (rebuildable) but is useful for V5's fix round 3. Keep that worktree until V5 merges.

@@ -17,6 +17,10 @@ continuation items (H1b, H1c, K1, X1–X5, T3, T2′) were added at the W1b gate
 added its own table at its merge. C1 adds none (`notes/C1.md`). The W2 items (I1, I2a–c, I3a, I3b, I3d, I4a, I4b, I5, I6) were
 added at the W2 gate on 2026-11-24 (§1b, and §2 "Added at the W2 gate"); rows of earlier tables that a W2 item
 changed keep their text and say what changed in the last column.
+The W3 items V0, V2, V3 and V6 added their own tables at their merges (end of §1b). The W3 gate on 2026-11-24
+added H1f, V4 and T1b from their notes on `zkminer/metal` at `90504778c` (verbatim, after V6; T1b has no rows),
+and §2 "Added at the W3 gate" from the W3 merge reviews and the gate's own runs. V5 is not merged (PLAN
+"Errata after Wave 3"), so its rows are not here.
 
 ## 1. Rows from the W1 item notes
 
@@ -459,6 +463,24 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | CPU helper Go heap limit on Metal (`GOMEMLIMIT` from `host_memory::available()`) | from `MemAvailable` / cgroup headroom | from V1′'s budget − `phys_footprint` query, which is 0–5.4 GiB at the final wrap, so the helper is always limited to 12 GiB and warns "likely OOM-killed" (spurious). Measured cost: solve 3.5 vs 1.8 s, gnark phase 18.3 vs 16.7 s; unlimited helper peaks 16.0 GiB instead of 13.0 | V3 / ZS3 (whether the CPU heap counts against the GPU budget) |
 | Helper process name | `sp1-groth16-cpu` (`prctl PR_SET_NAME`) | the binary's name (`sp1-gpu-server-metal`; macOS cannot rename a process); the command line carries `--sp1-groth16-cpu-helper` | ZS2 (the macOS reaper must tell the helper by its arguments) |
 
+### H1f (`notes/H1f.md`, W3, merged at `566710c9a`)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| `zerocheck tests::test_zerocheck_real_traces` timing (test only) | times the first zerocheck per machine | times the best of three zerochecks after one untimed warm-up per machine. Reason: GPU idle wake-up (A) and first-stage slowdown (B) after the CPU-only compile and upload on Metal | none (test-only); close if a CUDA run shows the same first-call cost |
+| First use of CPU-written and fresh buffers (information, no deviation) | not measured | no first-touch cost for CPU-written pooled buffers; fresh blocks cost about 8 ms/GiB (CPU-first) or 20 ms/GiB (GPU-first) on first use; GPU wake after about 2.5 s idle costs about 8 ms per resident GiB (the merge review measured about 10.6 ms per GiB, and found the cost scales with the residency-set members, cached pool blocks included, not with the process's resident bytes; §2 W3 rows) | none (information; V8 and the W6 allocator item use it) |
+
+### V4 (`notes/V4.md`, W3, merged at `90504778c`)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Compress (normalize + compose) shard proving | CUDA shard prover, recursion components | the same `CudaShardProver` on Metal, recursion chips traced on the host (G0); byte-equal to the CPU prover in det mode (lift shard and whole compressed proof, fib and zkop-mix(200)), verifies in first-wins mode | V4 (this item); GPU recursion tracegen PAR1 |
+| T2′ on the recursion machine (`lift-*`, `compress-*` in `t2p.sh`) | none | CPU-vs-Metal transcript diff of the lift shard and of the final compress shard, macOS only | none (test tooling) |
+
+### T1b (`notes/T1b.md`, W3, merged at `750fcd154`)
+
+No rows (tooling only, no CUDA feature involved).
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
@@ -518,6 +540,26 @@ now.
 | `metal_phases` phase marks | n/a | each of 9 marks per shard clones the allocator's whole phase history (up to 4,096 entries) under its global lock: 42–86 µs per mark once the history is full (after about 455 shards) | W6 (read only the current phase) | I6 review |
 | `generate_col_index`, `zerocheck_column_tile` | 64-bit `/` and `%` per element | the same (software divide on AGX): `generate_col_index` 1.6–3.1× slower than `fill_buffer` at 2^26; a 32-bit fast path measured −11 % (kb) / −6 % (ext) on `column_tile` | O4 / O3 (32-bit fast path) | I1, I3a reviews |
 | `count_and_add_kernel` block size | 16 threads (needed by the per-thread histograms) | 16 threads kept; 1.7–2.0× slower than 32 or 256 from 2^20 rows (36 µs at zkop's Global height) | O4 | I1 review |
+
+### Added at the W3 gate (2026-11-24), from the W3 merge reviews and the gate runs
+
+| Feature | CUDA | Metal (merged tree) | Parity item | Found in |
+|---|---|---|---|---|
+| Core trace buffers and memory at the 32-48 GB tier (2^28 threshold) in a **compressed** proof | n/a | V3 sized the tier on core-only proofs (24.40 GiB `phys_footprint` plateau, 18.81 GiB GPU-resident). A compressed zkop-mix(3202) proof through the server at the 24 GiB budget peaks at **20.50 GiB GPU-resident and 24.51 GiB `phys_footprint` in its first proof, 25.14 GiB (25,748 MiB, memguard's figure) in the second**; memguard SIGSTOPped it twice (fast wired growth, wired 20.6 / 22.4 GiB) and SIGKILLed it in the second proof. ZS3's admission (footprint + 3 GiB) is then at least 28.1 GiB, above memguard's 28 GiB line on a 36 GB Mac | V3 follow-up / ZS3 / ZS12 (owner decision: tier threshold on 36 GB Macs, PLAN "Errata after Wave 3") | W3 gate |
+| Compressed proof GPU-resident at the 24 GB tier | n/a | 12.78-12.90 GiB (budget − 3 GiB is 13 GiB). The figure includes the caching allocator's pool: at a 14 GiB budget the same proofs peak at 12.66-12.69 GiB. Server `phys_footprint` creeps about +0.1 GiB per proof (16.38 → 16.90 GiB over 4 zkop-mix(3202) proofs at the gate) | V3 / ZS3 (size on the cache-inclusive figure as an upper bound), O12 (host growth) | V4 review, W3 gate |
+| First compressed proof at the 14 GiB floor budget | n/a | zkop-mix(3202): first proof 33.0-43.3 s against 23.3-25.4 s later and 23.4-24.1 s at 16 GiB (allocator evicting and refilling near the budget); later proofs normal | V8 / W6 allocator item | V4 review |
+| Recursion pinned buffer bound | n/a | measured on the lift shard only (66.6 %); compose shards are not asserted or recorded (E-W1b-10); the InputStager has no bound assert | V4 follow-up / PAR1 | V4 review |
+| `metal-mem` trace-buffer figures | n/a | the process's lifetime high water, not this proof's: a long-lived server keeps reporting its largest earlier shard; the reported fraction does not say which phase (preprocessed or main) set it | V8 / O1 (per-proof figure) | V0 review |
+| Non-executable installed server | n/a | reported as `CudaClientError::DownloadIO(PermissionDenied)` although nothing is downloaded (mirrors upstream's `new_download_io`) | ZS1 (message) | V0 review |
+| macOS host memory figure (`macos_host::available()`, V2) | `/proc/meminfo` | `host_statistics64` is rate-limited per process: after about 3 calls the kernel returns a cached figure for about 1 s, so the figure can be up to about 1 s stale; callers read it about once per proof | V3 / ZS3 (document; do not poll it) | V2 review |
+| V2 row "`/dev/shm`, `oom_score_adj`, cgroup OOM counts (unchanged, now tested)" | used | only the default root (`/dev/shm` → temp dir) and the host tag have a macOS test; the `oom_score_adj` no-op and `cgroup_limit_hits() == None` are not tested on macOS | V2 follow-up (wording or tests) | V2 review |
+| Hybrid device-cache releaser | the builder's releaser also calls `release_groth16_gpu_r1cs_solver()` | the hybrid's releaser omits it (a no-op on Metal today: no GPU R1CS solver is registered) | W5 / B5 (add it back in both places) | V2 review |
+| Release before gnark and the helper's `GOMEMLIMIT` (V6) | n/a | Metal returns the freed shared-buffer pages asynchronously (about 0.5 s), so `host_memory::available()` read right after the release still sees the pre-release `phys_footprint`: the heap limit and the "likely OOM-killed" warning use a figure 6.6-6.8 GiB too high. No outcome changes today (12 GiB floor). The code comment says the opposite | V6 follow-up / B5 (wait for the footprint to settle, or subtract the released bytes; fix the comment) | V6 reviews |
+| `SP1_METAL_RELEASE_BEFORE_GROTH16` | — | only the exact strings `0` and `false` disable it (`FALSE`, `off`, `no`, empty do not) | PAR13 (env audit) | V6 review |
+| `SP1_METAL_TRACE_BUFFERS` out of range or not a number | — | ignored without a log line; the tier's count is used | PAR13 (warn) | V3 review |
+| `check_device_dense_fits` and its call (V3) | none | gated `cfg(target_os = "macos")` only, not macOS + Metal (follows `check_host_traces_fit`); a no-op on valid inputs | none; listed for C1 | V3 review |
+| Server `capabilities()`, `device_id()` and the `serve()` Metal branch (V0) | unchanged | runtime check `sys::BACKEND == "metal"`, not a cfg gate (the H3 Metal-arm pattern; CUDA's behaviour and text unchanged); compiled on Linux/Windows, not cross-checked here (ring needs a C cross compiler) | none; C1 compiles it | V0 review |
+| GPU wake-up cost after idle (H1f) | n/a | scales with the bytes the first submission after idle makes resident: in residency-set mode (the M5 default) every set member, cached pool blocks included (6 GiB held: 43.8-46.3 ms in set mode, 3.8-5.1 ms in heap mode). Trimming cached blocks before a long idle is a lever | W6 allocator item / V8 (record the idle gap before cold/warm-start numbers) | H1f review |
 
 ## 3. Getter status (generated)
 
