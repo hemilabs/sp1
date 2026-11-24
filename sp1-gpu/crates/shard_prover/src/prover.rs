@@ -151,7 +151,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
             Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
         };
         let prep_cache = PrepCache::new(backend.clone());
-        // Metal (docs/metal-port/PLAN.md V5): the idle buffers are freed before gnark proves.
+        // Metal arm (docs/metal-port/PLAN.md H3, V5): the idle buffers are registered so the server
+        // can free them before gnark proves; other backends register nothing.
         #[cfg(target_os = "macos")]
         if sp1_gpu_cudart::sys::BACKEND == "metal" {
             crate::idle_trace_buffers::register(Arc::downgrade(&trace_buffers));

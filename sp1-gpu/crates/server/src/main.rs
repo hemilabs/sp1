@@ -78,6 +78,8 @@ const MALLOC_LARGE_CACHE_ENV: &str = "MallocLargeCache";
 #[cfg(target_os = "macos")]
 fn restart_without_malloc_large_cache() {
     use std::os::unix::process::CommandExt;
+    // Metal arm (docs/metal-port/PLAN.md H3, V5): only the Metal build restarts without the
+    // large-block cache; other backends return here unchanged.
     if sp1_gpu_cudart::sys::BACKEND != "metal" || std::env::var_os(MALLOC_LARGE_CACHE_ENV).is_some()
     {
         return;
