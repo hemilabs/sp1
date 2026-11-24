@@ -155,6 +155,21 @@ pub fn metal_alloc_phase_peak_resident_bytes() -> Option<u64> {
     None
 }
 
+/// The Metal allocator's GPU-resident bytes now and their peak since process start (live, cached,
+/// pinned and registered: `metal::alloc::stats()`), or `None` on macOS builds of the other
+/// backends. For the server's per-proof G-MEM line (docs/metal-port/PLAN.md V0; added by V0).
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_alloc_resident_bytes() -> Option<(u64, u64)> {
+    let stats = metal::alloc::stats();
+    Some((stats.resident_bytes, stats.peak_resident_bytes))
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_alloc_resident_bytes() -> Option<(u64, u64)> {
+    None
+}
+
 pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;

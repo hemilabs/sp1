@@ -67,6 +67,10 @@ fn check_host_traces_fit(phase: &str, end: usize, buffer_len: usize) {
 static HOST_TRACES_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
 #[cfg(target_os = "macos")]
 static STAGED_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+/// The largest end of the device dense buffer written by [`generate_jagged_traces`] (V0,
+/// E-W2-8: the padded traces fill it, and past its end the slice bound panics).
+#[cfg(target_os = "macos")]
+static DEVICE_DENSE_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
 
 /// Records `used` felts of a buffer of `buffer_len` felts in `hw` if that is the largest
 /// fraction seen.
@@ -94,6 +98,9 @@ pub struct PinnedTraceBufferUse {
     pub host_traces: (usize, usize),
     /// The largest end of the staged device inputs past them (bounded by the stager).
     pub staged: (usize, usize),
+    /// The largest end of the device dense buffer after the final padding (V0, E-W2-8), as
+    /// `(used felts, dense buffer felts)`.
+    pub device_dense: (usize, usize),
 }
 
 /// Metal (E-W1b-10): the largest use of a shard's pinned trace buffer seen by this process. All
@@ -104,6 +111,7 @@ pub fn pinned_trace_buffer_high_water() -> PinnedTraceBufferUse {
     PinnedTraceBufferUse {
         host_traces: read(&HOST_TRACES_HIGH_WATER),
         staged: read(&STAGED_HIGH_WATER),
+        device_dense: read(&DEVICE_DENSE_HIGH_WATER),
     }
 }
 
@@ -888,6 +896,10 @@ async fn generate_jagged_traces(
         cols_so_far += num_added_cols;
         (next_multiple, cols_so_far, next_multiple - offset, num_added_cols, table_index)
     });
+
+    // Metal (docs/metal-port/PLAN.md E-W2-8, V0): record how full the device dense buffer got.
+    #[cfg(target_os = "macos")]
+    note_high_water(&DEVICE_DENSE_HIGH_WATER, result.0, dense_data.len());
 
     result
 }

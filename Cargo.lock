@@ -7864,6 +7864,7 @@ dependencies = [
  "sp1-cuda",
  "sp1-gpu-cudart",
  "sp1-gpu-host-alloc",
+ "sp1-gpu-jagged-tracegen",
  "sp1-gpu-prover",
  "sp1-primitives 6.8.1",
  "sp1-prover",

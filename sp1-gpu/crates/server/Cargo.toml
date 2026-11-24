@@ -26,6 +26,10 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 tracing = { workspace = true }
 clap = { version = "4.5.38", features = ["derive"] }
 
+# Metal (docs/metal-port/PLAN.md V0, E-W2-11): the per-proof `metal-mem` line reads the trace
+# buffer high-water marks. A workspace crate the prover already links; macOS only.
+[target.'cfg(target_os = "macos")'.dependencies]
+sp1-gpu-jagged-tracegen = { workspace = true }
 
 [lints]
 workspace = true
