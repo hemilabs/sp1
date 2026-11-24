@@ -1,0 +1,234 @@
+//! V8 (sp1-gpu docs/metal-port/PLAN.md, Wave 3): the zk-miner worker's `zkop-mix` scoring
+//! benchmark, run against the Metal `sp1-gpu-server` exactly as the worker runs it.
+//!
+//! The worker (zk-miner `crates/zkminer-prove-sp1/src/main.rs`, `score_zkop_mix` and
+//! `benchmark_program`, at `metal-3.1-v2` `4d61d56`) drives `sp1_sdk::blocking::CudaProver`
+//! (`ProverClient::builder().cuda().build()`), and for every proof:
+//! 1. executes the guest on the client (untimed) for the cycle count;
+//! 2. runs `setup` (untimed) and keeps the key for the rest of the run (`keys.push`);
+//! 3. times `prove(pk, stdin).compressed().run()`: this is `stark_secs`;
+//! 4. verifies the proof with `prover.verify`.
+//!
+//! `measure_zkop_mix` (zk-miner `crates/zkminer-prover-protocol/src/types.rs`) proves the input
+//! 200 once and discards it, then proves the input 3202 (50,007,139 cycles) at most three times,
+//! starting no further proof once 60 s of proving have been spent, and reports the median;
+//! zkOP/s = 50,007,139 / median. The constants and the loop below are copied from there.
+//!
+//! The test also prints what PLAN section 8 asks V8 to report beside the score: the client's
+//! server start (`build`, which starts and connects to the server) and its first setup, the
+//! execution and setup time of each proof, and the idle time before each proof (H1f hand-off: a
+//! GPU idle for 2.5 s or more pays a wake-up). The server's own `metal-mem` and `metal-waits`
+//! lines (stderr) give GPU-resident bytes, `phys_footprint` and host waits per proof.
+//!
+//! `#[ignore]`: it needs a built Metal server and the GPU. Run it under exclusive `gpu-run --huge`:
+//!
+//! ```text
+//! SP1_V8_SERVER=<target>/release/sp1-gpu-server  # the Metal build
+//! SP1_V8_HOME=<scratch dir>                       # HOME for the client and the server
+//! SP1_V8_REPEAT=1                                 # whole measurements in this process (default 1)
+//! cargo test --release -p sp1-sdk --features blocking,cuda --test metal_worker_bench \
+//!     -- --ignored --nocapture
+//! ```
+#![cfg(all(target_os = "macos", target_arch = "aarch64", feature = "blocking", feature = "cuda"))]
+
+use sp1_sdk::blocking::{Elf, ProveRequest, Prover, ProverClient, SP1Stdin};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+/// `zkop-mix` input for one scored proof (`ZKOP_MIX_ITERATIONS`).
+const ZKOP_MIX_ITERATIONS: u32 = 3202;
+/// Its SP1 cycles, the numerator of zkOP/s (`ZKOP_MIX_SP1_CYCLES`).
+const ZKOP_MIX_SP1_CYCLES: u64 = 50_007_139;
+/// The discarded warm-up proof's input (`ZKOP_MIX_WARMUP_ITERATIONS`).
+const ZKOP_MIX_WARMUP_ITERATIONS: u32 = 200;
+/// At most this many scored proofs (`ZKOP_MIX_MAX_RUNS`).
+const ZKOP_MIX_MAX_RUNS: usize = 3;
+/// No further scored proof starts once this much proving time has been spent
+/// (`ZKOP_MIX_BUDGET_SECS`).
+const ZKOP_MIX_BUDGET_SECS: f64 = 60.0;
+
+/// The name `sp1-cuda` looks for on an Apple-silicon Mac when `SP1_GPU_SERVER_NAME` is unset.
+const METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
+
+/// One proof's figures: the worker's `BenchmarkEntry` fields that matter here (the untimed parts
+/// and the idle time before the timed call are printed per proof).
+#[derive(Clone, Debug)]
+struct Run {
+    cycles: u64,
+    /// `stark_secs`: the timed `compressed().run()`.
+    duration_secs: f64,
+}
+
+fn env_path(key: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(key).unwrap_or_else(|| panic!("{key} must be set")))
+}
+
+/// Installs the server under test as `<SP1_V8_HOME>/.sp1/bin/sp1-gpu-server-metal` and points
+/// `HOME` there (the server inherits this environment). Returns the developer's `HOME`.
+fn install_server() -> PathBuf {
+    let real_home = env_path("HOME");
+    let server = env_path("SP1_V8_SERVER");
+    assert!(server.is_file(), "SP1_V8_SERVER {} is not a file", server.display());
+    let home = env_path("SP1_V8_HOME");
+    let bin = home.join(".sp1").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join(METAL_SERVER_NAME);
+    let _ = std::fs::remove_file(&installed);
+    if std::fs::hard_link(&server, &installed).is_err() {
+        std::fs::copy(&server, &installed).unwrap();
+    }
+    std::env::set_var("HOME", &home);
+    std::env::remove_var("SP1_GPU_SERVER_NAME");
+    real_home
+}
+
+/// `measure_zkop_mix`, copied: one discarded warm-up, then up to three scored proofs inside the
+/// time budget, reporting the median (`None` if a proof failed). Returns the median and the
+/// scored runs in the order they ran.
+fn measure_zkop_mix(mut prove: impl FnMut(u32) -> Option<Run>) -> Option<(f64, Vec<Run>)> {
+    prove(ZKOP_MIX_WARMUP_ITERATIONS)?;
+    let mut runs: Vec<Run> = Vec::new();
+    let mut spent = 0.0;
+    while runs.len() < ZKOP_MIX_MAX_RUNS && (runs.is_empty() || spent < ZKOP_MIX_BUDGET_SECS) {
+        let run = prove(ZKOP_MIX_ITERATIONS)?;
+        spent += run.duration_secs;
+        runs.push(run);
+    }
+    let in_order = runs.clone();
+    runs.sort_by(|a, b| a.duration_secs.total_cmp(&b.duration_secs));
+    let mid = runs.len() / 2;
+    let median = if runs.len() % 2 == 1 {
+        runs[mid].duration_secs
+    } else {
+        (runs[mid - 1].duration_secs + runs[mid].duration_secs) / 2.0
+    };
+    Some((median, in_order))
+}
+
+/// The median of a run list, as `measure_zkop_mix` takes it.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    if v.len() % 2 == 1 {
+        v[mid]
+    } else {
+        (v[mid - 1] + v[mid]) / 2.0
+    }
+}
+
+#[test]
+fn the_median_is_the_workers() {
+    assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
+    assert_eq!(median(vec![4.0, 1.0]), 2.5);
+    assert_eq!(median(vec![7.0]), 7.0);
+    // The loop's stopping rule: a 70 s first proof is the only one; 25 s proofs give three.
+    let mut times = vec![70.0, 1.0, 1.0].into_iter();
+    let mut inputs = Vec::new();
+    let (m, runs) = measure_zkop_mix(|input| {
+        inputs.push(input);
+        let d = if input == ZKOP_MIX_WARMUP_ITERATIONS { 0.5 } else { times.next().unwrap() };
+        Some(Run { cycles: 0, duration_secs: d })
+    })
+    .unwrap();
+    assert_eq!((m, runs.len()), (70.0, 1));
+    assert_eq!(inputs, [ZKOP_MIX_WARMUP_ITERATIONS, ZKOP_MIX_ITERATIONS]);
+    let mut times = vec![25.0, 24.0, 26.0, 1.0].into_iter();
+    let (m, runs) = measure_zkop_mix(|input| {
+        let d = if input == ZKOP_MIX_WARMUP_ITERATIONS { 0.5 } else { times.next().unwrap() };
+        Some(Run { cycles: 0, duration_secs: d })
+    })
+    .unwrap();
+    assert_eq!((m, runs.len()), (25.0, 3));
+}
+
+/// The worker's scoring benchmark through the Metal server, `SP1_V8_REPEAT` times (default 1) in
+/// one process (one server), as a worker that is asked to benchmark again would.
+#[test]
+#[ignore = "needs the Metal sp1-gpu-server (SP1_V8_SERVER) and the GPU"]
+fn metal_worker_zkop_mix_benchmark() {
+    let real_home = install_server();
+    let dir = std::env::var_os("SP1_V8_ELF_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| real_home.join("zkminer/fixtures/sp1/elf"));
+    let bytes = std::fs::read(dir.join("zkop-mix-sp1-guest")).expect("zkop-mix-sp1-guest");
+    let elf: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    let repeat: usize = std::env::var("SP1_V8_REPEAT").map_or(1, |v| v.parse().unwrap());
+
+    // `build_prover`: starts the server and connects (the worker builds it lazily on its first
+    // Benchmark command).
+    let t = Instant::now();
+    let prover = ProverClient::builder().cuda().build();
+    let build_secs = t.elapsed().as_secs_f64();
+    eprintln!("V8: server start (ProverClient::builder().cuda().build()) {build_secs:.3} s");
+
+    // `keys` in `score_zkop_mix`: every setup's key stays held for the whole measurement.
+    let mut keys = Vec::new();
+    let mut last_end = Instant::now();
+    let mut proof_index = 0usize;
+    let mut medians = Vec::new();
+    for measurement in 0..repeat {
+        let scored = measure_zkop_mix(|iterations| {
+            let mut stdin = SP1Stdin::new();
+            stdin.write_slice(&iterations.to_le_bytes());
+            let t = Instant::now();
+            let (_, report) =
+                prover.execute(Elf::from(elf), stdin.clone()).run().expect("execute failed");
+            let execute_secs = t.elapsed().as_secs_f64();
+            // `benchmark_cycles`: zkop-mix counts instructions.
+            let cycles = report.total_instruction_count();
+            let t = Instant::now();
+            keys.push(prover.setup(Elf::from(elf)).expect("setup"));
+            let pk = keys.last().expect("just pushed");
+            let setup_secs = t.elapsed().as_secs_f64();
+            let idle_before_secs = last_end.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let proof = prover.prove(pk, stdin).compressed().run().expect("prove failed");
+            let duration_secs = t.elapsed().as_secs_f64();
+            last_end = Instant::now();
+            let t = Instant::now();
+            prover.verify(&proof, pk.verifying_key(), None).expect("proof verification FAILED");
+            let verify_secs = t.elapsed().as_secs_f64();
+            let run = Run { cycles, duration_secs };
+            eprintln!(
+                "V8: measurement {measurement} proof {proof_index}: zkop-mix({iterations}) \
+                 {cycles} cycles; stark_secs {duration_secs:.3} s ({:.0} c/s); execute \
+                 {execute_secs:.3} s, setup {setup_secs:.3} s (untimed); idle before \
+                 {idle_before_secs:.3} s; verified in {verify_secs:.3} s",
+                cycles as f64 / duration_secs
+            );
+            proof_index += 1;
+            Some(run)
+        });
+        let (med, runs) = scored.expect("a proof failed");
+        assert!(
+            runs.iter().all(|r| r.cycles == ZKOP_MIX_SP1_CYCLES),
+            "zkop-mix: {:?} cycles where {ZKOP_MIX_SP1_CYCLES} were expected",
+            runs.iter().map(|r| r.cycles).collect::<Vec<_>>()
+        );
+        let times: Vec<String> = runs.iter().map(|r| format!("{:.3}", r.duration_secs)).collect();
+        eprintln!(
+            "V8: measurement {measurement}: scored runs [{}] s; median stark_secs {med:.3} s; \
+             zkOP/s {:.0} ({:.3} M)",
+            times.join(", "),
+            ZKOP_MIX_SP1_CYCLES as f64 / med,
+            ZKOP_MIX_SP1_CYCLES as f64 / med / 1e6
+        );
+        medians.push(med);
+    }
+    if repeat > 1 {
+        eprintln!(
+            "V8: medians over {repeat} measurements [{}] s",
+            medians.iter().map(|m| format!("{m:.3}")).collect::<Vec<_>>().join(", ")
+        );
+    }
+    // `drop_on_runtime`: the key and client drops spawn on tokio (the server's Destroy, and the
+    // end of the server), which panics outside a runtime.
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("a tokio runtime");
+    rt.block_on(async move {
+        drop(keys);
+        drop(prover);
+    });
+    std::thread::sleep(Duration::from_millis(500));
+}
