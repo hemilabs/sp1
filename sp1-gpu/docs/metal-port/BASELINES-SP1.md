@@ -707,7 +707,8 @@ compress/shrink/wrap, gnark CPU): Metal compress/wrap (V4/V5) will change those 
 | 24 GB / 16 GiB | Groth16 (hybrid), zkop-mix(200) | 133.3 s (warm circuit) | 7.36 GiB; 0.59 after | 27.71 GiB (shrink/wrap) | **30.23 GiB** (helper 13.00) |
 | 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(300) x4 | 1.27-1.29 s | 17.69 GiB | 22.54 GiB | — |
 | 32-48 GB / 24 GiB, 2 buffers | core, zkop-mix(300) x4 | 1.28-1.34 s | 19.20 GiB | 24.07 GiB | — |
-| 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(1000) x3, 2 runs | 3.60-3.66 s | 18.70 / 18.81 GiB | 23.49 / 23.57 GiB | — |
+| 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(1000) x3, 2 runs | 3.60-3.66 s | 18.70 / 18.81 GiB | 23.49 / 23.57 GiB (before the plateau) | — |
+| 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(1000) x12 (fix round 1) | 3.64-3.78 s (proofs 2-6; later ones under a memguard pause) | 18.81 GiB | **24.40 GiB** (plateau from proof 8) | 24.40 GiB |
 | 32-48 GB / 24 GiB, 2 buffers | core, zkop-mix(1000) x3, 2 runs | 3.62-4.97 s | 20.27 / 20.22 GiB | 25.07 / 25.02 GiB | — |
 | 32-48 GB / 24 GiB, 2 buffers, 2 core workers | core, zkop-mix(1000) x3 | 4.91-5.03 s | 20.27 GiB | 27.03 GiB | — |
 | 32-48 GB / 24 GiB, 1 buffer | compressed (hybrid), zkop-mix(200) | 16.3 s | 9.52 GiB | 26.99 GiB | same |
@@ -722,6 +723,9 @@ compress/shrink/wrap, gnark CPU): Metal compress/wrap (V4/V5) will change those 
   the hybrid server's setup stays at 0.59 GiB GPU-resident (its recursion keys are CPU-side). Start-up
   trace buffers (`metal_startup_trace_buffers`): 1.52 GiB on the 32-48 GB tier (one buffer, V3), 1.64
   with the shrink setup's; 1.02 / 1.14 GiB on the 24 GB tier.
+- **Host footprint growth at 2^28 (fix round 1):** 12 zkop-mix(1000) proofs, end-of-proof footprint
+  21.82 → 23.87 GiB by proof 8, then 23.81-23.85; lifetime max 24.40 GiB from proof 8 (a reviewer's
+  10-proof run: 24.27 GiB). Use **24.4 GiB** for the 2^28 tier's admission (ZS3), not the 3-proof 23.6.
 - **Host footprint growth (E-W2-9):** with the system allocator the server's footprint grows 15.05 →
   16.12 GiB over 10 zkop-mix(200) core proofs while GPU-resident stays 12.17-12.19 GiB; `vmmap`
   puts the growth in libmalloc's large blocks (dirty in-use plus freed-but-retained "Malloc Large

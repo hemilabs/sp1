@@ -237,7 +237,11 @@ fn gpu_memory_gb() -> usize {
 /// prover on a 28 GB host.
 ///
 /// Metal: the tier's 1 or 2 (X4), or `SP1_METAL_TRACE_BUFFERS` (1 to 4; V3's backpressure
-/// measurements, see [`metal_trace_buffers_override`]).
+/// measurements, see [`metal_trace_buffers_override`]). As on CUDA this one count sizes the pools
+/// of all four provers (core, recursion, shrink, wrap). A worker holds its buffer from before
+/// host tracegen until its proof is done, so on the 32-48 GB tier (1 buffer, 2 recursion
+/// workers) the two recursion workers take turns on one buffer once compress runs on Metal: V4
+/// measures that and, if it costs time, counts the recursion pool by its worker count.
 pub fn trace_buffer_count() -> usize {
     if is_metal() {
         return metal_trace_buffers_override(std::env::var(METAL_TRACE_BUFFERS).ok())
