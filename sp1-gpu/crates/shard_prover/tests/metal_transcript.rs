@@ -2193,20 +2193,34 @@ async fn t2p_metal_refuses() {
         .expect("set SP1_METAL_MAX_WORKING_SET_BYTES (t2p.sh does from T2P_BUDGET)")
         .parse()
         .expect("SP1_METAL_MAX_WORKING_SET_BYTES in bytes");
-    let (free_before, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    let (_, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
     assert_eq!(
         total as u64, budget,
         "the allocator's budget is not SP1_METAL_MAX_WORKING_SET_BYTES"
     );
-    let record = fixture_record(true);
-    let spec = spec(&fixture_name());
-    // A task of its own, so that a panic comes back as a `JoinError` and is reported as one.
-    let outcome = tokio::spawn(prove_metal(record, 1, spec.element_threshold)).await;
-    let (free_after, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    // A task of its own, so that a panic comes back as a `JoinError` and is reported as one. The
+    // allocator's free bytes are read inside the task scope (its streams hold a few small
+    // buffers of their own) just before and after the prover is asked for.
+    let outcome = tokio::spawn(async {
+        sp1_gpu_cudart::run_in_place(|scope| async move {
+            let (free_before, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+            let r = sp1_gpu_prover::try_core_prover_and_verifier(scope, RiscvAir::machine())
+                .await
+                .map(|_| ());
+            let (free_after, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+            (r, free_before, free_after)
+        })
+        .await
+        .await
+        .unwrap()
+    })
+    .await;
     let report = match &outcome {
         Err(join) => panic!("the Metal prover panicked instead of refusing: {join}"),
-        Ok(Ok(_)) => panic!("the Metal prover proved under a {:.2} GiB budget", gib(budget)),
-        Ok(Err(e)) => format!(
+        Ok((Ok(()), ..)) => {
+            panic!("the Metal prover was built under a {:.2} GiB budget", gib(budget))
+        }
+        Ok((Err(e), free_before, free_after)) => format!(
             "# T2' G-BUD refusal, fixture {}\n{}refused cleanly: {e}\nbudget {budget} B ({:.2} GiB), \
              allocator free before {free_before} B, after {free_after} B\n{}",
             fixture_name(),
@@ -2220,7 +2234,8 @@ async fn t2p_metal_refuses() {
         &fixture_dir().join(format!("metal-budget/refuse-report-{}.txt", std::process::id())),
         &report,
     );
-    let e = outcome.unwrap().err().unwrap();
+    let (r, free_before, free_after) = outcome.unwrap();
+    let e = r.unwrap_err();
     assert_eq!(e.budget, budget);
     assert!(e.budget < e.min_budget);
     assert!(e.to_string().contains("SP1_METAL_MAX_WORKING_SET_BYTES"), "{e}");
