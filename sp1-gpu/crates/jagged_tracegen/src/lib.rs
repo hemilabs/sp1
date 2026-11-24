@@ -59,29 +59,52 @@ fn check_host_traces_fit(phase: &str, end: usize, buffer_len: usize) {
         "the host {phase} traces need {end} felts but the pinned trace buffer holds {buffer_len} \
          felts (E-W1b-10): raise the trace buffer size or lower the element threshold"
     );
-    note_pinned_trace_buffer_use(end, buffer_len);
+    note_high_water(&HOST_TRACES_HIGH_WATER, end, buffer_len);
 }
 
+/// The largest fractions of a pinned trace buffer seen, as `(used felts, buffer felts)`.
 #[cfg(target_os = "macos")]
-static PINNED_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+static HOST_TRACES_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+#[cfg(target_os = "macos")]
+static STAGED_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
 
-/// Records that `used` felts of a pinned trace buffer of `buffer_len` felts are taken (host
-/// traces, then the staged device inputs), if that is the largest fraction seen.
+/// Records `used` felts of a buffer of `buffer_len` felts in `hw` if that is the largest
+/// fraction seen.
 #[cfg(target_os = "macos")]
-fn note_pinned_trace_buffer_use(used: usize, buffer_len: usize) {
-    let mut hw = PINNED_HIGH_WATER.lock().unwrap_or_else(|e| e.into_inner());
+fn note_high_water(hw: &std::sync::Mutex<(usize, usize)>, used: usize, buffer_len: usize) {
+    let mut hw = hw.lock().unwrap_or_else(|e| e.into_inner());
     // used / buffer_len > hw.0 / hw.1, without division.
     if hw.1 == 0 || (used as u128) * (hw.1 as u128) > (hw.0 as u128) * (buffer_len as u128) {
         *hw = (used, buffer_len);
     }
 }
 
-/// Metal (E-W1b-10): the largest use of a shard's pinned trace buffer seen by this process, as
-/// `(used felts, buffer felts)`: the end of the host traces and of the device inputs staged past
-/// them. `(0, 0)` before the first tracegen. macOS only.
+/// Records the end of the device inputs staged past the host traces ([`InputStager`], which
+/// never stages past the buffer: an input that does not fit is uploaded from where it is).
 #[cfg(target_os = "macos")]
-pub fn pinned_trace_buffer_high_water() -> (usize, usize) {
-    *PINNED_HIGH_WATER.lock().unwrap_or_else(|e| e.into_inner())
+fn note_pinned_trace_buffer_use(used: usize, buffer_len: usize) {
+    note_high_water(&STAGED_HIGH_WATER, used, buffer_len);
+}
+
+/// The use of a shard's pinned trace buffer (E-W1b-10), as `(used felts, buffer felts)`.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinnedTraceBufferUse {
+    /// The largest end of a phase's host traces (checked by [`check_host_traces_fit`]).
+    pub host_traces: (usize, usize),
+    /// The largest end of the staged device inputs past them (bounded by the stager).
+    pub staged: (usize, usize),
+}
+
+/// Metal (E-W1b-10): the largest use of a shard's pinned trace buffer seen by this process. All
+/// zero before the first tracegen. macOS only.
+#[cfg(target_os = "macos")]
+pub fn pinned_trace_buffer_high_water() -> PinnedTraceBufferUse {
+    let read = |m: &std::sync::Mutex<(usize, usize)>| *m.lock().unwrap_or_else(|e| e.into_inner());
+    PinnedTraceBufferUse {
+        host_traces: read(&HOST_TRACES_HIGH_WATER),
+        staged: read(&STAGED_HIGH_WATER),
+    }
 }
 
 /// The output of the host phase of the tracegen.
@@ -2634,9 +2657,10 @@ mod pinned_buffer_bounds_tests {
     fn host_traces_that_fit_are_accepted_and_recorded() {
         check_host_traces_fit("main", 0, 0);
         check_host_traces_fit("main", 100, 100);
-        // Recorded as at least 100 % (other tests in the process may record too).
+        // Recorded as 100 % (other tests in the process may record too, never more than 100 %).
+        assert_eq!(pinned_trace_buffer_high_water().host_traces, (100, 100));
         note_pinned_trace_buffer_use(7, 8);
-        let (used, len) = pinned_trace_buffer_high_water();
+        let (used, len) = pinned_trace_buffer_high_water().staged;
         assert!(len > 0 && used * 8 >= 7 * len, "{used} of {len}");
     }
 

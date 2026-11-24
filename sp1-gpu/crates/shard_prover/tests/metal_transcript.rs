@@ -1228,7 +1228,7 @@ async fn prove_cpu(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
 struct MetalRunInfo {
     phases: Vec<sp1_gpu_shard_prover::metal_phases::ShardPhase>,
     mem: String,
-    pinned: (usize, usize),
+    pinned: sp1_gpu_jagged_tracegen::PinnedTraceBufferUse,
 }
 
 /// The Metal prover's runs, or the sizing refusal (G-BUD: a budget below the 24 GB tier) before
@@ -1306,11 +1306,24 @@ fn phase_report(i: usize, info: &MetalRunInfo) -> String {
         peak.map_or("n/a".to_string(), |b| format!("{b} B ({:.2} GiB)", gib(b)))
     )
     .unwrap();
-    let (used, len) = info.pinned;
+    let pct = |(used, len): (usize, usize)| {
+        if len == 0 {
+            0.0
+        } else {
+            100.0 * used as f64 / len as f64
+        }
+    };
+    let (host, staged) = (info.pinned.host_traces, info.pinned.staged);
     writeln!(
         s,
-        "run {i} pinned trace buffer high water {used} of {len} felts ({:.1} %, E-W1b-10)",
-        if len == 0 { 0.0 } else { 100.0 * used as f64 / len as f64 }
+        "run {i} pinned trace buffer high water (E-W1b-10): host traces {} of {} felts ({:.1} %), \
+         with staged device inputs {} of {} felts ({:.1} %)",
+        host.0,
+        host.1,
+        pct(host),
+        staged.0,
+        staged.1,
+        pct(staged)
     )
     .unwrap();
     s += &info.mem;
