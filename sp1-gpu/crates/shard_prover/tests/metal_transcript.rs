@@ -69,7 +69,7 @@ use sp1_core_machine::{io::SP1Stdin, riscv::RiscvAir, utils::generate_records};
 use sp1_gpu_utils::{Ext, Felt};
 use sp1_hypercube::{
     air::{MachineAir, PROOF_NONCE_NUM_WORDS},
-    prover::{CpuShardProver, PcsProof, SP1InnerPcsProver, SimpleProver},
+    prover::{CpuShardProver, PcsProof, SP1InnerPcsProver, SimpleProver, ZerocheckAir},
     LogUpGkrVerifier, MachineVerifyingKey, SP1InnerPcs, ShardProof, ShardVerifier, SP1SC,
 };
 use sp1_primitives::{fri_params::core_fri_config, SP1GlobalContext};
@@ -610,7 +610,26 @@ pub fn record_transcript(
     vk: &MachineVerifyingKey<PlainGC>,
     proof: &CoreProof<PlainGC>,
 ) -> Transcript {
-    let verifier = core_shard_verifier::<RecordingGC>();
+    record_transcript_with(
+        &core_shard_verifier::<RecordingGC>(),
+        &core_shard_verifier::<PlainGC>(),
+        vk,
+        proof,
+    )
+}
+
+/// [`record_transcript`] for a shard of any machine `A` (V4: the recursion machine), given its
+/// shard verifier for the recording and for the plain context (the same parameters). The proof
+/// type does not depend on the machine.
+pub fn record_transcript_with<A>(
+    verifier: &ShardVerifier<RecordingGC, SP1SC<RecordingGC, A>>,
+    plain_verifier: &ShardVerifier<PlainGC, SP1SC<PlainGC, A>>,
+    vk: &MachineVerifyingKey<PlainGC>,
+    proof: &CoreProof<PlainGC>,
+) -> Transcript
+where
+    A: ZerocheckAir<Felt, Ext>,
+{
     let rvk: MachineVerifyingKey<RecordingGC> = retype(vk);
     let rproof: CoreProof<RecordingGC> = retype(proof);
 
@@ -629,7 +648,7 @@ pub fn record_transcript(
     let log = Log::default();
     let mut challenger = RecordingChallenger::recording(&log);
     let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        staged_verify(&verifier, &rvk, &rproof, &mut challenger, &log)
+        staged_verify(verifier, &rvk, &rproof, &mut challenger, &log)
     }))
     .map_err(|payload| panic_text(payload.as_ref()));
     let staged_events = log.events();
@@ -639,7 +658,6 @@ pub fn record_transcript(
 
     // Guard 2: the recording challenger is transparent. The plain verifier ends in the same
     // challenger state and gives the same verdict.
-    let plain_verifier = core_shard_verifier::<PlainGC>();
     let mut plain = PlainGC::default_challenger();
     vk.observe_into(&mut plain);
     let plain_result = plain_verifier.verify_shard(vk, proof, &mut plain);
@@ -732,13 +750,16 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 /// `ShardVerifier::verify_shard`, one public step at a time so that every recorded operation
 /// carries its stage. The shape checks are left out: `record_transcript` runs the full call first
 /// and uses this replay only for the stage labels of the operations both recorded.
-fn staged_verify(
-    verifier: &ShardVerifier<RecordingGC, CoreSC<RecordingGC>>,
+fn staged_verify<A>(
+    verifier: &ShardVerifier<RecordingGC, SP1SC<RecordingGC, A>>,
     vk: &MachineVerifyingKey<RecordingGC>,
     proof: &CoreProof<RecordingGC>,
     challenger: &mut RecordingChallenger,
     log: &Log,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    A: ZerocheckAir<Felt, Ext>,
+{
     type GC = RecordingGC;
     let max_log_row_count = verifier.jagged_pcs_verifier.max_log_row_count;
 
@@ -778,7 +799,7 @@ fn staged_verify(
         .collect::<BTreeMap<_, _>>();
 
     log.set_stage("logup_gkr");
-    LogUpGkrVerifier::<GC, CoreSC<GC>>::verify_logup_gkr(
+    LogUpGkrVerifier::<GC, SP1SC<GC, A>>::verify_logup_gkr(
         &shard_chips,
         &degrees,
         max_log_row_count,
@@ -1505,10 +1526,24 @@ fn positive_controls(
     proof: &CoreProof<PlainGC>,
     base: &Transcript,
 ) -> String {
+    positive_controls_with(&record_transcript, &[], vk, proof, base)
+}
+
+/// [`positive_controls`] with the transcript recorder of any machine (V4: the recursion
+/// machine's, [`record_transcript_with`]). `kinds` replaces the pinned divergence kind of the
+/// named controls where that machine's verifier stops elsewhere (still in the same stage).
+fn positive_controls_with(
+    record: &dyn Fn(&MachineVerifyingKey<PlainGC>, &CoreProof<PlainGC>) -> Transcript,
+    kinds: &[(&str, DivergenceKind)],
+    vk: &MachineVerifyingKey<PlainGC>,
+    proof: &CoreProof<PlainGC>,
+    base: &Transcript,
+) -> String {
     let mut report = String::new();
     let mut zerocheck_runs = Vec::new();
     for Control { what, stage, kind, proof: p } in mutated_proofs(proof) {
-        let t = record_transcript(vk, &p);
+        let kind = kinds.iter().find(|(name, _)| *name == what).map(|(_, k)| *k).or(kind);
+        let t = record(vk, &p);
         let d = first_divergence(base, &t)
             .unwrap_or_else(|| panic!("positive control {what}: no divergence reported"));
         writeln!(
@@ -2593,4 +2628,736 @@ fn t2p_compare() {
     let ta = Transcript::from_text(&fs::read_to_string(&a).unwrap());
     let tb = Transcript::from_text(&fs::read_to_string(&b).unwrap());
     eprintln!("{}", divergence_report(&a, &ta, &b, &tb));
+}
+
+// ------------------------------------------------------------------------------------------------
+// V4: the recursion machine (compress) on Metal.
+// ------------------------------------------------------------------------------------------------
+//
+// Two fixtures per core fixture (`fib`, `zkop`), both outside the core fixture's goldens:
+// - the **lift shard**: the normalize (lift) program of the fixture's core shard, built as the
+//   worker builds it (`get_normalize_program` with the reduce shape of arity `DEFAULT_ARITY`), fed
+//   the CPU deterministic-grind golden proof `cpu-det/proof.bin` (so the CPU and the Metal recursion
+//   prover prove the same recursion record in either grind mode), executed by the recursion
+//   executor, with its dependencies generated as `RecursionProverWorker` does. Its goldens are in
+//   `<fixture>/lift-cpu-<mode>/`.
+// - the **compressed proof**: the whole guest proven in compressed mode through `SP1LocalNode`,
+//   once with the CPU components (`cpu_worker_builder_with_machine`) and once with the Metal worker
+//   (`try_cuda_worker_builder_with_machine`, the server's builder), with the same core options
+//   (the Metal tier's, at the fixture's threshold). Its transcript is the replay of the final
+//   compress-machine shard proof. Goldens in `<fixture>/compress-cpu-<mode>/`.
+
+type RecProgram = sp1_recursion_executor::RecursionProgram<Felt>;
+type RecRecord = sp1_recursion_executor::ExecutionRecord<Felt>;
+type RecAir = sp1_prover::CompressAir<Felt>;
+
+/// The compress shard verifier (`sp1_prover`'s `RecursionProver::verifier` parameters), for any
+/// context.
+fn compress_shard_verifier<GC>() -> ShardVerifier<GC, SP1SC<GC, RecAir>>
+where
+    GC: IopCtx<F = Felt, EF = Ext>,
+{
+    use sp1_prover::SP1ProverComponents;
+    let plain = sp1_prover::CpuSP1ProverComponents::compress_verifier();
+    ShardVerifier::from_basefold_parameters(
+        *plain.fri_config(),
+        plain.log_stacking_height(),
+        plain.max_log_row_count(),
+        RecAir::compress_machine(),
+    )
+}
+
+/// The positive controls whose divergence kind differs on the compress machine. Its shard proofs
+/// carry exactly `RECURSIVE_PROOF_NUM_PV_ELTS` public values, all observed, so the last one is
+/// not past `num_pv_elts`: the change is observed in the header (a `Mismatch`, not the core
+/// machine's `Length` at the zero-tail check).
+const RECURSION_CONTROL_KINDS: [(&str, DivergenceKind); 1] =
+    [("shape: public_values[last] (past num_pv_elts)", DivergenceKind::Mismatch)];
+
+/// [`record_transcript`] for a compress-machine shard proof.
+fn record_compress_transcript(
+    vk: &MachineVerifyingKey<PlainGC>,
+    proof: &CoreProof<PlainGC>,
+) -> Transcript {
+    record_transcript_with(
+        &compress_shard_verifier::<RecordingGC>(),
+        &compress_shard_verifier::<PlainGC>(),
+        vk,
+        proof,
+    )
+}
+
+/// The lift shard of the fixture (see above): its program, its record, and a summary (chip
+/// heights, public values, the input proof's hash) that every run checks.
+struct LiftShard {
+    program: Arc<RecProgram>,
+    record: RecRecord,
+    summary: serde_json::Value,
+}
+
+fn lift_shard() -> LiftShard {
+    use sp1_prover::SP1ProverComponents;
+    use sp1_recursion_circuit::witness::Witnessable;
+    let dir = fixture_dir();
+    let input_path = dir.join("cpu-det/proof.bin");
+    let input = fs::read(&input_path).unwrap_or_else(|e| {
+        panic!("{}: {e} (run T2P_DET=1 t2p.sh cpu first)", input_path.display())
+    });
+    let (vk, proof): (MachineVerifyingKey<PlainGC>, CoreProof<PlainGC>) =
+        serde_json::from_slice(&input).unwrap();
+    // The core shard's shape, as the core worker takes it (`shape_from_record`) from the record
+    // it proved: the fixture's CPU record, checked against its manifest.
+    let core_record = fixture_record(false);
+    let core_verifier = sp1_prover::CpuSP1ProverComponents::core_verifier(RiscvAir::machine());
+    let shape = sp1_hypercube::prover::shape_from_record(&core_verifier, &core_record)
+        .expect("the core shard has no shape");
+    drop(core_record);
+    let t = Instant::now();
+    let recursive_core = sp1_prover::recursion::recursive_verifier::<
+        SP1GlobalContext,
+        _,
+        sp1_recursion_compiler::config::InnerConfig,
+    >(core_verifier.shard_verifier());
+    let reduce_shape = sp1_prover::shapes::SP1RecursionProofShape::retrieve_or_compute_reduce_shape(
+        RiscvAir::machine(),
+        sp1_prover::shapes::DEFAULT_ARITY,
+    );
+    let program = sp1_prover::worker::get_normalize_program(
+        sp1_hypercube::SP1VerifyingKey { vk: vk.clone() },
+        &core_verifier,
+        &recursive_core,
+        &shape,
+        &reduce_shape,
+    );
+    let build_secs = t.elapsed().as_secs_f64();
+    // The witness as `get_normalize_witness` writes it for a core shard of a proof without
+    // deferred proofs (`DeferredInputs::initial_deferred_digest()` is zero), not complete.
+    let vk_root =
+        sp1_prover::recursion::RecursionVks::new(None, sp1_prover::shapes::DEFAULT_ARITY, true)
+            .root();
+    let witness = sp1_recursion_circuit::machine::SP1NormalizeWitnessValues::<
+        SP1GlobalContext,
+        sp1_hypercube::SP1PcsProofInner,
+    > {
+        vk,
+        shard_proofs: vec![proof],
+        is_complete: false,
+        vk_root,
+        reconstruct_deferred_digest: [Felt::zero(); 8],
+        num_deferred_proofs: Felt::zero(),
+    };
+    let mut stream = Vec::new();
+    Witnessable::<sp1_recursion_compiler::config::InnerConfig>::write(&witness, &mut stream);
+    let t = Instant::now();
+    let mut runtime = sp1_recursion_executor::Executor::<Felt, Ext, _>::new(
+        program.clone(),
+        sp1_hypercube::inner_perm(),
+    );
+    runtime.witness_stream = stream.into();
+    runtime.run().expect("the normalize program failed");
+    let mut record = runtime.record;
+    sp1_prover::CpuSP1ProverComponents::compress_verifier()
+        .machine()
+        .generate_dependencies(std::iter::once(&mut record), None);
+    let exec_secs = t.elapsed().as_secs_f64();
+    let machine = RecAir::compress_machine();
+    let heights = machine
+        .chips()
+        .iter()
+        .filter_map(|c| c.num_rows(&record).map(|n| (c.name().to_string(), n)))
+        .collect::<BTreeMap<_, _>>();
+    let area: usize = machine
+        .chips()
+        .iter()
+        .filter_map(|c| heights.get(c.name()).map(|&h| h * (c.width() + c.preprocessed_width())))
+        .sum();
+    let public_values = record.public_values.as_array().map(|f| f.as_canonical_u32()).to_vec();
+    let summary = serde_json::json!({
+        "input": "cpu-det/proof.bin",
+        "input_sha256": sha256_hex(&input_path),
+        "program_instructions": program.inner.iter().count(),
+        "chip_heights": heights,
+        "trace_area_main_plus_preprocessed": area,
+        "public_values_fnv": fnv_json(&public_values),
+    });
+    eprintln!(
+        "t2p: lift shard of {}: program built in {build_secs:.2} s, executed in {exec_secs:.2} s, \
+         trace area {area}",
+        fixture_name()
+    );
+    LiftShard { program, record, summary }
+}
+
+/// One recursion shard proof: `setup_and_prove_shard`, as the recursion prover worker runs a
+/// normalize program.
+async fn prove_lift_cpu(shard: &LiftShard, runs: usize) -> Vec<ProofRun> {
+    use sp1_hypercube::prover::{AirProver, ProverSemaphore};
+    let prover = CpuShardProver::<PlainGC, SP1InnerPcs, SP1InnerPcsProver, RecAir>::new(
+        compress_shard_verifier::<PlainGC>(),
+    );
+    let mut out = Vec::new();
+    for i in 0..runs {
+        let t = Instant::now();
+        let (vk, proof, _permit) = prover
+            .setup_and_prove_shard(
+                shard.program.clone(),
+                shard.record.clone(),
+                None,
+                ProverSemaphore::new(1),
+            )
+            .await;
+        let prove_secs = t.elapsed().as_secs_f64();
+        eprintln!("t2p: cpu lift run {i}: setup and prove {prove_secs:.2} s");
+        out.push(ProofRun { vk, proof, setup_secs: 0.0, prove_secs });
+    }
+    out
+}
+
+async fn prove_lift_metal(
+    shard: &LiftShard,
+    runs: usize,
+) -> Result<Vec<(ProofRun, MetalRunInfo)>, sp1_gpu_prover::metal_tier::MetalSizingError> {
+    use sp1_hypercube::prover::{AirProver, ProverSemaphore};
+    // The worker builder's refusal first (G-BUD); `recursion_prover_and_verifier` panics instead.
+    sp1_gpu_prover::check_gpu_sizing()?;
+    let program = shard.program.clone();
+    let record = shard.record.clone();
+    let out = sp1_gpu_cudart::run_in_place(move |scope| async move {
+        let (prover, verifier) = sp1_gpu_prover::recursion_prover_and_verifier(scope).await;
+        eprintln!("t2p: {}", memory_line("recursion prover built").trim_end());
+        let plain = compress_shard_verifier::<PlainGC>();
+        assert_eq!(verifier.log_stacking_height(), plain.log_stacking_height());
+        assert_eq!(verifier.max_log_row_count(), plain.max_log_row_count());
+        let mut out = Vec::new();
+        for i in 0..runs {
+            let t = Instant::now();
+            let (vk, proof, _permit) = prover
+                .setup_and_prove_shard(
+                    program.clone(),
+                    record.clone(),
+                    None,
+                    ProverSemaphore::new(1),
+                )
+                .await;
+            let prove_secs = t.elapsed().as_secs_f64();
+            eprintln!("t2p: metal lift run {i}: setup and prove {prove_secs:.2} s");
+            let info = MetalRunInfo {
+                phases: sp1_gpu_shard_prover::metal_phases::last_shard_phases(),
+                mem: memory_line(&format!("after lift run {i}")),
+                pinned: sp1_gpu_jagged_tracegen::pinned_trace_buffer_high_water(),
+            };
+            out.push((ProofRun { vk, proof, setup_secs: 0.0, prove_secs }, info));
+        }
+        out
+    })
+    .await
+    .await
+    .unwrap();
+    Ok(out)
+}
+
+/// The lift shard's summary, written next to its CPU golden and checked by every later run.
+fn check_lift_summary(dir: &Path, summary: &serde_json::Value, report: &mut String) {
+    let path = dir.join("lift-manifest.json");
+    if path.exists() {
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(&stored, summary, "the lift shard differs from the one of {}", path.display());
+        writeln!(report, "lift shard equal to {}", path.display()).unwrap();
+    } else {
+        write_text(&path, &serde_json::to_string_pretty(summary).unwrap());
+        writeln!(report, "lift shard summary written: {}", path.display()).unwrap();
+    }
+    writeln!(report, "lift shard: {summary}").unwrap();
+}
+
+/// Writes the CPU golden (`out_dir/{transcript.txt,proof.bin}`) once, then compares with it:
+/// equal in the deterministic-grind mode, equal up to a grind otherwise.
+fn cpu_golden(out_dir: &Path, t: &Transcript, bytes: &[u8], det: bool, report: &mut String) {
+    let golden = out_dir.join("transcript.txt");
+    if !golden.exists() || std::env::var("T2P_UPDATE").is_ok_and(|v| v == "1") {
+        write_text(&golden, &t.to_text());
+        fs::write(out_dir.join("proof.bin"), bytes).unwrap();
+        writeln!(report, "golden written: {}", golden.display()).unwrap();
+        return;
+    }
+    let stored = Transcript::from_text(&fs::read_to_string(&golden).unwrap());
+    let d = first_divergence(&stored, t);
+    let stored_bytes = fs::read(out_dir.join("proof.bin")).unwrap();
+    writeln!(
+        report,
+        "vs stored golden: {}; proof bytes {}",
+        d.as_ref().map_or("transcripts equal".to_string(), |d| format!(
+            "divergence at {} ({:?}, stage {})",
+            d.index, d.kind, d.stage
+        )),
+        if stored_bytes == bytes { "equal" } else { "differ" }
+    )
+    .unwrap();
+    if det {
+        assert!(
+            d.is_none() && stored_bytes == bytes,
+            "differs from the stored golden\n{report}{}",
+            divergence_report("golden", &stored, "run0", t)
+        );
+    } else if let Some(d) = d {
+        assert_eq!(d.kind, DivergenceKind::GrindWitness, "{report}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "V4 CPU recursion (lift shard) runs; run via sp1-gpu/tools/metal/t2p/t2p.sh lift-cpu"]
+async fn t2p_lift_cpu() {
+    let dir = fixture_dir();
+    let runs = repeat_count(2);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = dir.join(format!("lift-cpu-{mode}"));
+    let mut report = format!(
+        "# T2' (V4) CPU lift-shard run, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+    let shard = lift_shard();
+    check_lift_summary(&dir, &shard.summary, &mut report);
+    let proofs = prove_lift_cpu(&shard, runs).await;
+    let mut transcripts = Vec::new();
+    let mut bytes = Vec::new();
+    for (i, run) in proofs.iter().enumerate() {
+        let t = Instant::now();
+        let transcript = record_compress_transcript(&run.vk, &run.proof);
+        writeln!(
+            report,
+            "run {i}: setup and prove {:.2} s, replay {:.2} s, {} events, {} grind checks, stages {:?}, verdict {}",
+            run.prove_secs,
+            t.elapsed().as_secs_f64(),
+            transcript.events.len(),
+            transcript.grind_count(),
+            transcript.stage_counts(),
+            transcript.error.as_deref().unwrap_or("ok"),
+        )
+        .unwrap();
+        assert!(transcript.error.is_none(), "the CPU lift proof does not verify: {report}");
+        bytes.push(proof_bytes(run));
+        transcripts.push(transcript);
+    }
+    compare_repeats("cpu lift", &transcripts, &bytes, &mut report);
+    writeln!(
+        report,
+        "public values: {} in the proof, RECURSIVE_PROOF_NUM_PV_ELTS {}",
+        proofs[0].proof.public_values.len(),
+        sp1_recursion_executor::RECURSIVE_PROOF_NUM_PV_ELTS
+    )
+    .unwrap();
+    report += &positive_controls_with(
+        &record_compress_transcript,
+        &RECURSION_CONTROL_KINDS,
+        &proofs[0].vk,
+        &proofs[0].proof,
+        &transcripts[0],
+    );
+    cpu_golden(&out_dir, &transcripts[0], &bytes[0], det, &mut report);
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+}
+
+#[tokio::test]
+#[ignore = "V4 Metal recursion (lift shard) runs; run via sp1-gpu/tools/metal/t2p/t2p.sh lift-metal"]
+async fn t2p_lift_metal() {
+    let dir = fixture_dir();
+    let runs = repeat_count(1);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let golden_dir = dir.join(format!("lift-cpu-{mode}"));
+    let golden_path = golden_dir.join("transcript.txt");
+    let golden =
+        Transcript::from_text(&fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!("{}: {e} (run t2p.sh lift-cpu first)", golden_path.display())
+        }));
+    let out_dir = dir.join(format!("lift-metal-{mode}"));
+    let mut report = format!(
+        "# T2' (V4) Metal lift-shard run, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+    let shard = lift_shard();
+    check_lift_summary(&dir, &shard.summary, &mut report);
+    let proofs = prove_lift_metal(&shard, runs)
+        .await
+        .unwrap_or_else(|e| panic!("the Metal prover refused this budget: {e}"));
+    let mut transcripts = Vec::new();
+    let mut bytes = Vec::new();
+    for (i, (run, info)) in proofs.iter().enumerate() {
+        report += &phase_report(i, info);
+        writeln!(report, "run {i} pinned trace buffer (process high water): {:?}", info.pinned)
+            .unwrap();
+        let transcript = record_compress_transcript(&run.vk, &run.proof);
+        write_text(&out_dir.join(format!("transcript-{i}.txt")), &transcript.to_text());
+        writeln!(report, "run {i}: setup and prove {:.2} s", run.prove_secs).unwrap();
+        report += &divergence_report("cpu", &golden, "metal", &transcript);
+        bytes.push(proof_bytes(run));
+        transcripts.push(transcript);
+    }
+    report += &phase_summary(
+        &proofs.iter().map(|(_, info)| info).collect::<Vec<_>>(),
+        &proofs.iter().map(|(run, _)| run.prove_secs).collect::<Vec<_>>(),
+    );
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    for (i, t) in transcripts.iter().enumerate() {
+        writeln!(
+            report,
+            "metal lift run {i}: {}",
+            metal_run_problem(det, &golden, t).as_deref().unwrap_or("accepted")
+        )
+        .unwrap();
+    }
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+    for (i, t) in transcripts.iter().enumerate() {
+        if let Some(problem) = metal_run_problem(det, &golden, t) {
+            panic!(
+                "Metal lift run {i}: {problem}\n{report}{}",
+                divergence_report("cpu", &golden, "metal", t)
+            );
+        }
+        if det {
+            let cpu_bytes = fs::read(golden_dir.join("proof.bin")).unwrap();
+            assert!(
+                bytes[i] == cpu_bytes,
+                "Metal lift run {i}: proof bytes differ from the CPU golden\n{report}"
+            );
+        }
+    }
+    let before = report.len();
+    compare_repeats("metal lift", &transcripts, &bytes, &mut report);
+    eprintln!("{}", &report[before..]);
+}
+
+/// One whole compressed proof through a local node, with what it took.
+struct CompressRun {
+    proof: sp1_prover::worker::ProofFromNetwork,
+    secs: f64,
+    verified: Result<(), String>,
+    mem: String,
+}
+
+/// The guest and input of the fixture, as the worker writes the input.
+fn fixture_guest() -> (Vec<u8>, SP1Stdin) {
+    let spec = spec(&fixture_name());
+    check_threshold_env(&spec);
+    let elf_path = elf_dir().join(spec.elf);
+    let elf = fs::read(&elf_path).unwrap_or_else(|e| panic!("{}: {e}", elf_path.display()));
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture_dir().join("manifest.json")).expect("fixture manifest"),
+    )
+    .unwrap();
+    assert_eq!(manifest["elf_sha256"].as_str().unwrap(), sha256_hex(&elf_path), "the ELF changed");
+    let mut stdin = SP1Stdin::new();
+    stdin.write_slice(&spec.input.to_le_bytes());
+    (elf, stdin)
+}
+
+/// The core options of both nodes: the Metal worker's (`try_local_gpu_opts`, at the fixture's
+/// threshold through `SP1_GPU_ELEMENT_THRESHOLD`), with `global_dependencies_opt` off for the CPU
+/// components (whose tracegen does not count the Global chip's byte lookups).
+fn compress_opts(global_dependencies_opt: bool) -> SP1CoreOpts {
+    let spec = spec(&fixture_name());
+    let mut opts = sp1_gpu_prover::try_local_gpu_opts()
+        .unwrap_or_else(|e| panic!("the Metal tier refused this budget: {e}"));
+    assert_eq!(
+        opts.sharding_threshold.element_threshold, spec.element_threshold,
+        "set SP1_GPU_ELEMENT_THRESHOLD={} (t2p.sh does)",
+        spec.element_threshold
+    );
+    opts.global_dependencies_opt = global_dependencies_opt;
+    opts
+}
+
+async fn prove_compressed(
+    node: &sp1_prover::worker::SP1LocalNode,
+    elf: &[u8],
+    stdin: &SP1Stdin,
+    runs: usize,
+    label: &str,
+) -> (sp1_hypercube::SP1VerifyingKey, Vec<CompressRun>) {
+    let vk = node.setup(elf).await.expect("setup");
+    let mut out = Vec::new();
+    for i in 0..runs {
+        let t = Instant::now();
+        let proof = node
+            .prove_with_mode(
+                elf,
+                stdin.clone(),
+                sp1_core_executor::SP1Context::default(),
+                sp1_prover_types::network_base_types::ProofMode::Compressed,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label} compressed proof {i}: {e:#}"));
+        let secs = t.elapsed().as_secs_f64();
+        let verified = node.verify(&vk, &proof.proof).map_err(|e| format!("{e:#}"));
+        let mem = memory_line(&format!("after {label} compressed run {i}"));
+        eprintln!(
+            "t2p: {label} compressed run {i}: {secs:.2} s, verify {}",
+            verified.as_ref().err().map_or("ok", |e| e.as_str())
+        );
+        out.push(CompressRun { proof, secs, verified, mem });
+    }
+    (vk, out)
+}
+
+/// The compress-machine shard proof of a compressed proof, and its transcript.
+fn compressed_shard(
+    run: &CompressRun,
+) -> (MachineVerifyingKey<PlainGC>, CoreProof<PlainGC>, Transcript) {
+    let sp1_prover::worker::SP1Proof::Compressed(rp) = &run.proof.proof else {
+        panic!("not a compressed proof: {}", run.proof.proof)
+    };
+    let vk: MachineVerifyingKey<PlainGC> = retype(&rp.vk);
+    let proof: CoreProof<PlainGC> = retype(&rp.proof);
+    let t = record_compress_transcript(&vk, &proof);
+    (vk, proof, t)
+}
+
+/// A compressed proof's bytes: the proof (compress vk, shard proof and vk Merkle proof) and the
+/// public values, as JSON.
+fn compressed_bytes(run: &CompressRun) -> Vec<u8> {
+    serde_json::to_vec(&(&run.proof.proof, run.proof.public_values.as_slice())).unwrap()
+}
+
+fn compress_report(label: &str, runs: &[CompressRun], transcripts: &[Transcript]) -> String {
+    use std::borrow::Borrow;
+    let mut s = String::new();
+    // What the compressed proof covers: its public values, and whether its vk is the lift
+    // program's (one normalize proof, no compose) or another (a compose program's).
+    if let Some(r) = runs.first() {
+        let (vk, proof, _) = compressed_shard(r);
+        let pv: &sp1_recursion_executor::RecursionPublicValues<Felt> =
+            proof.public_values.as_slice().borrow();
+        let lift_vk = fs::read(fixture_dir().join("lift-cpu-det/proof.bin")).ok().map(|b| {
+            serde_json::from_slice::<(MachineVerifyingKey<PlainGC>, CoreProof<PlainGC>)>(&b)
+                .unwrap()
+                .0
+        });
+        writeln!(
+            s,
+            "{label} compressed proof: num_included_shard {}, is_complete {}, contains_first_shard              {}, vk {} the fixture's shard-0 lift vk",
+            pv.num_included_shard,
+            pv.is_complete,
+            pv.contains_first_shard,
+            match &lift_vk {
+                Some(l) if *l == vk => "equals",
+                Some(_) => "differs from (a compose program's)",
+                None => "not compared with",
+            }
+        )
+        .unwrap();
+    }
+    for (i, (r, t)) in runs.iter().zip(transcripts).enumerate() {
+        writeln!(
+            s,
+            "{label} run {i}: {:.2} s, node verify {}, {} events, {} grind checks, stages {:?}, \
+             replay verdict {}",
+            r.secs,
+            r.verified.as_ref().err().map_or("ok", |e| e.as_str()),
+            t.events.len(),
+            t.grind_count(),
+            t.stage_counts(),
+            t.error.as_deref().unwrap_or("ok"),
+        )
+        .unwrap();
+        s += &r.mem;
+    }
+    let secs = runs.iter().skip(1).map(|r| r.secs).collect::<Vec<_>>();
+    if !secs.is_empty() {
+        let (min, med, max) = min_median_max(&secs);
+        writeln!(s, "{label} compressed proof time, runs 1..: min {min:.2} / median {med:.2} / max {max:.2} s")
+            .unwrap();
+    }
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "V4 CPU compressed proof; run via sp1-gpu/tools/metal/t2p/t2p.sh compress-cpu"]
+async fn t2p_compress_cpu() {
+    let dir = fixture_dir();
+    let runs = repeat_count(1);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = dir.join(format!("compress-cpu-{mode}"));
+    let mut report = format!(
+        "# T2' (V4) CPU compressed proof, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+    let (elf, stdin) = fixture_guest();
+    let opts = compress_opts(false);
+    writeln!(report, "core opts: {opts:?}").unwrap();
+    // One core worker and one recursion prover worker (each CPU shard proof holds up to ~17 GiB
+    // here), unless set.
+    let builder = sp1_prover::worker::cpu_worker_builder_with_machine(RiscvAir::machine())
+        .with_core_opts(opts)
+        .with_config(|c| {
+            if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
+                c.prover_config.core_prover_config.num_core_workers = 1;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_RECURSION_PROVER_WORKERS").is_none() {
+                c.prover_config.recursion_prover_config.num_recursion_prover_workers = 1;
+            }
+        });
+    let node = sp1_prover::worker::SP1LocalNodeBuilder::from_worker_client_builder(builder)
+        .build()
+        .await
+        .expect("CPU node");
+    let (_vk, proofs) = prove_compressed(&node, &elf, &stdin, runs, "cpu").await;
+    let transcripts = proofs.iter().map(|r| compressed_shard(r).2).collect::<Vec<_>>();
+    let bytes = proofs.iter().map(compressed_bytes).collect::<Vec<_>>();
+    report += &compress_report("cpu", &proofs, &transcripts);
+    for (i, r) in proofs.iter().enumerate() {
+        assert!(r.verified.is_ok(), "CPU compressed run {i} does not verify\n{report}");
+    }
+    compare_repeats("cpu compressed", &transcripts, &bytes, &mut report);
+    cpu_golden(&out_dir, &transcripts[0], &bytes[0], det, &mut report);
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "V4 Metal compressed proof; run via sp1-gpu/tools/metal/t2p/t2p.sh compress-metal"]
+async fn t2p_compress_metal() {
+    let dir = fixture_dir();
+    let runs = repeat_count(1);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = dir.join(format!("compress-metal-{mode}"));
+    let mut report = format!(
+        "# T2' (V4) Metal compressed proof, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    );
+    // In the deterministic-grind mode the CPU golden must exist; in race mode it is optional
+    // (the whole proof differs after the first core shard's first grind, so only its verdict and
+    // shape are compared).
+    let golden_dir = dir.join(format!("compress-cpu-{mode}"));
+    let golden = fs::read_to_string(golden_dir.join("transcript.txt"))
+        .ok()
+        .map(|text| Transcript::from_text(&text));
+    assert!(
+        !det || golden.is_some(),
+        "no CPU golden in {} (run compress-cpu)",
+        golden_dir.display()
+    );
+    let (elf, stdin) = fixture_guest();
+    writeln!(report, "core opts: {:?}", compress_opts(true)).unwrap();
+    let (proofs, high_water) = sp1_gpu_cudart::run_in_place(move |scope| async move {
+        let builder =
+            sp1_gpu_prover::try_cuda_worker_builder_with_machine(scope, RiscvAir::machine())
+                .await
+                .unwrap_or_else(|e| panic!("the Metal worker refused this budget: {e}"));
+        let node = sp1_prover::worker::SP1LocalNodeBuilder::from_worker_client_builder(builder)
+            .build()
+            .await
+            .expect("Metal node");
+        eprintln!("t2p: {}", memory_line("Metal node built").trim_end());
+        let (_vk, proofs) = prove_compressed(&node, &elf, &stdin, runs, "metal").await;
+        (proofs, sp1_gpu_jagged_tracegen::pinned_trace_buffer_high_water())
+    })
+    .await
+    .await
+    .unwrap();
+    let shards = proofs.iter().map(compressed_shard).collect::<Vec<_>>();
+    let transcripts = shards.iter().map(|s| s.2.clone()).collect::<Vec<_>>();
+    let bytes = proofs.iter().map(compressed_bytes).collect::<Vec<_>>();
+    report += &compress_report("metal", &proofs, &transcripts);
+    writeln!(report, "pinned trace buffer high water (process): {high_water:?}").unwrap();
+    for (i, t) in transcripts.iter().enumerate() {
+        write_text(&out_dir.join(format!("transcript-{i}.txt")), &t.to_text());
+        if let Some(golden) = &golden {
+            report += &divergence_report("cpu", golden, "metal", t);
+        }
+    }
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    let cpu_bytes = det.then(|| fs::read(golden_dir.join("proof.bin")).unwrap());
+    let mut problems = Vec::new();
+    for (i, (r, t)) in proofs.iter().zip(&transcripts).enumerate() {
+        let problem = if let Err(e) = &r.verified {
+            Some(format!("the node verifier rejects it: {e}"))
+        } else if let Some(e) = &t.error {
+            Some(format!("the compress shard verifier rejects it: {e}"))
+        } else if let (Some(golden), Some(cpu_bytes)) = (&golden, &cpu_bytes) {
+            metal_run_problem(true, golden, t).or_else(|| {
+                (bytes[i] != *cpu_bytes)
+                    .then(|| "proof bytes differ from the CPU golden".to_string())
+            })
+        } else {
+            None
+        };
+        writeln!(report, "metal compressed run {i}: {}", problem.as_deref().unwrap_or("accepted"))
+            .unwrap();
+        if let Some(p) = problem {
+            problems.push(format!("run {i}: {p}"));
+        }
+    }
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+    assert!(problems.is_empty(), "{problems:?}\n{report}");
+    if det {
+        let before = report.len();
+        compare_repeats("metal compressed", &transcripts, &bytes, &mut report);
+        eprintln!("{}", &report[before..]);
+    }
+}
+
+/// G-BUD (V4): under a working-set budget below the 24 GB tier the Metal worker builder (the
+/// server's; it builds the compress prover with the core one) refuses with the budget error,
+/// without a panic and before anything is allocated. Run as `t2p.sh compress-refuse`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "V4 G-BUD refusal; run via sp1-gpu/tools/metal/t2p/t2p.sh compress-refuse"]
+async fn t2p_compress_metal_refuses() {
+    let budget: u64 = std::env::var("SP1_METAL_MAX_WORKING_SET_BYTES")
+        .expect("set SP1_METAL_MAX_WORKING_SET_BYTES (t2p.sh does from T2P_BUDGET)")
+        .parse()
+        .expect("SP1_METAL_MAX_WORKING_SET_BYTES in bytes");
+    let outcome = tokio::spawn(async {
+        sp1_gpu_cudart::run_in_place(|scope| async move {
+            let (free_before, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+            let r =
+                sp1_gpu_prover::try_cuda_worker_builder_with_machine(scope, RiscvAir::machine())
+                    .await
+                    .map(|_| ());
+            let (free_after, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+            (r, free_before, free_after)
+        })
+        .await
+        .await
+        .unwrap()
+    })
+    .await;
+    let report = match &outcome {
+        Err(join) => panic!("the Metal worker builder panicked instead of refusing: {join}"),
+        Ok((Ok(()), ..)) => {
+            panic!("the Metal worker was built under a {:.2} GiB budget", gib(budget))
+        }
+        Ok((Err(e), free_before, free_after)) => format!(
+            "# T2' (V4) G-BUD refusal of the worker builder, fixture {}\n{}refused cleanly: {e}\n\
+             budget {budget} B ({:.2} GiB), allocator free before {free_before} B, after \
+             {free_after} B\n{}",
+            fixture_name(),
+            env_echo(),
+            gib(budget),
+            memory_line("after the refusal")
+        ),
+    };
+    eprintln!("{report}");
+    write_text(
+        &fixture_dir()
+            .join(format!("metal-budget/compress-refuse-report-{}.txt", std::process::id())),
+        &report,
+    );
+    let (r, free_before, free_after) = outcome.unwrap();
+    let e = r.unwrap_err();
+    assert_eq!(e.budget, budget);
+    assert!(e.budget < e.min_budget);
+    assert_eq!(free_after, free_before, "the refusal allocated device memory");
 }

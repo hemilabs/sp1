@@ -2,7 +2,7 @@
 # T2′ (docs/metal-port/PLAN.md section 6): the recording-challenger transcript harness,
 # sp1-gpu/crates/shard_prover/tests/metal_transcript.rs, run under gpu-run.
 #
-# usage: t2p.sh <capture|cpu|metal|commit|refuse|compare|unit> [fixture]   fixture: fib (default) or zkop
+# usage: t2p.sh <capture|cpu|metal|commit|refuse|lift-cpu|lift-metal|compress-cpu|compress-metal|compress-refuse|compare|unit> [fixture]   fixture: fib (default) or zkop
 #
 #   capture  execute the fixture guest, pick the shard, write $T2P_FIXTURE_ROOT/<fixture>/manifest.json
 #   cpu      CPU prover, T2P_REPEAT runs (default 2), replay guards, positive controls, golden
@@ -11,6 +11,14 @@
 #            vk, main commitment and vk/header transcript stages
 #   refuse   G-BUD (I6): the Metal prover under T2P_BUDGET bytes (default 11489037516, 10.7 GiB, a
 #            16 GB Mac) must refuse with the budget error, no panic, nothing allocated
+#   lift-cpu        V4: the recursion (compress) machine's lift shard of the fixture (its normalize program
+#                   fed cpu-det/proof.bin) with the CPU prover, T2P_REPEAT runs (default 2), replay guards,
+#                   positive controls, golden <fixture>/lift-cpu-<mode>/
+#   lift-metal      V4: the same lift shard with the Metal recursion prover, against that golden
+#   compress-cpu    V4: the fixture's whole guest in compressed mode through a local node with the CPU
+#                   components, T2P_REPEAT runs (default 1), golden <fixture>/compress-cpu-<mode>/
+#   compress-metal  V4: the same with the Metal worker (the server's builder), against that golden
+#   compress-refuse V4 G-BUD: the Metal worker builder under T2P_BUDGET (default 10.7 GiB) must refuse
 #   compare  T2P_A vs T2P_B (two transcript.txt files)
 #   unit     the harness's own unit tests
 #
@@ -22,7 +30,7 @@
 # through gpu-run: capture, metal, commit and refuse as heavy (exclusive), cpu as --huge (CPU-path proving needs
 # host memory), unit and compare as --light. Never run two of these at once.
 set -euo pipefail
-cmd="${1:?usage: t2p.sh <capture|cpu|metal|commit|refuse|compare|unit> [fixture]}"
+cmd="${1:?usage: t2p.sh <capture|cpu|metal|commit|refuse|lift-cpu|lift-metal|compress-cpu|compress-metal|compress-refuse|compare|unit> [fixture]}"
 fixture="${2:-fib}"
 repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 # shellcheck disable=SC1091
@@ -38,7 +46,7 @@ mkdir -p "$logdir"
 # buffers); the harness asserts both equal the fixture's threshold.
 threshold="${T2P_ELEMENT_THRESHOLD:-134217728}"
 export ELEMENT_THRESHOLD="$threshold" SP1_GPU_ELEMENT_THRESHOLD="$threshold"
-[ "$cmd" != refuse ] || T2P_BUDGET="${T2P_BUDGET:-11489037516}"
+case "$cmd" in refuse|compress-refuse) T2P_BUDGET="${T2P_BUDGET:-11489037516}" ;; esac
 [ -z "${T2P_BUDGET:-}" ] || export SP1_METAL_MAX_WORKING_SET_BYTES="$T2P_BUDGET"
 if [ "${T2P_DET:-0}" = 1 ]; then export SP1_METAL_DETERMINISTIC_GRIND=1; mode=det; else unset SP1_METAL_DETERMINISTIC_GRIND; mode=race; fi
 
@@ -61,6 +69,11 @@ case "$cmd" in
   metal)   class=(); test=t2p_metal ;;
   commit)  class=(); test=t2p_metal_commit ;;
   refuse)  class=(); test=t2p_metal_refuses ;;
+  lift-cpu)        class=(--huge); test=t2p_lift_cpu ;;
+  lift-metal)      class=(); test=t2p_lift_metal ;;
+  compress-cpu)    class=(--huge); test=t2p_compress_cpu ;;
+  compress-metal)  class=(); test=t2p_compress_metal ;;
+  compress-refuse) class=(); test=t2p_compress_metal_refuses ;;
   compare) class=(--light); test=t2p_compare ;;
   unit)    class=(--light); test="" ;;
   *) echo "unknown command $cmd" >&2; exit 2 ;;

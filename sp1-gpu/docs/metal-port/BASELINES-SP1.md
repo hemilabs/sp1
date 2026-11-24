@@ -735,3 +735,18 @@ compress/shrink/wrap, gnark CPU): Metal compress/wrap (V4/V5) will change those 
   allocator (one run), so the default stays the system allocator.
 - T2′ (det) after V3's buffer change: zkop and fib 20/20 byte-equal to `cpu-det`, zkop under G-VAL
   1/1.
+
+### W3 V4: compress (recursion machine) on Metal (item measurements, not a gate run)
+
+Item runs on 2026-11-23/24 at branch `sp1metal/V4`, loaded machine (load average 5–24 from other
+agents), memguard running, gpu-run's default 16 GiB budget (24 GB tier) unless stated; fixtures at
+2^27 (`t2p.sh`). Logs: `scratch/sp1/W3/V4/logs/`. Recorded, not benchmarks.
+
+| What | CPU | Metal | Notes |
+|---|---|---|---|
+| Lift (normalize) shard of fib / zkop shard 0, setup + prove (`setup_and_prove_shard`) | 5.1–7.9 s / 5.3–6.6 s | **0.383 s** median (0.381–0.385, runs 1–19; run 0 0.49 s), both | trace area 89,451,728 (reduce shape, the same for both); 13,921 transcript events |
+| Lift shard, Metal phases (median, 19 runs) | — | tracegen 83 ms, commit 68, logup_gkr 90, zerocheck 58, jagged_sumcheck 19, jagged_eval 4.6, basefold 58 | peak GPU-resident 4.65 GiB; pinned recursion buffer 66.6 % (89,451,728 of 2^27 felts) |
+| Compressed proof, in-process local node, fib (2 core shards + compose) | 26.5–26.8 s | **1.69–1.70 s** (runs 1–19) | CPU peak RSS 17.5 GiB (1 core worker, 1 recursion worker) |
+| Compressed proof, in-process, zkop-mix(200) (3 shards + compose) | 45.5 s (80.4 s first run) | **2.73–2.75 s** (runs 1–19) | CPU peak RSS 23.4 GiB; Metal process `phys_footprint` ≤ 16.5 GiB |
+| Compressed through `sp1-gpu-server-metal` (client time), zkop-mix(200) | hybrid (V2) 21.6 s | **2.75–2.92 s** | server `metal-mem`: GPU-resident peak **12.80 GiB**, `phys_footprint` 16.4–16.6 GiB |
+| Compressed through the server, zkop-mix(3202) (the scoring program's input) | CPU reference 441 s `stark_secs` (E-W0-2, other settings) | **23.37–23.52 s** (2 runs) | same `metal-mem` peaks; includes execution; not V8's `stark_secs` protocol |
