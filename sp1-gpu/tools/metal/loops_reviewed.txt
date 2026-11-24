@@ -24,9 +24,8 @@ crates/sys/metal/tests/fields/f1_kb31_bench.metal | for (uint k = 0; k < F1_BENC
 crates/sys/metal/tests/fields/f1_kb31_bench.metal | for (uint k = 0; k < F1_BENCH_EXT_ROUNDS; k++) | 1 | F1 benchmark (test library only): x *= y on one ext aggregate, operator inline; checked bit-exact by F1
 crates/sys/metal/tests/fields/f1_kb31_conformance.metal | for (uint k = 0; k < 12; k++) | 1 | f1_constants (test library only): copies a constant table to device memory, no private array
 crates/sys/metal/tests/fields/f1_kb31_conformance.metal | for (uint k = 0; k < 6; k++) | 1 | f1_constants (test library only): constant table to device memory, no private array
-# compat.h (F3) loops, reviewed by K1 (2026-11-23), the first kernel item whose translation units
-# include compat.h (the loop scan reads every included header, used or not). K1's kernels call none
-# of them; a later kernel that does re-runs the IR gates, which judge its instantiation.
-crates/sys/metal/include/compat.h | for (uint i = 0; i < sizeof(T) / 4; i++) | 4 | word shuffles (shuffle, shuffle_down, shuffle_up, shuffle_xor): _Pragma unroll over sizeof(T)/4 words of a union; each step calls a metal::simd_shuffle* intrinsic (not a user function) and stores one word; the union is read only after the loop as a whole
-crates/sys/metal/include/compat.h | for (uint offset = Size / 2; offset > 0; offset /= 2) | 1 | cg::reduce butterfly: _Pragma unroll; calls the SP1_FN shfl_xor and op (always_inline at O2/O0/Oz). Found by K1: instantiated with kb31_extension_t, the auto-O0 setting reports tier S (the by-value `val` is rewritten after a call) and the lane audit cannot bound the mask at -O2 (loop variable); K1 uses an explicit 5-step butterfly instead (reduce.metal). Hand-off to F3
-crates/sys/metal/include/compat.h | while (!metal::atomic_compare_exchange_weak_explicit(p, &expected, val, metal::memory_order_relaxed, metal::memory_order_relaxed) && expected == cmp) | 4 | atomicCAS (device/threadgroup x uint/int): retry of a weak CAS on scalars, empty body, no call, no private array
+# compat.h: K1's 3 entries (word shuffles x4, cg::reduce, atomicCAS x4) were pruned by T1b
+# (2026-11-24, PLAN E-W1b-7 / E-W2-5): X1's inline `@sp1-loop` markers in compat.h cover all 9 sites,
+# and the registry entries had been reported stale since W1b. K1's finding stays binding (E-W1b-7):
+# cg::reduce instantiated with kb31_extension_t is tier S at auto-O0 and lane-unproven at -O2, and the
+# source marker does not make that instantiation safe.

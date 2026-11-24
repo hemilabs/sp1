@@ -13,7 +13,9 @@ A/B/C/S/Z/P are unchanged. SP1 additions (T1):
           (emit_ir.sh, same flags): every function of each kernel's module must be a function of the
           one TU that defines the kernel, with the same instruction count (R17b: the metallib linker
           binds a shared linkonce_odr helper to the first .air that has it). Generalises risc0's
-          witgen-only `witgen_tu_gen.py --scan-metallib` to every kernel.
+          witgen-only `witgen_tu_gen.py --scan-metallib` to every kernel. Instructions are compared
+          without metadata, attribute groups, call conventions, and (T1b) with the linker's
+          scalarised one-element global arrays folded (`@X.0` for `getelementptr ([1 x T], @X, 0, 0)`).
 
 The original risc0 description follows.
 
@@ -1441,11 +1443,29 @@ NORM_ATTR_RE = re.compile(r'\s#\d+\b')
 NORM_CC_RE = re.compile(r'\b(?:tail |musttail |notail )|\bfastcc ')
 
 
-def norm_inst(t):
+# T1b (PLAN E-W2-5): the metallib linker scalarises a one-element global array that is only
+# accessed at element 0 (at -O0 the TU keeps the array: `threadgroup uint bid_s[1]` in
+# jagged_fold_metadata.metal). The TU's constant expression
+#   getelementptr inbounds ([1 x T], [1 x T] addrspace(N)* @X, i64 0, i64 0)
+# then reads `@X.0` in the linked module, a global of type T: the same location. Only this exact
+# form is folded (one element, both indices constant 0); any other array length or index, or
+# another global's name, still differs.
+ONE_ELEM_GEP_RE = re.compile(r'getelementptr (?:inbounds )?\(\[1 x ([^\[\]()]+)\], \[1 x \1\]'
+                             r'(?: addrspace\(\d+\))?\* (@[\w.$-]+), i(?:32|64) 0, i(?:32|64) 0\)')
+
+
+def fold_scalarised(t):
+    """`getelementptr ([1 x T], [1 x T]* @X, 0, 0)` -> `@X.0` (see ONE_ELEM_GEP_RE)."""
+    return ONE_ELEM_GEP_RE.sub(lambda m: m.group(2) + '.0', t)
+
+
+def norm_inst(t, fold=True):
     """An instruction without what the metallib linker or the debug flags change: metadata
-    attachments (!dbg, !tbaa, ...), attribute-group references and the calling convention / tail
-    markers it adds to calls of functions it internalises."""
-    return ' '.join(NORM_CC_RE.sub('', NORM_ATTR_RE.sub('', NORM_MD_RE.sub('', t))).split())
+    attachments (!dbg, !tbaa, ...), attribute-group references, the calling convention / tail
+    markers it adds to calls of functions it internalises, and (fold=True, T1b) its scalarised
+    form of a one-element global array (fold_scalarised)."""
+    t = ' '.join(NORM_CC_RE.sub('', NORM_ATTR_RE.sub('', NORM_MD_RE.sub('', t))).split())
+    return fold_scalarised(t) if fold else t
 
 
 NAMED_TYPE_RE = re.compile(r'%(?:"[^"]+"|[\w.$-]+)(?= = type )')
@@ -1468,10 +1488,10 @@ def type_table(text):
     return {k: expand(v) for k, v in raw.items()}
 
 
-def ir_bodies(text):
+def ir_bodies(text, fold=True):
     """{function: [normalised instructions]} of LLVM IR text (labels, comments, blank lines, `}` and
     llvm.dbg.* calls not counted). Named struct types are replaced by their structure: the metallib
-    linker merges and renames identical types across translation units."""
+    linker merges and renames identical types across translation units. `fold`: see norm_inst."""
     types = type_table(text)
 
     def structural(t):
@@ -1489,7 +1509,7 @@ def ir_bodies(text):
             continue
         t = line.strip()
         if t and not t.startswith(';') and not LABEL_RE.match(t) and '@llvm.dbg.' not in t:
-            body.append(structural(norm_inst(t)))
+            body.append(structural(norm_inst(t, fold)))
     return out
 
 
@@ -1510,13 +1530,14 @@ def metallib_modules(dis):
     return mods
 
 
-def scan_metallib(dis, ll_files):
-    """-> (modules, [findings]); see --scan-metallib in the module docstring."""
+def scan_metallib(dis, ll_files, fold=True):
+    """-> (modules, [findings]); see --scan-metallib in the module docstring. fold=False compares
+    without folding the scalarised one-element arrays (norm_inst; the controls use it)."""
     tu_of, bodies = defaultdict(list), {}
     for path in ll_files:
         with open(path, errors='replace') as fh:
             text = fh.read()
-        bodies[path] = ir_bodies(text)
+        bodies[path] = ir_bodies(text, fold)
         for k in kernel_names(text.split('\n')):
             tu_of[k].append(path)
     mods = metallib_modules(dis)
@@ -1530,7 +1551,7 @@ def scan_metallib(dis, ll_files):
                 k, len(tus), ', '.join(os.path.basename(t) for t in tus) or 'none'))
             continue
         own = bodies[tus[0]]
-        for fn, body in sorted(ir_bodies(text).items()):
+        for fn, body in sorted(ir_bodies(text, fold).items()):
             if fn not in own:
                 bad.append('%s: %s is not a function of %s' % (k, fn, os.path.basename(tus[0])))
             elif own[fn] != body:
