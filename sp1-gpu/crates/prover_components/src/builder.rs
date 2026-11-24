@@ -579,6 +579,21 @@ pub async fn try_cuda_worker_builder_with_machine(
         sp1_gpu_cudart::sys::release_groth16_tables();
         // SAFETY: takes nothing; waits for the device and frees blocks no one holds.
         unsafe { sp1_gpu_cudart::sys::runtime::cuda_release_cached_memory() };
+        // Metal (docs/metal-port/PLAN.md V5, section 2.2 item 5): also the provers' idle pinned
+        // trace buffers (1.46 GiB in the 24 GB tier), which the next shard of each prover
+        // allocates again; then what stays GPU-resident, which gnark's peak sits beside in the
+        // one unified pool (the recursion compose and deferred keys, G-MEM).
+        #[cfg(target_os = "macos")]
+        if let Some(breakdown) = sp1_gpu_cudart::sys::metal_alloc_breakdown() {
+            let freed = sp1_gpu_shard_prover::idle_trace_buffers::release();
+            let breakdown = sp1_gpu_cudart::sys::metal_alloc_breakdown().unwrap_or(breakdown);
+            let bytes: usize = freed.iter().map(|n| n * std::mem::size_of::<u32>()).sum();
+            tracing::info!(
+                "Metal memory after the device-cache release: idle trace buffers freed {:.0} MiB \
+                 (elements {freed:?}); {breakdown}",
+                bytes as f64 / (1u64 << 20) as f64
+            );
+        }
     });
     // With SYCL, also after each Groth16 proof gnark makes in this process with this GPU's hooks:
     // what the wrap and Groth16 stages left cached otherwise pushed the next proof's buffers into
@@ -610,6 +625,37 @@ pub async fn try_cuda_worker_builder_with_machine(
         sp1_recursion_gnark_ffi::device_caches::set_gpu_resident_bytes(|| {
             sp1_gpu_cudart::sys::metal_alloc_resident_bytes().map(|(resident, _)| resident)
         });
+        // And before each shrink-wrap task (PLAN.md section 2.2 item 5, V5): the core and compress
+        // provers' idle trace buffers and the allocator's cached blocks, which the shrink and wrap
+        // shards would otherwise sit beside. The device caches (preprocessed data) stay: the
+        // release before gnark empties them. The next proof's shards allocate all of it again, as
+        // after the release before gnark, which already frees the same buffers and blocks.
+        // On every tier (4-6 ms measured; notes/V5.md). In a server proving several requests at
+        // once (one shared node), it also frees the idle buffers and cached blocks of the other
+        // proofs in flight, which re-allocate them: correct (a buffer a shard holds is never idle),
+        // but that cost is not measured (PAR8).
+        if is_metal() {
+            sp1_recursion_gnark_ffi::device_caches::set_before_shrink_wrap(|| {
+                let resident = || {
+                    sp1_gpu_cudart::sys::metal_alloc_resident_bytes()
+                        .map_or(0.0, |(resident, _)| resident as f64 / (1u64 << 30) as f64)
+                };
+                let before = resident();
+                let started = std::time::Instant::now();
+                let freed = sp1_gpu_shard_prover::idle_trace_buffers::release();
+                // SAFETY: takes nothing; waits for the device and frees blocks no one holds.
+                unsafe { sp1_gpu_cudart::sys::runtime::cuda_release_cached_memory() };
+                let bytes: usize = freed.iter().map(|n| n * std::mem::size_of::<u32>()).sum();
+                tracing::info!(
+                    "Metal: released the compress pools before shrink-wrap in {:.0?}: idle trace \
+                     buffers freed {:.0} MiB (elements {freed:?}); GPU-resident {before:.2} -> \
+                     {:.2} GiB",
+                    started.elapsed(),
+                    bytes as f64 / (1u64 << 20) as f64,
+                    resident()
+                );
+            });
+        }
     }
     // HIP's arena holds the card's memory, out of a helper's reach: it gives an allocation back
     // only when that is wholly free, and only to make room for one of this process's blocks.

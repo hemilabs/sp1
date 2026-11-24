@@ -1144,6 +1144,17 @@ pub fn stats() -> MemStats {
     }
 }
 
+/// The live device blocks by size class, largest first: `(capacity, count)` (V5, for the G-MEM
+/// breakdown of what stays resident before gnark).
+pub fn live_block_sizes() -> Vec<(u64, usize)> {
+    let s = state();
+    let mut by_size: BTreeMap<u64, usize> = BTreeMap::new();
+    for live in s.live.values() {
+        *by_size.entry(live.region.capacity).or_default() += 1;
+    }
+    by_size.into_iter().rev().collect()
+}
+
 /// Ends the current phase and begins one named `name`, whose peaks start at the memory in use
 /// now. The first phase, before any call, is named `start`.
 pub fn begin_phase(name: &str) {

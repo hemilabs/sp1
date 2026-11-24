@@ -751,6 +751,83 @@ agents), memguard running, gpu-run's default 16 GiB budget (24 GB tier) unless s
 | Compressed through `sp1-gpu-server-metal` (client time), zkop-mix(200) | hybrid (V2) 21.6 s | **2.75–2.92 s** | server `metal-mem`: GPU-resident peak **12.80 GiB**, `phys_footprint` 16.4–16.6 GiB |
 | Compressed through the server, zkop-mix(3202) (the scoring program's input) | CPU reference 441 s `stark_secs` (E-W0-2, other settings) | **23.37–23.52 s** (2 runs) | same `metal-mem` peaks; includes execution; not V8's `stark_secs` protocol |
 
+### W3 V5: shrink and wrap on Metal (item measurements, not a gate run)
+
+Item runs on 2026-11-24 at branch `sp1metal/V5`, loaded machine (load average 10–13 from other
+agents), memguard running, gpu-run's default 16 GiB budget (24 GB tier) unless stated; fixtures at
+2^27 (`t2p.sh`). Logs: `scratch/sp1/W3/V5/logs/`. Recorded, not benchmarks. Shard figures are the
+same for fib and zkop (both shrink and wrap shards have the same shape for both).
+
+| What | CPU | Metal | Notes |
+|---|---|---|---|
+| Shrink shard, setup + prove (`setup_and_prove_shard`) | 2.4–2.7 s race; 7.1–8.3 s det (sequential smallest-witness grind) | **0.233 s** median (0.231–0.235, runs 1–19, zkop; fib 0.229) | trace area 21,469,200; 12,627 transcript events; peak GPU-resident 1.48 GiB; pinned shrink buffer 64.0 % (of 2^25) |
+| Shrink shard, Metal phases (median, 19 runs, zkop) | — | tracegen 53 ms, commit 32, logup_gkr 62, zerocheck 23, jagged_sumcheck 7.5, jagged_eval 4.2, basefold 51 | `phys_footprint` 2.18 GiB (test process) |
+| Wrap shard (BN254, MultiField32), setup + prove | 60.4–65.3 s race; 81.6–86.5 s det | **7.426 s** median (7.421–7.443, runs 1–19, zkop; fib 7.432) | trace area 81,331,856; 11,992 events; CPU peak RSS 13.6 GiB |
+| Wrap shard, Metal phases (median, 19 runs, zkop) | — | tracegen **2016 ms** (host, G0), commit **2768 ms**, logup_gkr 113, zerocheck 31, jagged_sumcheck 19, jagged_eval 59, basefold **2409 ms** | peak GPU-resident **5.71 GiB**; `phys_footprint` 7.0–7.4 GiB; pinned wrap buffer **95.3 %** (81,331,856 of 85,376,340), device dense 95.8 % |
+| Shrink + wrap through `SP1LocalNode::shrink_wrap` (in-process, from the compressed golden) | 89.3–93.5 s det | **7.72–7.74 s** det, 7.53–8.06 s race (runs 1–19 / 1–9) | Metal process (whole worker) `phys_footprint` ≤ 14.3 GiB; CPU peak RSS 20.2 GiB |
+| Groth16 through `sp1-gpu-server-metal`, zkop-mix(200), client time (non-hybrid: Metal core, compress, shrink, wrap; gnark CPU) | hybrid (V2) 113.1 s cold / STARK part 84.7 s | **26.7–27.8 s** (wrap time = Groth16 − compressed = 23.3–24.9 s, derived); gnark "Generating proof" 14.2–14.5 s | server `metal-mem`: GPU-resident peak **15.70 GiB** at the 16 GiB budget, **13.61 GiB** at 14 GiB (the pool adapts); `phys_footprint` lifetime max 20.0 / 19.0 GiB |
+
+#### W3 V5 fix round 1 (2026-11-24, same machine, load average 8–16; logs `scratch/sp1/W3/V5/r1/logs/`)
+
+The wrap shard's former "tracegen 2016 ms" was tracegen plus the setup (the wrap program's
+preprocessed BN254 commit), which fix round 1 marks as its own phase. Host waits from
+`SP1_METAL_PROFILE=1 T2P_DET=1 T2P_REPEAT=3 t2p.sh wrap-metal fib`, divided by 3.
+
+| What | Metal | Notes |
+|---|---|---|
+| Wrap shard phases (median, 3–5 runs, fib and zkop) | tracegen **158 ms**, setup **1858 ms**, commit 2769, logup_gkr 113, zerocheck 31, jagged_sumcheck 19, jagged_eval 59, basefold 2415; prove_shard 7.43 s | setup and commit each wait once for the GPU (1870 / 2776 ms a shard: BN254 Poseidon2 Merkle trees); tracegen waits once (`tracegen_jagged`, 8 ms) |
+| Wrap shard host waits / launches / blits (per shard) | **475** waits (7.28 s blocked, all copy readbacks), 1953 launches, 121 blits (405 MB) | by stage: logup_gkr_sumcheck 333 waits / 86 ms (host rounds, E-W2-10a), basefold_query 48 / 291 ms, basefold_commit_phase 46 / 2085 ms, zerocheck 22 / 31 ms, jagged_sumcheck 15 / 19 ms, setup 1 / 1870 ms, commit 1 / 2776 ms |
+| Groth16 through the server, zkop-mix(200), 16 GiB budget, 6 proofs (3 processes × 2) | **26.4–27.5 s** client; compressed 2.92–2.95 s | the server now also frees the provers' idle pinned trace buffers before gnark (1494 MiB) |
+| Server GPU-resident after the release before gnark | **4.21–4.32 GiB** (was 5.78) | live device 4306–4426 MiB, of which 5 × (544 + 256 + 68) MiB are the five recursion compose/deferred keys; pinned 0 |
+| Gnark phase, process group `phys_footprint` (server + gnark CPU helper, sampled each second) | **20.66–21.83 GiB** (was 22.18 here, 22.96 in the review) | server 7.7–7.9 GiB during gnark (was 9.1–9.2), helper 13.0–13.95 GiB; a 24 GB Mac has 22.35 GiB |
+
+#### W3 V5 fix round 2 (2026-11-24, same machine, load average 6–10; logs `scratch/sp1/W3/V5/r2/logs/`)
+
+All rows: Groth16 through `sp1-gpu-server-metal`, zkop-mix(200), compressed then Groth16 per run, 9 runs
+in **one** server process unless stated (`tools/g16.sh`: `phys_footprint` of the server and the gnark
+helper each second, `vmmap -summary` of the server in a 10 s idle gap after each Groth16). Every
+Groth16 proof verifies, its seal is accepted, and the test now asserts the Metal wrap ran
+(`SP1_V5_SERVER_LOG`). Superseded figures are kept above.
+
+| What | Before (round 1 code, `base9` / `idle9b`) | Fix round 2 (`final16-9`) | Notes |
+|---|---|---|---|
+| Server `phys_footprint` after each Groth16 (9 proofs) | 7.65 → 8.15 (plateau from proof 4) / 7.65 → 8.29 GiB; review: 7.65 → 9.38 GiB | **5.21, then 5.09–5.10 GiB** (flat) | growth was `Malloc Large (empty)`: the system allocator's cache of freed large blocks, 1.70 → 2.60 GiB, malloc-allocated flat at 1.6 GiB; now `MallocLargeCache=0` |
+| Server during gnark | 7.65–8.39 GiB | **5.09–5.21 GiB** | GPU-resident 4.21 GiB of it (keys) |
+| Gnark-phase group peak per proof | 20.65–22.10 GiB (`idle9`), 20.88–22.02 (`base9`) | **18.09–19.05 GiB** | helper 12.98–13.96 GiB in these runs (12.97–14.47 over all round-2 runs; review: up to 14.66 under load 19) |
+| STARK-phase GPU-resident peak (`metal-mem` peak) | 15.70 (proofs 1–2), **15.97–15.99 GiB** from proof 3 | **13.16 GiB** (compressed proof's own peak; was the wrap beside the compress cache) | compress pools released before shrink-wrap: 12.78–13.16 → 4.22–4.34 GiB in 4–6 ms |
+| Server `phys_footprint` lifetime max | 20.29 / 20.34 GiB (review 21.45) | **15.07 GiB** | |
+| Compressed / Groth16 client time | 2.92–2.94 s / 26.3–27.7 s | **2.94–2.98 s / 26.42–27.65 s** | **corrected (V5 fix round 5):** the large-cache change does cost the compressed proof about 50 ms (+1.8–1.9 %), see "W3 V5 fix round 5"; these 9-proof ranges were too coarse to show it. The release before shrink-wrap: 4–6 ms per shrink-wrap |
+| 14 GiB budget, 3 proofs (`final14-3`) | — | Groth16 26.67–27.43 s, compressed 2.93–2.95 s; GPU-resident peak 12.91 GiB; server after Groth16 5.09–5.10 GiB; group peak 18.09–18.22 GiB | |
+| **32–48 GB tier, 24 GiB budget**, 2 proofs (`final24-2`) | not run before (V3: "not run") | Groth16 **24.18 / 26.41 s**; compressed 7.67 / 8.08 s (**each includes a ~5 s memguard SIGSTOP**: the 24 GiB budget is above gpu-run's 22 GiB ceiling; not a Metal figure); GPU-resident peak 16.74 / 17.47 GiB; after the release before gnark 6.01 GiB (persistent shrink/wrap keys); server during gnark 6.84 GiB; helper 13.79–13.83 GiB; **group peak 20.63–20.67 GiB**; server lifetime max 19.43 GiB | 2 proofs only |
+
+
+#### W3 V5 fix round 5 (2026-11-24; logs `scratch/sp1/W3/V5/r5/logs/`, review A/B `scratch/sp1/W3/V5/review-perf-r1/logs/`)
+
+`MallocLargeCache=0` is now set only on the 24 GB tier (budget below 24 GiB); the 32–48 GB and 64 GB+ tiers keep the allocator's large-block cache (`sp1-gpu-server` `wants_restart_without_malloc_large_cache`).
+
+**Superseded by "W3 V5 fix round 6":** the tier narrowing was withdrawn; `MallocLargeCache=0` is set on every Metal tier.
+
+| What | Figure | Notes |
+|---|---|---|
+| Cost of `MallocLargeCache=0` on a compressed proof (review A/B, zkop-mix(200), 16 GiB budget, `SP1_V4_REPEAT=10`, 3 alternating rounds, runs 1–9 of each server) | median **2.796–2.797 s** without the cache vs **2.745–2.747 s** with it: **+50 ms, +1.8–1.9 %**; ranges do not overlap apart from one 3.388 s outlier (cache on) | measured by the performance review (`cmp-lc{0,1}-{1,2,3}.log`); `phys_footprint` during compressed-only work 14.35 (cache off) vs 16.70 GiB (on). Kept on the 24 GB tier as the price of the flat Groth16 footprint (fix round 2) |
+| Server start-up, which value it runs with (`lc-start-{16G,24G}.log`) | 16 GiB budget: `MallocLargeCache=0`; 24 GiB budget: `MallocLargeCache=(unset)` | |
+| 16 GiB budget, 2 Groth16 proofs, one server (`g16-r5-16-2`) | Groth16 27.52 / 26.73 s, compressed 2.94 / 2.95 s; server after each Groth16 5.21 / 5.09 GiB; group peak 18.21 / 18.10 GiB; GPU-resident peak 13.16 GiB | unchanged from fix round 2 (same tier behaviour); all verify, seals accepted, Metal wrap asserted |
+| **24 GiB budget (32–48 GB tier, cache kept)**, 2 proofs (`g16-r5-24-2`) | Groth16 **25.98 / 24.10 s**, compressed **2.37 / 2.38 s** (no memguard stop this time); server during gnark **9.51 / 9.91 GiB** (fix round 2 with the cache off: 6.84); helper 13.00 GiB; **group peak 22.51 / 22.91 GiB** (fix round 2: 20.63–20.67); server lifetime max 21.65 GiB | the cache's growth is back on this tier (+0.40 GiB from proof 1 to 2; longer runs not measured). Below memguard's 28 GiB line on this 36 GB Mac; the trade-off is the owner's to confirm (PAR8) |
+| Shrink-wrap det, persistent shrink and wrap keys (`T2P_BUDGET=24 GiB T2P_DET=1 T2P_REPEAT=3 t2p.sh shrinkwrap-metal fib`) | 3/3 byte-equal to `shrinkwrap-cpu-det`; **7.78 s (run 0, sets the keys up), then 5.76 / 5.76 s**; cudart live after a run 5313 MiB, phase peak 7604 MiB | `prove_shard_with_pk` path, now checked byte-equal |
+| Same at 16 GiB (24 GB tier, keys not kept) | 3/3 byte-equal; **7.85 / 7.82 / 7.82 s**; cudart live 3779 MiB, phase peak 7290 MiB | keeping both keys: **+1534 MiB resident, +314 MiB phase peak, −2.06 s a shrink-wrap** (shrink and wrap keys together; not split) |
+
+
+#### W3 V5 fix round 6 (2026-11-24; logs `scratch/sp1/W3/V5/r6/logs/`, review `scratch/sp1/W3/V5/review-perf-r2/r5/logs/`)
+
+`MallocLargeCache=0` on every Metal tier again (the server's decision reads no budget). zkop-mix(200), exclusive `gpu-run --huge --budget 24G`, load average 9.3–10.2.
+
+| What | Figure | Notes |
+|---|---|---|
+| Review: 24 GiB, **cache kept**, `SP1_V5_REPEAT=6` (`g16-rv24-6`, fix-round-5 binary) | server after each Groth16 9.52, 9.93, 10.07, 10.31 GiB; group peak 24.02 GiB; **memguard SIGKILLed the server in proof 5** (0/1 test passed) | the reason round 5's narrowing was withdrawn |
+| Review: 24 GiB, `MallocLargeCache=0` by hand (`g16-rv24-6-lc0`) | server after each Groth16 6.84–6.85 GiB; group peak 19.90 GiB; 6/6 verify; 2 SIGSTOP, 0 SIGKILL | |
+| **24 GiB, fix-round-6 server, variable unset** (`g16-r6-24-6`) | logs `MallocLargeCache=0`; **6/6 verify**; server after each Groth16 **6.85, 6.84, 6.85, 6.85, 6.85, 6.85 GiB**; compressed-phase footprint 19.31 GiB; **group peak 20.68 GiB**; server lifetime max 19.44 GiB; 1 SIGSTOP (5.1 s, proof 0), 0 SIGKILL | Groth16 client 23.83–24.13 s (runs 1–5), 26.06 s (run 0). Compressed 2.38–2.39 s (runs 1, 2, 4, 5), 2.92 s (run 3), 7.64 s (run 0: SIGSTOP and warm-up; not a Metal figure) |
+| Start-up (`lc-start.log`) | 16 GiB and 40 GiB budgets: `MallocLargeCache=0` | |
+
 ---
 
 ## Wave 3 (2026-11-24)

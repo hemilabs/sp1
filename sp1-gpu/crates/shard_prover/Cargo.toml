@@ -88,6 +88,10 @@ serde = { workspace = true }
 sp1-prover = { workspace = true }
 sp1-prover-types = { workspace = true }
 sp1-recursion-executor = { workspace = true }
+# V5 (shrink and wrap in T2′): the wrap context's BN254 digest type for the MultiField32 recording
+# challenger. Workspace crates already in the graph.
+slop-bn254 = { workspace = true }
+slop-symmetric = { workspace = true }
 
 [[bench]]
 name = "prove_trusted_evaluations"
