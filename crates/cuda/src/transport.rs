@@ -27,7 +27,12 @@ pub type ServerStream = tokio::net::windows::named_pipe::NamedPipeServer;
 pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     #[cfg(unix)]
     {
-        tokio::net::UnixStream::connect(path).await
+        let stream = tokio::net::UnixStream::connect(path).await?;
+        // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): the socket is in the shared /tmp, so only
+        // a server run by this user is talked to (the request carries the program and its input).
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        same_user::check_peer(&stream, path, "server")?;
+        Ok(stream)
     }
     #[cfg(windows)]
     {
@@ -70,12 +75,23 @@ impl Listener {
     pub fn bind(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
+            // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): a socket another user left (or planted)
+            // in the shared /tmp cannot be replaced; say so instead of failing to bind.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            same_user::check_existing_path(path)?;
             if let Err(e) = std::fs::remove_file(path) {
                 if e.kind() != io::ErrorKind::NotFound {
                     tracing::warn!("Failed to remove orphaned socket: {}", e);
                 }
             }
-            Ok(Self { inner: tokio::net::UnixListener::bind(path)?, path: path.to_owned() })
+            let inner = tokio::net::UnixListener::bind(path)?;
+            // Metal (SEC1): only this user may connect, whatever the umask.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(Self { inner, path: path.to_owned() })
         }
         #[cfg(windows)]
         {
@@ -88,9 +104,21 @@ impl Listener {
 
     /// Waits for the next client.
     pub async fn accept(&mut self) -> io::Result<ServerStream> {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
         {
             Ok(self.inner.accept().await?.0)
+        }
+        // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): a client of another user is refused, even
+        // one that connected before the socket's mode was narrowed.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            loop {
+                let stream = self.inner.accept().await?.0;
+                match same_user::check_peer(&stream, &self.path, "client") {
+                    Ok(()) => return Ok(stream),
+                    Err(e) => tracing::warn!("Refused a connection: {e}"),
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -110,6 +138,108 @@ impl Listener {
         #[cfg(unix)]
         if let Err(e) = std::fs::remove_file(&self.path) {
             tracing::error!("Failed to remove orphaned socket: {}", e);
+        }
+    }
+}
+
+/// Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): both ends of the socket in `/tmp` must belong to
+/// the same user. `/tmp` is shared by every user of the Mac and sticky, so another user can create
+/// the socket path before the server does (the server then cannot replace it, and the client
+/// would otherwise talk to that user's listener), or connect to a socket whose mode the umask left
+/// open.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod same_user {
+    use std::io;
+    use std::path::Path;
+
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+
+    /// This process's effective user id.
+    pub(crate) fn euid() -> u32 {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        unsafe { geteuid() }
+    }
+
+    /// Ok when `peer_uid` is `me`; else a permission error naming the socket and the peer.
+    pub(crate) fn check_uid(peer_uid: u32, me: u32, path: &Path, peer: &str) -> io::Result<()> {
+        if peer_uid == me {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the {peer} on {} runs as uid {peer_uid}, not as this user (uid {me}); refusing it",
+                path.display()
+            ),
+        ))
+    }
+
+    /// The connected peer of `stream` must run as this user (`getpeereid`).
+    pub(crate) fn check_peer(
+        stream: &tokio::net::UnixStream,
+        path: &Path,
+        peer: &str,
+    ) -> io::Result<()> {
+        check_uid(stream.peer_cred()?.uid(), euid(), path, peer)
+    }
+
+    /// Whatever is at `path` already (a stale socket, or anything else) must belong to this user.
+    pub(crate) fn check_existing_path(path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => check_uid(meta.uid(), euid(), path, "existing socket file"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn rt() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        }
+
+        /// A socket path of its own under the user's temp dir (short: sun_path holds 104 bytes).
+        fn sock(name: &str) -> std::path::PathBuf {
+            let p = std::env::temp_dir().join(format!("sec1-{}-{name}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            p
+        }
+
+        #[test]
+        fn another_users_peer_or_file_is_refused() {
+            let path = Path::new("/tmp/sp1-gpu-server-metal-0.sock");
+            assert!(check_uid(501, 501, path, "server").is_ok());
+            let e = check_uid(502, 501, path, "server").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains("uid 502") && e.to_string().contains("uid 501"), "{e}");
+            // A file this user did not create (root's) at the socket path is refused before bind.
+            let e = check_existing_path(Path::new("/private/etc/hosts")).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(check_existing_path(Path::new("/nonexistent/sec1.sock")).is_ok());
+        }
+
+        #[test]
+        fn the_socket_is_private_and_both_ends_check_each_other() {
+            let path = sock("pair");
+            // A stale socket file of this user is replaced; the new one is 0600 whatever the umask.
+            std::fs::write(&path, b"stale").unwrap();
+            rt().block_on(async {
+                let mut listener = crate::transport::Listener::bind(&path).unwrap();
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{mode:o}");
+                let (client, server) =
+                    tokio::join!(crate::transport::connect(&path), listener.accept());
+                client.unwrap();
+                server.unwrap();
+                listener.cleanup();
+            });
+            assert!(!path.exists());
         }
     }
 }

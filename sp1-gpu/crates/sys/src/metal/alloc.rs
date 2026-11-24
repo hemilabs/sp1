@@ -209,6 +209,12 @@ pub trait StreamOrder: Send + Sync {
     /// Waits on the host until all the work enqueued on every stream so far has completed
     /// (flushing open command buffers first). The allocator never holds its lock across this.
     fn synchronize_all(&self);
+    /// Whether GPU work may still be running after [`Self::synchronize_all`] returned: the wait
+    /// gives up once the device has failed (a failed command buffer or a kernel's fault word),
+    /// while other command buffers may still be executing (SEC1). The default: never.
+    fn may_still_run(&self) -> bool {
+        false
+    }
 }
 
 /// Told about every buffer the allocator creates and releases (the residency layer, H1e).
@@ -260,12 +266,42 @@ fn observe_created(buffer: &Buffer) {
     }
 }
 
+/// Buffers kept alive (and resident) instead of released because the device failed while GPU
+/// work may still have been running (see [`release_buffers`]).
+static QUARANTINE: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
+
+/// The bytes of the buffers that were not released because the device had failed with GPU work
+/// possibly still running (SEC1). They stay allocated and resident until the process exits.
+pub fn quarantined_bytes() -> u64 {
+    QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|b| b.length()).sum()
+}
+
 /// Releases buffers no stream uses any more: waits for every stream, then tells the observer.
+///
+/// Kernels reach buffers by GPU address, so no command buffer keeps them alive. Once the device
+/// has failed, the wait for the streams gives up at once (a stream blocked on a failed stream's
+/// event would never finish), while command buffers of other streams may still be executing.
+/// Releasing then would let their writes land in whatever Metal maps at those addresses next,
+/// including shared buffers the host reads (SEC1: use after release). So after a device failure
+/// the buffers are kept, resident, for the rest of the process instead; the failure is sticky,
+/// so the process does no more GPU work.
 fn release_buffers(buffers: Vec<Buffer>) {
     if buffers.is_empty() {
         return;
     }
     stream_order().synchronize_all();
+    if stream_order().may_still_run() {
+        let bytes: u64 = buffers.iter().map(|b| b.length()).sum();
+        let mut q = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            eprintln!(
+                "sp1-gpu-sys (Metal): the device failed with GPU work possibly still running; \
+                 {bytes} bytes of buffers are kept instead of released (SEC1)"
+            );
+        }
+        q.extend(buffers);
+        return;
+    }
     let observer = *OBSERVER.read().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = observer {
         for buffer in &buffers {

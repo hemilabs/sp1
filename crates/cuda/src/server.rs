@@ -98,6 +98,20 @@ mod native {
         })?;
         let version = String::from_utf8_lossy(&output.stdout);
         tracing::debug!("sp1-gpu-server version: {}", version);
+        // SEC1: macOS kills an unsigned (ad-hoc signed) binary that carries the download
+        // quarantine before it prints anything. Say so, instead of "version \"\"": the fix is to
+        // check where the file came from, never to strip the attribute here.
+        if !output.status.success() && is_quarantined(path) {
+            return Err(CudaClientError::Unexpected(format!(
+                "the `sp1-gpu-server` at {} did not run ({}): it carries the macOS download \
+                 quarantine (com.apple.quarantine), and Gatekeeper stops unsigned binaries that \
+                 do. If you built or installed it yourself, remove the attribute with `xattr -d \
+                 com.apple.quarantine {}`; otherwise {install}",
+                path.display(),
+                output.status,
+                path.display()
+            )));
+        }
         if !output.status.success() || version.trim() != expected {
             return Err(CudaClientError::Unexpected(format!(
                 "the `sp1-gpu-server` at {} reports version {:?} ({}), not {expected}: {install}",
@@ -107,6 +121,38 @@ mod native {
             )));
         }
         Ok(())
+    }
+
+    /// Whether `path` carries the `com.apple.quarantine` extended attribute (SEC1).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn is_quarantined(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn getxattr(
+                path: *const std::ffi::c_char,
+                name: *const std::ffi::c_char,
+                value: *mut std::ffi::c_void,
+                size: usize,
+                position: u32,
+                options: std::ffi::c_int,
+            ) -> isize;
+        }
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: both strings are NUL-terminated; a null value buffer of size 0 asks only for
+        // the attribute's size.
+        let size = unsafe {
+            getxattr(
+                c_path.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        size >= 0
     }
 
     /// Start the server binary, ideally with systemd-run. If systemd (--user) is not available,
@@ -327,6 +373,7 @@ pub(crate) use native::{check_installed_server, METAL_SERVER_NAME};
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod tests {
+    use super::native::is_quarantined;
     use super::*;
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
@@ -371,6 +418,32 @@ mod tests {
         assert!(err.contains(sp1_primitives::SP1_CRATE_VERSION), "{err}");
         // Still the same one file: not replaced, not downloaded over.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// SEC1: a quarantined server is named as such (macOS kills it before it prints a
+    /// version), and nothing strips the attribute.
+    #[test]
+    fn a_quarantined_server_is_reported_as_quarantined() {
+        let dir = scratch("quarantined");
+        // An ad-hoc signed Mach-O, as the server is: a copy of this test binary.
+        let path = dir.join(METAL_SERVER_NAME);
+        std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", "0081;6b05b36a;Safari;"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(is_quarantined(&path));
+        let err = rt().block_on(check_installed_server(&path)).unwrap_err().to_string();
+        assert!(err.contains("com.apple.quarantine"), "{err}");
+        assert!(is_quarantined(&path), "the attribute must not be removed");
+        std::fs::remove_dir_all(dir).unwrap();
+        // A file without the attribute is not reported.
+        let dir = scratch("not-quarantined");
+        let path = fake_server(&dir, "x");
+        assert!(!is_quarantined(&path));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -28,17 +28,51 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
         .open(path)
     {
         Ok(file) => {
+            // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): checked before anything is written.
+            #[cfg(target_os = "macos")]
+            refuse_linked(&file, path)?;
             // The mode above is masked by the umask; fchmod is not. Only the owner may, so other
             // users' attempts fail harmlessly.
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
             Ok(file)
         }
-        Err(write_err) => std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(path)
-            .map_err(|_| write_err),
+        Err(write_err) => {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(path)
+                .map_err(|_| write_err)?;
+            #[cfg(target_os = "macos")]
+            refuse_linked(&file, path)?;
+            Ok(file)
+        }
     }
+}
+
+/// Metal (sp1-gpu docs/metal-port/PLAN.md SEC1, V2/S10): on macOS the default queue directory is
+/// `/private/tmp`, which every user shares, and macOS lets a user hard-link files they do not own
+/// (Linux's `protected_hardlinks` has no counterpart). A lock file that is a second name of some
+/// other file would be truncated and labelled by the holder (`record_holder`, and `set_len(0)` on
+/// release): another local user could plant `.sp1_groth16_slot0.lock` as a hard link to a file of
+/// the prover's user and have it overwritten. So a lock file must be a regular file with exactly
+/// one name. `O_NOFOLLOW` already refuses symbolic links.
+#[cfg(target_os = "macos")]
+fn refuse_linked(file: &File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a lock file this process may use: {} with {} names (owner uid {})",
+                path.display(),
+                if meta.file_type().is_file() { "a regular file" } else { "not a regular file" },
+                meta.nlink(),
+                meta.uid()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Tries to take the lock without blocking. `Ok(false)` means another holder has it.
@@ -210,5 +244,31 @@ mod tests {
         use std::os::fd::AsRawFd;
         let fd_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
         assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+    }
+
+    /// Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): a hard link planted where a slot file should
+    /// be is refused, and the queue then runs unqueued without writing to the linked file (before
+    /// the fix the holder truncated it and wrote its label into it).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hard_link_in_place_of_a_lock_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"precious contents").unwrap();
+        let slot = dir.path().join(".sp1_groth16_slot0.lock");
+        std::fs::hard_link(&victim, &slot).unwrap();
+        let err = super::open(&slot).expect_err("a hard link is not a lock file");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("2 names"), "{err}");
+        // Through the queue, as the Groth16 provers take a slot.
+        let config = crate::groth16_queue::QueueConfig { dir: dir.path().to_path_buf(), slots: 1 };
+        let held = crate::groth16_queue::acquire_with(&config, "sec1 test");
+        assert!(!held.is_queued());
+        drop(held);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious contents");
+        // A not-regular file (a directory) is refused too; a plain lock file still opens.
+        assert!(super::open(dir.path()).is_err());
+        std::fs::remove_file(&slot).unwrap();
+        super::open(&slot).unwrap();
     }
 }
