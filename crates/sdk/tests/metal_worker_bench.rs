@@ -148,6 +148,15 @@ fn the_median_is_the_workers() {
 #[test]
 #[ignore = "needs the Metal sp1-gpu-server (SP1_V8_SERVER) and the GPU"]
 fn metal_worker_zkop_mix_benchmark() {
+    // Z0: the Groth16 circuit artifacts stay under the developer's HOME (never downloaded here).
+    if std::env::var_os("SP1_Z0_GROTH16").is_some()
+        && std::env::var_os("SP1_GROTH16_CIRCUIT_PATH").is_none()
+    {
+        std::env::set_var(
+            "SP1_GROTH16_CIRCUIT_PATH",
+            env_path("HOME").join(".sp1/circuits/groth16"),
+        );
+    }
     let real_home = install_server();
     let dir = std::env::var_os("SP1_V8_ELF_DIR")
         .map(PathBuf::from)
@@ -222,6 +231,24 @@ fn metal_worker_zkop_mix_benchmark() {
             "V8: medians over {repeat} measurements [{}] s",
             medians.iter().map(|m| format!("{m:.3}")).collect::<Vec<_>>().join(", ")
         );
+    }
+    // Z0 (Wave 4): `SP1_Z0_GROTH16=<input>` ends the run with one Groth16 proof of zkop-mix(input)
+    // in the same server, after the scored proofs, as the worker's suite ends with a Groth16 after
+    // its benchmark: the 2^28 tier's memory has to hold for both.
+    if let Some(input) = std::env::var("SP1_Z0_GROTH16").ok().map(|v| v.parse::<u32>().unwrap()) {
+        let mut stdin = SP1Stdin::new();
+        stdin.write_slice(&input.to_le_bytes());
+        keys.push(prover.setup(Elf::from(elf)).expect("setup"));
+        let pk = keys.last().expect("just pushed");
+        let t = Instant::now();
+        let proof = prover.prove(pk, stdin).groth16().run().expect("Groth16 prove failed");
+        let groth16_secs = t.elapsed().as_secs_f64();
+        assert!(
+            matches!(&proof.proof, sp1_sdk::SP1Proof::Groth16(g) if !g.encoded_proof.is_empty()),
+            "expected a real (non-mock) Groth16 proof"
+        );
+        prover.verify(&proof, pk.verifying_key(), None).expect("Groth16 verification FAILED");
+        eprintln!("Z0: Groth16 zkop-mix({input}) {groth16_secs:.3} s (client), verified");
     }
     // `drop_on_runtime`: the key and client drops spawn on tokio (the server's Destroy, and the
     // end of the server), which panics outside a runtime.

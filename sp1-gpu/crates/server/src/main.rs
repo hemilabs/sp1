@@ -30,8 +30,12 @@ const CAPABILITIES: &[&str] = &["fd-shared-memory"];
 /// runner process and no memfd. Its lines are `key=value`, like `commit=`, so a client looking
 /// for a capability name never matches them:
 /// - `backend=metal`: the build's GPU backend, for a client that checks it runs the Metal build;
-/// - `executor=portable`: the RISC-V executor the build runs (`native` would be the x86-64 JIT).
-const METAL_CAPABILITIES: &[&str] = &["backend=metal", "executor=portable"];
+/// - `executor=portable`: the RISC-V executor the build runs (`native` would be the x86-64 JIT);
+/// - `tier-settings=2^27,2^28,auto`: the values `SP1_METAL_TIER_SETTINGS` takes (Z0,
+///   `sp1_gpu_prover::metal_tier::METAL_TIER_SETTINGS`), so a client that forces a setting can tell a
+///   server that reads the variable from an older one that would ignore it.
+const METAL_CAPABILITIES: &[&str] =
+    &["backend=metal", "executor=portable", "tier-settings=2^27,2^28,auto"];
 
 /// The lines `--capabilities` prints before `commit=`, for this build.
 fn capabilities() -> &'static [&'static str] {
@@ -215,6 +219,13 @@ mod tests {
             let native: bool = sp1_core_executor::USES_NATIVE_X86_EXECUTOR;
             assert!(!native);
             assert!(caps.contains(&"executor=portable"), "{caps:?}");
+            // Z0: every advertised value is one the selector accepts, and `auto` is one of them.
+            let line = caps.iter().find_map(|c| c.strip_prefix("tier-settings=")).unwrap();
+            let values: Vec<_> = line.split(',').collect();
+            assert_eq!(values, ["2^27", "2^28", "auto"]);
+            for v in values {
+                assert!(sp1_gpu_prover::metal_tier::MetalTierSettings::parse(Some(v)).is_some());
+            }
         } else {
             assert_eq!(caps, CAPABILITIES);
         }

@@ -13,7 +13,8 @@ use sp1_prover::{
 };
 
 use crate::metal_tier::{
-    metal_core_trace_buffer_len, metal_tier, MetalSizingError, MetalTier, TraceBufferSizes,
+    metal_core_trace_buffer_len, metal_tier_for_env, MetalSizingError, MetalTier, TraceBufferSizes,
+    METAL_TIER_SETTINGS,
 };
 
 /// Default core worker count for the GPU prover (see `cuda_worker_builder_with_machine`).
@@ -110,9 +111,14 @@ fn is_metal() -> bool {
 /// The Metal tier of this process's working-set budget (the `total` of `cuda_mem_get_info`, see
 /// `metal_tier.rs`), or the refusal for budgets below the 24 GB tier. An unknown budget counts as
 /// 0 and is refused.
+///
+/// Z0: `SP1_METAL_TIER_SETTINGS` (`2^27`, `2^28` or `auto`, [`METAL_TIER_SETTINGS`]) forces
+/// the 24 GB tier's or the 32-48 GB tier's settings whatever the budget (still refused below the
+/// 24 GB tier); any other value is refused.
 pub fn metal_sizing() -> Result<MetalTier, MetalSizingError> {
     let budget = cuda_memory_info().map_or(0, |(_, total)| total as u64);
-    metal_tier(budget)
+    let settings = std::env::var(METAL_TIER_SETTINGS).ok();
+    metal_tier_for_env(budget, settings.as_deref())
 }
 
 /// Checks that this GPU can run the prover before anything is allocated for it: on Metal, that
@@ -185,6 +191,17 @@ fn phys_footprint() -> Option<u64> {
     (rc == 0).then_some(info.phys_footprint)
 }
 
+/// The Metal allocator's cache cap in effect (Z0), for the settings log line.
+#[cfg(target_os = "macos")]
+fn metal_pool_cache_cap() -> Option<u64> {
+    sp1_gpu_cudart::sys::metal_pool_cache_cap()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn metal_pool_cache_cap() -> Option<u64> {
+    None
+}
+
 /// Elsewhere unused: the query is registered on Metal only.
 #[cfg(not(target_os = "macos"))]
 fn phys_footprint() -> Option<u64> {
@@ -212,6 +229,19 @@ pub fn register_metal_record_turns(tier: &MetalTier) {
     #[cfg(target_os = "macos")]
     if is_metal() {
         sp1_prover::worker::set_unified_memory_record_turns_cap(tier.max_record_turns);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = tier;
+}
+
+/// On Metal, sets the allocator's cache cap from `tier.pool_cache_bytes` (Z0) unless
+/// `SP1_METAL_POOL_CACHE_BYTES` is set (that variable then decides, as before); `None` keeps the
+/// allocator's default of half the budget. Called by [`try_cuda_worker_builder_with_machine`] and
+/// the hybrid's builder before their provers allocate; does nothing on CUDA, HIP and SYCL.
+pub fn register_metal_pool_cache(tier: &MetalTier) {
+    #[cfg(target_os = "macos")]
+    if is_metal() {
+        sp1_gpu_cudart::sys::metal_set_pool_cache_default(tier.pool_cache_bytes);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = tier;
@@ -544,6 +574,20 @@ pub async fn try_cuda_worker_builder_with_machine(
     register_metal_host_memory();
     if let Some(tier) = &metal {
         register_metal_record_turns(tier);
+        register_metal_pool_cache(tier);
+        // Z0: the settings this server runs with, for the client that chose them.
+        let budget = cuda_memory_info().map_or(0, |(_, total)| total as u64);
+        tracing::info!(
+            target: "sp1_gpu_prover",
+            "Metal tier settings: {}={} -> \"{}\" (element threshold {}), budget {:.2} GiB, \
+             pool cache cap {:.2} GiB",
+            METAL_TIER_SETTINGS,
+            std::env::var(METAL_TIER_SETTINGS).as_deref().unwrap_or("auto"),
+            tier.name,
+            tier.element_threshold,
+            budget as f64 / (1u64 << 30) as f64,
+            metal_pool_cache_cap().unwrap_or(0) as f64 / (1u64 << 30) as f64
+        );
     }
 
     // gnark's Groth16 prover runs its quotient polynomial and MSMs on this GPU where the build has
