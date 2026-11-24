@@ -119,6 +119,44 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(len(bad), 1)
         self.assertIn('k: h differs', bad[0])
 
+    def test_scan_metallib_scalarised_tg_array(self):
+        # T1b (E-W2-5): the linker's `@X.0` for the TU's one-element-array constant GEP.
+        g = '@_ZZ1kE5bid_s'
+        gep = lambda n, t, i, j, name=g: ('getelementptr inbounds ([%d x %s], [%d x %s] addrspace(3)* %s, '  # noqa: E731
+                                          'i64 %d, i64 %d)' % (n, t, n, t, name, i, j))
+        ll = ('define void @k(i32 %%0) #0 {\n  store i32 %%0, i32 addrspace(3)* %s, align 4, !dbg !7\n'
+              '  %%2 = load i32, i32 addrspace(3)* %s, align 4\n  ret void\n}\n'
+              '!air.kernel = !{!1}\n!1 = !{void (i32)* @k, !2, !3}\n')
+        dis = ('0x00 -- k:\ndefine void @k(i32 %%0) #0 {\n  store i32 %%0, i32 addrspace(3)* %s, align 4\n'
+               '  %%2 = load i32, i32 addrspace(3)* %s, align 4\n  ret void\n}\n')
+        path = os.path.join(OUT, 'tg1.ll')
+        os.makedirs(OUT, exist_ok=True)
+
+        def scan(ll_ptr, lib_ptr, fold=True):
+            with open(path, 'w') as fh:
+                fh.write(ll % (ll_ptr, ll_ptr))
+            return ir_scan.scan_metallib(dis % (lib_ptr, lib_ptr), [path], fold)[1]
+        # positive control: folded, no finding; the same input without the fold is reported
+        self.assertEqual(scan(gep(1, 'i32', 0, 0), g + '.0'), [])
+        self.assertEqual(len(scan(gep(1, 'i32', 0, 0), g + '.0', fold=False)), 1)
+        self.assertEqual(ir_scan.norm_inst('load i32, i32 addrspace(3)* %s, align 4' % gep(1, 'i32', 0, 0)),
+                         'load i32, i32 addrspace(3)* %s.0, align 4' % g)
+        # i32 indices and a non-inbounds GEP are the same form
+        self.assertEqual(scan(gep(1, 'i32', 0, 0).replace('i64', 'i32').replace('inbounds ', ''), g + '.0'), [])
+        # negative controls: each still differs
+        for ll_ptr, lib_ptr in ((gep(1, 'i32', 0, 0), '@_ZZ1kE12previous_sum.0'),  # another global
+                                (gep(2, 'i32', 0, 0), g + '.0'),                    # two elements
+                                (gep(1, 'i32', 0, 1), g + '.0'),                    # index 1
+                                (gep(1, 'i32', 1, 0), g + '.0'),                    # outer index 1
+                                (gep(1, 'i32', 0, 0), g + '.1'),                    # element .1
+                                (gep(1, 'i32', 0, 0), g)):                          # unscalarised name
+            bad = scan(ll_ptr, lib_ptr)
+            self.assertEqual(len(bad), 1, (ll_ptr, lib_ptr))
+            self.assertIn('k: k differs', bad[0])
+        # the element type must agree within the GEP: a mismatched source type is not folded
+        mixed = 'getelementptr inbounds ([1 x i32], [1 x i16] addrspace(3)* %s, i64 0, i64 0)' % g
+        self.assertEqual(ir_scan.fold_scalarised(mixed), mixed)
+
     def test_empty_inputs_fail(self):
         empty = os.path.join(OUT, 'empty')
         os.makedirs(empty, exist_ok=True)
@@ -135,11 +173,13 @@ class Controls(unittest.TestCase):
         cls.ir = os.path.join(OUT, 'controls-ir')
         cls.ir0 = os.path.join(OUT, 'controls-ir-O0')
         cls.lib = os.path.join(OUT, 'controls-lib')
+        cls.lib0 = os.path.join(OUT, 'controls-lib-O0')
         for args in ((cls.ir, '--setting', 'O2'), (cls.ir0, '--setting', 'O0')):
             rc, out = run(os.path.join(HERE, 'emit_ir.sh'), args[0], '--units', 'controls', *args[1:])
             assert rc == 0, out
-        rc, out = run(os.path.join(HERE, 'build_variant.sh'), cls.lib, '--units', 'controls')
-        assert rc == 0, out
+        for args in ((cls.lib,), (cls.lib0, '--setting', 'O0')):
+            rc, out = run(os.path.join(HERE, 'build_variant.sh'), args[0], '--units', 'controls', *args[1:])
+            assert rc == 0, out
 
     def scan(self, d, tiers):
         js = d + '.json'
@@ -158,7 +198,7 @@ class Controls(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertEqual({(d['tier'], os.path.basename(d['file'])) for d in js if d['tier'] == 'S'},
                          {('S', 'ctl_tier_s.ll')}, out)
-        self.assertIn('ir_scan totals: files=7 ', out)
+        self.assertIn('ir_scan totals: files=8 ', out)
 
     def test_scan_metallib_cross_tu(self):
         rc, out = run(PY, '-I', os.path.join(HERE, 'ir_scan.py'), '--scan-metallib',
@@ -167,6 +207,23 @@ class Controls(unittest.TestCase):
         bad = [ln for ln in out.split('\n') if ln.startswith('  t1_')]
         self.assertEqual(len(bad), 1, out)
         self.assertTrue(bad[0].startswith('  t1_xtu_b: _Z13t1_xtu_helperj differs'), out)
+
+    def test_scan_metallib_scalarised_tg_o0(self):
+        # T1b (E-W2-5) at -O0, the setting where the linker scalarises what the TU keeps: the
+        # one-element array (t1_tg_one) is folded, the two-element one (t1_tg_two) and the cross-TU
+        # helper (t1_xtu_b) are still reported. Without the fold, t1_tg_one is reported too.
+        rc, out = run(PY, '-I', os.path.join(HERE, 'ir_scan.py'), '--scan-metallib',
+                      os.path.join(self.lib0, 'controls.metallib'), os.path.join(self.ir0, 'controls'))
+        self.assertEqual(rc, 1, out)
+        bad = sorted(ln.split(':')[0].strip() for ln in out.split('\n') if ln.startswith('  t1_'))
+        self.assertEqual(bad, ['t1_tg_two', 't1_xtu_b'], out)
+        self.assertIn('t1_tg_two: t1_tg_two differs', out)
+        lls = sorted(os.path.join(r, x) for r, _, fs in os.walk(os.path.join(self.ir0, 'controls'))
+                     for x in fs if x.endswith('.ll'))
+        dis = ir_scan.objdump(os.path.join(self.lib0, 'controls.metallib'))
+        raw = sorted(b.split(':')[0] for b in ir_scan.scan_metallib(dis, lls, fold=False)[1])
+        self.assertEqual(raw, ['t1_tg_one', 't1_tg_two', 't1_xtu_b'])
+        self.assertIn('slot.0', dis)
 
     def test_scan_loops_controls(self):
         reg = os.path.join(OUT, 'empty-registry.txt')
