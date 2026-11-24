@@ -141,9 +141,10 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         element_threshold: 1 << 28,
         // V3: one, not two. With one core worker the second buffer is never used while the first
         // is in flight: zkop-mix(1000) (5 shards at 2^28) proved in 3.60-3.66 s with one and
-        // 3.62-3.84 s with two (interleaved, loaded machine), and two cost 1.45-1.55 GiB more
-        // GPU-resident and phys_footprint (the second pinned and device dense buffer) plus a
-        // second memguard pause. A second buffer pays with a second core worker (O7/PAR8).
+        // 3.62-4.97 s with two (warm proofs of 2 interleaved runs each, loaded machine), and two
+        // cost 1.4-1.6 GiB more GPU-resident and phys_footprint (the second pinned and device
+        // dense buffer) plus a second memguard pause. Two core workers with two buffers were
+        // slower still (4.91-5.03 s, 27.0 GiB footprint). Overlap is O7's; PAR8 restores CUDA's.
         trace_buffers: 1,
         lazy_shrink_wrap_buffers: true,
         drop_ldes: true,
