@@ -466,3 +466,85 @@ benchmarks (`notes/I4b.md`, logs `scratch/sp1/W2/I4b/r1/`).
 | Same, round-by-round path (`SP1_GPU_JAGGED_ASSIST_CACHED=0`, `SP1_METAL_PROFILE=1`) | 34.1 ms wall (profiling on); 292 launches, 1 host wait per run |
 | Fold metadata per launch, ticketed / multi-pass (`SP1_METAL_LOOKBACK`), 200 back-to-back launches, best of 5 | 3 tiles 7.58 / 13.41 µs; 6 tiles 5.71 / 11.95; 16 tiles 9.52 / 9.84; 40 tiles 19.60 / 10.86; 82 tiles 38.63 / 11.13; 2048 tiles 945.61 / 53.72 µs |
 | Ticketed look-back chain | about 0.46 µs per tile (serial); crossover with multi-pass about 16 tiles (~8,000 columns). Default stays ticketed on M5 (PLAN/errata); threshold or default is an owner decision |
+
+### W2 I6: Metal core shard proof end to end (item measurements, not a gate run)
+
+M5 Max 36 GB, macOS 27.2, `zkminer/metal` + `sp1metal/I6` at `698d2760e` (det runs and the budget
+runs from `119b4608d`..`698d2760e`, same prover code), T2′ fixtures at threshold 2^27 on both paths, plain
+(exclusive) `gpu-run` with its default 16 GiB budget (the 24 GB tier: 1 trace buffer of 136,314,880
+felts) unless stated. Load average 6–13 (other agents' builds): recorded figures, not quiet-machine
+benchmarks. `prove_shard` is the wall time of `SimpleProver::prove_shard` (main tracegen through the
+last FRI query; setup excluded). Logs: `scratch/sp1/W2/I6/{t2p,t2p-final,gbud,profile,gval}/`.
+
+**Core shard prove time, first-wins (race) grind, vs the CPU prover** (10 Metal runs per fixture; the
+first pays cold PSOs and pool fills, so min / median / max are over runs 1–9; CPU: 2 runs, `t2p.sh cpu`,
+`gpu-run --huge`, measured at this item for zkop, W1.14 for fib):
+
+| Fixture | Metal run 0 | Metal runs 1–9 | CPU prover | Speed-up (median) |
+|---|---|---|---|---|
+| fib (2^20 cycles) | 0.37 s | 0.324 / 0.330 / 0.331 s | 9.02–9.04 s (W1.14) | 27× |
+| zkop-mix shard 0 | 0.67 s | 0.557 / 0.575 / 0.576 s | 13.09–13.45 s (this item, loaded machine; 13.50 s at W1.14) | 23× (vs 13.5 s) |
+
+Deterministic-grind mode gives the same times within noise (20 runs: fib 0.321 / 0.325 / 0.332 s,
+zkop 0.556 / 0.557 / 0.579 s over runs 1–19). Setup (vk) 0.04 s warm, 0.08 s first.
+
+**Per-phase wall time and GPU-resident peak** (`sp1_gpu_shard_prover::metal_phases`, det mode, 20 runs
+at `698d2760e`, min / median / max over runs 1–19 in ms; the peak is the Metal allocator's GPU-resident
+bytes, live + cached + pinned + registered, the binding G-MEM metric; it includes the pool the
+previous phases left cached):
+
+| Phase | fib ms | zkop shard 0 ms | zkop run 0 phase peak GPU-resident |
+|---|---|---|---|
+| tracegen (main, host; incl. permit) | 16.9 / 18.8 / 20.4 | 24.4 / 25.0 / 25.8 | 2.43 GiB |
+| commit (stacking, DFT, Merkle) | 67.7 / 67.8 / 67.9 | 160.4 / 160.5 / 160.7 | 4.43 GiB |
+| logup_gkr | 112.1 / 113.0 / 113.4 | 163.6 / 164.5 / 165.0 | 6.54 GiB |
+| zerocheck | 29.0 / 30.1 / 31.7 | 58.0 / 58.6 / 59.2 | 6.56 GiB |
+| evaluation_claims | 0.20 / 0.21 / 0.21 | 0.20 / 0.21 / 0.21 | 6.56 GiB |
+| jagged_sumcheck | 11.4 / 11.5 / 11.8 | 27.3 / 27.4 / 27.7 | 6.83 GiB |
+| jagged_eval | 4.65 / 4.70 / 4.72 | 4.93 / 4.98 / 4.99 | 6.83 GiB |
+| basefold (batch, FRI commit, PoW, queries) | 73.1 / 73.6 / 74.2 | 105.4 / 105.9 / 106.2 | 6.86 GiB |
+| **shard peak GPU-resident** | **3,666,702,336 B (3.41 GiB)** | **7,367,380,992 B (6.86 GiB)** | |
+
+`sp1-gpu-cudart` live device bytes per phase peak (its own allocations): fib commit 2,002 MiB, logup 1,587,
+basefold 1,750; zkop commit 3,410, logup 3,068, basefold 3,158 MiB. `phys_footprint` of the test
+process (it also holds the CPU record and the golden): fib 4.21 GiB after run 0, growing about 0.2 GiB
+per run to a plateau of 5.87 GiB from run 10; zkop 8.46 GiB after run 0, about +0.55 GiB per run to a
+plateau of 12.81–12.83 GiB from run 9; GPU-resident and "budget − free" (2.60 GiB) stay flat, so the
+growth is host memory (not investigated; O12/V3 sustained-run item). Peak RSS 2.44 / 6.29 GiB.
+
+**Pinned trace buffer use (E-W1b-10)**: host main traces end at 40,838,480 of 136,314,880 felts (30.0 %)
+for fib and **132,543,968 of 136,314,880 felts (97.2 %)** for zkop shard 0; nothing is staged past them
+on Metal (no device tracegen chips by default). Margin on zkop: 3,770,912 felts (2.8 %).
+
+**Host waits per shard** (`SP1_METAL_PROFILE=1`, det, 1 run, counts only; profile-on timings are not
+comparable, E-W1b-6; the counter omits the waits E-W1b-6 lists; wait time includes the GPU work waited
+for). Totals: fib 588 host waits (388 ms), zkop 589 (654 ms); 2,439 launches each; 1 host callback;
+0 full flushes.
+
+| Stage | fib waits (ms) | zkop waits (ms) | Readbacks fib / zkop |
+|---|---|---|---|
+| prover build + setup (stage "") | 1 (73.3) | 1 (71.1) | 1 / 1 |
+| tracegen | 1 (0.9) | 1 (0.2) | 1 / 1 |
+| commit | 1 (78.6) | 1 (193.3) | 1 / 1 |
+| logup_gkr + logup_gkr_circuit | 1 + 4 (13.3) | 1 + 4 (54.1) | 5 / 5 |
+| logup_gkr_sumcheck (host rounds) | 444 (97.2) | 444 (135.3) | 444 / 444 |
+| zerocheck | 23 (32.3) | 23 (57.9) | 25 / 25 |
+| evaluation_claims | 1 (0.2) | 1 (0.2) | 1 / 1 |
+| jagged_sumcheck | 15 (15.6) | 16 (32.3) | 16 / 17 |
+| jagged_eval | 1 (4.1) | 1 (4.3) | 3 / 3 |
+| basefold_batch | 1 (16.0) | 1 (46.7) | 1 / 1 |
+| basefold_commit_phase | 46 (46.2) | 46 (47.1) | 46 / 46 |
+| basefold_query | 48 (10.5) | 48 (11.3) | 48 / 48 |
+| after_shard | 1 (0.2) | 1 (0.2) | 0 / 0 |
+
+**G-BUD** (`t2p.sh metal` with `T2P_BUDGET`, det, 3 runs each; `t2p.sh refuse`):
+
+| Budget | Result |
+|---|---|
+| 17,179,869,184 B (16 GiB, the 24 GB tier) | fib and zkop 3/3 accepted, proof bytes equal to the CPU golden; peaks 3.41 / 6.86 GiB |
+| 15,032,385,536 B (14 GiB, the tier's floor) | fib and zkop 3/3 accepted, byte-equal; same peaks |
+| 15,032,385,535 B (14 GiB − 1) | refused: "Metal GPU working-set budget 13.99 GiB … below … 14.00 GiB", no panic, 0 bytes allocated by the attempt |
+| 11,489,037,516 B (10.7 GiB, a 16 GB Mac) | refused with the same error ("10.69 GiB"), no panic, 0 bytes allocated by the attempt |
+| positive control: `refuse` at 16 GiB | fails ("the Metal prover was built under a 16.00 GiB budget") |
+
+memguard: no stop or kill during the item's runs.

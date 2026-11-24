@@ -1222,14 +1222,26 @@ async fn prove_cpu(record: ExecutionRecord, runs: usize) -> Vec<ProofRun> {
     out
 }
 
+/// What one Metal run produced besides its proof (I6): the shard's phases
+/// (`sp1_gpu_shard_prover::metal_phases`, wall time and peak GPU-resident bytes), the G-MEM line
+/// after the run, and the pinned trace buffer's high-water mark (E-W1b-10).
+struct MetalRunInfo {
+    phases: Vec<sp1_gpu_shard_prover::metal_phases::ShardPhase>,
+    mem: String,
+    pinned: sp1_gpu_jagged_tracegen::PinnedTraceBufferUse,
+}
+
+/// The Metal prover's runs, or the sizing refusal (G-BUD: a budget below the 24 GB tier) before
+/// anything is allocated for the prover.
 async fn prove_metal(
     record: ExecutionRecord,
     runs: usize,
     element_threshold: u64,
-) -> Vec<ProofRun> {
+) -> Result<Vec<(ProofRun, MetalRunInfo)>, sp1_gpu_prover::metal_tier::MetalSizingError> {
     sp1_gpu_cudart::run_in_place(move |scope| async move {
         let (cuda_prover, verifier) =
-            sp1_gpu_prover::core_prover_and_verifier(scope, RiscvAir::machine()).await;
+            sp1_gpu_prover::try_core_prover_and_verifier(scope, RiscvAir::machine()).await?;
+        eprintln!("t2p: {}", memory_line("prover built").trim_end());
         // E-W1-5: the Metal prover sized its trace buffers for the fixture's threshold.
         assert_eq!(
             sp1_gpu_prover::local_gpu_opts().sharding_threshold.element_threshold,
@@ -1256,13 +1268,106 @@ async fn prove_metal(
             let proof = prover.prove_shard(pk, record.clone()).await;
             let prove_secs = t.elapsed().as_secs_f64();
             eprintln!("t2p: metal run {i}: setup {setup_secs:.2} s, prove {prove_secs:.2} s");
-            out.push(ProofRun { vk, proof, setup_secs, prove_secs });
+            let info = MetalRunInfo {
+                phases: sp1_gpu_shard_prover::metal_phases::last_shard_phases(),
+                mem: memory_line(&format!("after run {i}")),
+                pinned: sp1_gpu_jagged_tracegen::pinned_trace_buffer_high_water(),
+            };
+            out.push((ProofRun { vk, proof, setup_secs, prove_secs }, info));
         }
-        out
+        Ok(out)
     })
     .await
     .await
     .unwrap()
+}
+
+/// The per-phase lines of one Metal run (I6: per-phase timing and GPU-resident peak).
+fn phase_report(i: usize, info: &MetalRunInfo) -> String {
+    let mut s = String::new();
+    for p in &info.phases {
+        writeln!(
+            s,
+            "run {i} phase {:<18} {:>9.2} ms  peak GPU-resident {}  cudart live {} MiB (peak {} MiB)",
+            p.name,
+            p.secs * 1e3,
+            p.peak_resident_bytes.map_or("n/a".to_string(), |b| format!("{b} B ({:.2} GiB)", gib(b))),
+            p.cudart_live_mib,
+            p.cudart_peak_mib
+        )
+        .unwrap();
+    }
+    let total: f64 = info.phases.iter().map(|p| p.secs).sum();
+    let peak = info.phases.iter().filter_map(|p| p.peak_resident_bytes).max();
+    writeln!(
+        s,
+        "run {i} phases total {:.2} ms, shard peak GPU-resident {}",
+        total * 1e3,
+        peak.map_or("n/a".to_string(), |b| format!("{b} B ({:.2} GiB)", gib(b)))
+    )
+    .unwrap();
+    let pct = |(used, len): (usize, usize)| {
+        if len == 0 {
+            0.0
+        } else {
+            100.0 * used as f64 / len as f64
+        }
+    };
+    let (host, staged) = (info.pinned.host_traces, info.pinned.staged);
+    writeln!(
+        s,
+        "run {i} pinned trace buffer high water (E-W1b-10): host traces {} of {} felts ({:.1} %), \
+         with staged device inputs {} of {} felts ({:.1} %)",
+        host.0,
+        host.1,
+        pct(host),
+        staged.0,
+        staged.1,
+        pct(staged)
+    )
+    .unwrap();
+    s += &info.mem;
+    s
+}
+
+/// Min, median and max of `xs` (sorted copy).
+fn min_median_max(xs: &[f64]) -> (f64, f64, f64) {
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (v[0], v[v.len() / 2], v[v.len() - 1])
+}
+
+/// Per-phase min / median / max over the runs after the first (the first pays the cold PSO and
+/// pool costs), or over the one run there is.
+fn phase_summary(infos: &[&MetalRunInfo], prove_secs: &[f64]) -> String {
+    let skip = usize::from(infos.len() > 1);
+    let warm = &infos[skip..];
+    let mut s = String::new();
+    let (a, b, c) = min_median_max(&prove_secs[skip..]);
+    writeln!(
+        s,
+        "summary over {} run(s){}: prove_shard {:.3} / {:.3} / {:.3} s (min / median / max)",
+        warm.len(),
+        if skip == 1 { " after the first" } else { "" },
+        a,
+        b,
+        c
+    )
+    .unwrap();
+    let names: Vec<&str> = warm[0].phases.iter().map(|p| p.name).collect();
+    for (k, name) in names.iter().enumerate() {
+        let secs: Vec<f64> =
+            warm.iter().filter_map(|i| i.phases.get(k).map(|p| p.secs * 1e3)).collect();
+        let peak = warm.iter().filter_map(|i| i.phases.get(k)?.peak_resident_bytes).max();
+        let (a, b, c) = min_median_max(&secs);
+        writeln!(
+            s,
+            "summary phase {name:<18} {a:>9.2} / {b:>9.2} / {c:>9.2} ms, max peak GPU-resident {}",
+            peak.map_or("n/a".to_string(), |b| format!("{b} B ({:.2} GiB)", gib(b)))
+        )
+        .unwrap();
+    }
+    s
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2029,10 +2134,13 @@ async fn t2p_metal() {
         env_echo()
     );
 
-    let proofs = prove_metal(record, runs, spec.element_threshold).await;
+    let proofs = prove_metal(record, runs, spec.element_threshold)
+        .await
+        .unwrap_or_else(|e| panic!("the Metal prover refused this budget: {e}"));
     let mut transcripts = Vec::new();
     let mut bytes = Vec::new();
-    for (i, run) in proofs.iter().enumerate() {
+    for (i, (run, info)) in proofs.iter().enumerate() {
+        report += &phase_report(i, info);
         let transcript = record_transcript(&run.vk, &run.proof);
         write_text(&out_dir.join(format!("transcript-{i}.txt")), &transcript.to_text());
         writeln!(report, "run {i}: setup {:.2} s, prove {:.2} s", run.setup_secs, run.prove_secs)
@@ -2041,6 +2149,11 @@ async fn t2p_metal() {
         bytes.push(proof_bytes(run));
         transcripts.push(transcript);
     }
+    report += &phase_summary(
+        &proofs.iter().map(|(_, info)| info).collect::<Vec<_>>(),
+        &proofs.iter().map(|(run, _)| run.prove_secs).collect::<Vec<_>>(),
+    );
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
     for (i, t) in transcripts.iter().enumerate() {
         writeln!(
             report,
@@ -2067,6 +2180,66 @@ async fn t2p_metal() {
         }
     }
     compare_repeats("metal", &transcripts, &bytes, &mut report);
+}
+
+/// G-BUD (PLAN section 7; I6): under a working-set budget below the 24 GB tier
+/// (`SP1_METAL_MAX_WORKING_SET_BYTES`, about 10.7 GiB for a 16 GB Mac) the Metal core prover
+/// refuses with the budget error, without a panic and before anything is allocated for it. Run
+/// as `T2P_BUDGET=11489037516 t2p.sh refuse`.
+#[tokio::test]
+#[ignore = "T2′ G-BUD refusal; run via sp1-gpu/tools/metal/t2p/t2p.sh refuse"]
+async fn t2p_metal_refuses() {
+    let budget: u64 = std::env::var("SP1_METAL_MAX_WORKING_SET_BYTES")
+        .expect("set SP1_METAL_MAX_WORKING_SET_BYTES (t2p.sh does from T2P_BUDGET)")
+        .parse()
+        .expect("SP1_METAL_MAX_WORKING_SET_BYTES in bytes");
+    let (_, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+    assert_eq!(
+        total as u64, budget,
+        "the allocator's budget is not SP1_METAL_MAX_WORKING_SET_BYTES"
+    );
+    // A task of its own, so that a panic comes back as a `JoinError` and is reported as one. The
+    // allocator's free bytes are read inside the task scope (its streams hold a few small
+    // buffers of their own) just before and after the prover is asked for.
+    let outcome = tokio::spawn(async {
+        sp1_gpu_cudart::run_in_place(|scope| async move {
+            let (free_before, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+            let r = sp1_gpu_prover::try_core_prover_and_verifier(scope, RiscvAir::machine())
+                .await
+                .map(|_| ());
+            let (free_after, _) = sp1_gpu_cudart::cuda_memory_info().unwrap();
+            (r, free_before, free_after)
+        })
+        .await
+        .await
+        .unwrap()
+    })
+    .await;
+    let report = match &outcome {
+        Err(join) => panic!("the Metal prover panicked instead of refusing: {join}"),
+        Ok((Ok(()), ..)) => {
+            panic!("the Metal prover was built under a {:.2} GiB budget", gib(budget))
+        }
+        Ok((Err(e), free_before, free_after)) => format!(
+            "# T2' G-BUD refusal, fixture {}\n{}refused cleanly: {e}\nbudget {budget} B ({:.2} GiB), \
+             allocator free before {free_before} B, after {free_after} B\n{}",
+            fixture_name(),
+            env_echo(),
+            gib(budget),
+            memory_line("after the refusal")
+        ),
+    };
+    eprintln!("{report}");
+    write_text(
+        &fixture_dir().join(format!("metal-budget/refuse-report-{}.txt", std::process::id())),
+        &report,
+    );
+    let (r, free_before, free_after) = outcome.unwrap();
+    let e = r.unwrap_err();
+    assert_eq!(e.budget, budget);
+    assert!(e.budget < e.min_budget);
+    assert!(e.to_string().contains("SP1_METAL_MAX_WORKING_SET_BYTES"), "{e}");
+    assert_eq!(free_after, free_before, "the refusal allocated device memory");
 }
 
 // ------------------------------------------------------------------------------------------------

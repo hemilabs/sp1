@@ -439,10 +439,26 @@ pub async fn core_prover_and_verifier(
     CudaShardProver<SP1GlobalContext, CudaProverCoreComponents>,
     MachineVerifier<SP1GlobalContext, InnerSC<RiscvAir<SP1Field>>>,
 ) {
-    let opts = local_gpu_opts();
+    try_core_prover_and_verifier(scope, machine).await.unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`core_prover_and_verifier`], with the Metal refusal of budgets below the 24 GB tier as an
+/// error (PLAN 2.1, G-BUD; I6), before anything is allocated for the prover. Never an error on
+/// CUDA, HIP and SYCL ([`try_local_gpu_opts`]).
+pub async fn try_core_prover_and_verifier(
+    scope: TaskScope,
+    machine: Machine<SP1Field, RiscvAir<SP1Field>>,
+) -> Result<
+    (
+        CudaShardProver<SP1GlobalContext, CudaProverCoreComponents>,
+        MachineVerifier<SP1GlobalContext, InnerSC<RiscvAir<SP1Field>>>,
+    ),
+    MetalSizingError,
+> {
+    let opts = try_local_gpu_opts()?;
     let num_elts = trace_buffer_sizes(&opts).core;
     let core_verifier = SP1CudaProverComponents::core_verifier(machine);
-    (
+    Ok((
         new_cuda_prover(
             &core_verifier,
             num_elts,
@@ -453,7 +469,7 @@ pub async fn core_prover_and_verifier(
         )
         .await,
         core_verifier,
-    )
+    ))
 }
 
 pub async fn recursion_prover_and_verifier(

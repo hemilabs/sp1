@@ -345,6 +345,8 @@ where
 
         // Generate trace. If the program's preprocessed traces and commitment are cached, the
         // traces are copied on the device instead of being generated and committed again.
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("tracegen");
         let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
             self.machine(),
             program,
@@ -463,6 +465,8 @@ where
 
         let buffer = self.inner.get_buffer().await;
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("tracegen");
         let (public_values, chip_set, permit, trace_buffer) = main_tracegen_permit(
             &self.inner.machine,
             record,
@@ -702,6 +706,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
 
         let log_stacking_height = self.basefold_prover.log_height as usize;
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("jagged_sumcheck");
         sp1_gpu_cudart::vram_reset_peak();
         let (sumcheck_proof, component_poly_evals, column_evals) =
             tracing::debug_span!("jagged sumcheck").in_scope(|| {
@@ -717,6 +723,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         );
         let final_eval_point = sumcheck_proof.point_and_eval.0.clone();
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("jagged_eval");
         sp1_gpu_cudart::vram_reset_peak();
         // Use sync GPU jagged evaluation proof
         let jagged_eval_proof = tracing::debug_span!("jagged evaluation proof").in_scope(|| {
@@ -766,6 +774,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             challenger.observe_ext_element(evaluation);
         }
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("basefold");
         sp1_gpu_cudart::vram_reset_peak();
         let pcs_proof = tracing::debug_span!("prove trusted evaluations basefold")
             .in_scope(|| {
@@ -871,6 +881,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // reports just that phase's high-water mark. Used to attribute the
         // single-shard prove peak (~26 GiB on 5090 at 100K) to specific
         // phases and prioritise VRAM-reduction work.
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("commit");
         sp1_gpu_cudart::vram_reset_peak();
         // Commit to the traces.
         let (main_commit, main_data) =
@@ -896,6 +908,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             }
         }
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("logup_gkr");
         sp1_gpu_cudart::vram_reset_peak();
         let logup_gkr_proof = tracing::debug_span!("logup gkr proof").in_scope(|| {
             prove_logup_gkr::<GC, _>(
@@ -926,6 +940,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // The bytecode is compiled + uploaded once per machine at prover
         // construction (see `machine_bytecode`); `zerocheck` just selects
         // this shard's chips from it.
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("zerocheck");
         sp1_gpu_cudart::vram_reset_peak();
         let (shard_open_values, zerocheck_partial_sumcheck_proof) =
             tracing::debug_span!("zerocheck").in_scope(|| {
@@ -950,6 +966,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             "phase peak"
         );
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("evaluation_claims");
         // Get the evaluation point for the trace polynomials.
         let evaluation_point = zerocheck_partial_sumcheck_proof.point_and_eval.0.clone();
         let mut preprocessed_host: Vec<GC::EF> = Vec::new();
@@ -1040,6 +1058,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // A proving key kept between proofs gives back the room its main traces took.
         drop(main_data);
         shared.release_main_traces(&mut trace_buffer);
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::finish();
 
         (proof, permit)
     }
