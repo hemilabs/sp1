@@ -265,6 +265,37 @@ fn log_metal_memory(mode: &str, secs: f64) {
         fill(tb.staged),
         fill(tb.device_dense)
     );
+    log_metal_host_waits(mode);
+}
+
+/// Metal (docs/metal-port/PLAN.md V8, G-PERF host-wait counts): after each proof, the
+/// `SP1_METAL_PROFILE` counters of this proof (the difference from the previous proof's, or from
+/// process start), on stderr as one `metal-waits` line, and with `SP1_METAL_PROFILE=1` the
+/// per-stage table since process start (a server stopped by its client never reaches the atexit
+/// report). The counters are process-wide: with proofs in flight together they mix.
+#[cfg(target_os = "macos")]
+fn log_metal_host_waits(mode: &str) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<sp1_gpu_cudart::sys::MetalProfileTotals>> = Mutex::new(None);
+    let Some(now) = sp1_gpu_cudart::sys::metal_profile_totals() else {
+        return;
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let d = now.since(&last.unwrap_or_default());
+    *last = Some(now);
+    drop(last);
+    eprintln!(
+        "metal-waits: proof {mode}; host_waits {} ({:.3} s blocked); readbacks {}; \
+         host_callbacks {}; launches {}",
+        d.host_waits,
+        d.host_wait_nanos as f64 / 1e9,
+        d.readbacks,
+        d.host_callbacks,
+        d.launches
+    );
+    if let Some(report) = sp1_gpu_cudart::sys::metal_profile_report() {
+        eprintln!("{report}");
+    }
 }
 
 /// The variable that turns on [`start_metal_memory_sampler`]: the sampling period in milliseconds.

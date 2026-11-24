@@ -946,3 +946,146 @@ tasks), or the core and lift work overlapped (O7, O11).
 `stark_secs` from the zk-miner worker itself; host-wait counts per proof (V4's review: about 472 waits per
 lift shard, 588 per core shard in W2.2); a cold start with an empty shader cache; the idle gap before each
 cold/warm-start figure (H1f hand-off); a quiet-machine run.
+
+### V8: the worker's scoring benchmark (`stark_secs`), item measurements, 2026-11-24
+
+V8 ran the zk-miner worker's own measurement against the Metal server. The measurement is
+`sp1_sdk::blocking::CudaProver`, `measure_zkop_mix` and `benchmark_program` (zk-miner `4d61d56`,
+`types.rs:198-226`, `zkminer-prove-sp1/src/main.rs:3206-3445`), copied into
+`crates/sdk/tests/metal_worker_bench.rs`. For each proof the client executes the guest and runs `setup`,
+both untimed. The key is kept, as the worker's `keys.push` does. Then it times
+`prove(..).compressed().run()`, which is `stark_secs`, and verifies the proof. The order is one discarded
+zkop-mix(200) warm-up, then up to 3 zkop-mix(3202) proofs, with no new one started after 60 s of proving.
+The reported figure is their median, and zkOP/s = 50,007,139 / median. Every proof verified on the CPU,
+and every proof had 50,007,139 cycles.
+
+Setup:
+- `zkminer/metal` at `05dee0086` (V5 merged), plus V8's measurement-only additions.
+- Release server, memguard running, exclusive `gpu-run --huge`, one server process per row instance.
+- The worker's own Metal env tuning (W4 ZS items) does not exist yet. The server sizes itself from the
+  Metal tier table.
+
+**Not a quiet machine.** Other agents' builds and tests ran throughout. The one-minute load average at the
+start of each process was 1.9-44.9. The table gives every measured median with its load. The headline
+uses the four 24 GB-tier processes that started at load ≤ 16 and showed no outlier proof.
+
+Logs: `scratch/sp1/W3/V8/runs/<label>.log`. Runner: `scratch/sp1/W3/V8/tools/bench.sh`. Table:
+`tools/summary.py`.
+
+**Settings** (budget = `SP1_METAL_MAX_WORKING_SET_BYTES` as gpu-run exports it):
+- **24 GB tier:** gpu-run's 16 GiB default; 2^27, 1 core worker, 1 recursion worker, 1/1 buffers, no
+  persistent shrink/wrap keys, 2 record turns.
+- **36 GB, 2^28 (tier default):** this Mac's own budget, `GPU_RUN_SP1_CEILING=0 --no-budget`, which is
+  `recommendedMaxWorkingSetSize` = 28.08 GiB. This selects the 32-48 GB tier: 2^28, 2 recursion workers,
+  core buffer size 2, persistent keys, 3 record turns.
+- **36 GB, 2^27 threshold only:** the same, with `SP1_GPU_ELEMENT_THRESHOLD=134217728` (the server logs
+  "capped to 134217728 … tier would have used 268435456").
+- **36 GB, 2^27 full 24 GB-tier settings:** additionally `SP1_WORKER_CORE_BUFFER_SIZE=1
+  SP1_WORKER_NUM_RECURSION_PROVER_WORKERS=1 SP1_WORKER_RECURSION_PROVER_BUFFER_SIZE=1
+  SP1_SHRINK_PERSISTENT_PK=0 SP1_WRAP_PERSISTENT_PK=0 SP1_WORKER_RECORD_TURNS=2`. This is E-W3-9(a)
+  option 2.
+- **24 GiB, 2^28:** `--budget 24G`, the W3 gate's stand-in for this tier.
+
+#### Scoring figure per setting
+
+| Setting | Processes | Median `stark_secs` per process (scored runs) [load at start] | Result |
+|---|---|---|---|
+| 24 GB tier | 11 measurements in 10 processes | **23.576** (23.58, 23.54, 23.67; cold shader cache) [15.4]; **23.583** (23.55, 23.66, 23.58) [15.1]; **23.652** (23.65, 23.60, 23.67) [2.7]; **23.660** (23.66, 23.65, 23.71; debug log) [6.7]; loaded: 24.534, 25.928 [23.0]; 26.298 [5.3, rising]; 30.028 (cold) [6.2 → 30.8]; 30.349 [28.7]; 30.581 [15.7 → 38]; 31.472 [31.2] | **headline median 23.62 s = 2.117 M c/s** (derived; median of the four low-load medians, range 2.114-2.121) |
+| 36 GB, 2^27, full 24 GB-tier settings | 5 | **22.511** [4.6]; **22.548** [3.7]; 22.637 [44.9]; 25.271 [1.9 → 17]; 30.877 (2 runs) [15.2] | **22.51-22.55 s = 2.218-2.221 M c/s** in the two quiet processes |
+| 36 GB, 2^27 threshold only (rest of the 32-48 GB tier) | 5 | **22.776** [5.0]; **22.910** [2.3]; 23.470 [9.1]; 25.787 [12.8]; 30.207 (2 runs) [42.2] | 22.78-22.91 s = 2.183-2.196 M c/s in the two quiet processes. memguard SIGSTOPped the server once (5.1 s, "fast wired growth") during the warm-up in 4 of 5 processes. Scored runs were not paused |
+| **36 GB, 2^28 (tier default)** | 2, plus 1 with 1 recursion worker | — | **all 3 SIGKILLed by memguard in the first scored proof**: 2 SIGSTOPs, then "STOP tier, would be stop #3, wired ≥ stop threshold (wired 24.6 GiB)", at a footprint of 25,192-26,549 MiB. Option (c) of E-W3-9(a), `SP1_WORKER_NUM_RECURSION_PROVER_WORKERS=1` and buffer 1 at 2^28, was killed the same way |
+| 24 GiB, 2^28 | 3 | **17.727** (23.878 with a 5.1 s pause, 17.727, 17.600) [11.5] | **1 of 3 completed**; the other 2 were SIGKILLed in the first scored proof. The completed one: runs 2-3 unpaused, **17.60-17.73 s = 2.82-2.84 M c/s**, above M-3. Two SIGSTOPs (warm-up, scored run 1) |
+
+Against the references (derived from the medians above; CPU 441.398 s is one run with other settings, §0.1):
+
+| Setting | zkOP/s | × CPU (0.113 M c/s) | vs M-3 (2.7 M c/s, 18.5 s) | Blended with RISC Zero 2.72 (PLAN §8 rule) |
+|---|---|---|---|---|
+| 24 GB tier, 23.62 s | 2.117 M | 18.7× | 78.4 %, 5.12 s short | 2.40 M |
+| 36 GB, 2^27 full settings, 22.53 s | 2.22 M | 19.6× | 82.2 %, about 4.0 s short | 2.46 M |
+| 24 GiB, 2^28, 17.73 s (1 of 3 processes completed) | 2.821 M | 24.9× | 104.5 %, 0.77 s under | 2.77 M |
+
+The worker protocol gives the same figure as the W3 gate's server test, which measured 23.340 s. The
+differences are V5's merge and the load.
+
+#### Cold and warm start (24 GB tier)
+
+| Quantity | Warm OS shader cache | `MTL_SHADER_CACHE_SIZE=0` (cold PSOs, 2 processes) |
+|---|---|---|
+| `ProverClient::builder().cuda().build()` | 0.62-0.66 s (0.92 s for the first process of the session) | 0.63 s |
+| First `setup` (server Setup, keys on the GPU) | 3.95-4.70 s | **28.5 / 31.5 s** |
+| Warm-up proof zkop-mix(200) `stark_secs` | 2.94-3.01 s (quiet) | **5.98 s** / 19.1 s (load 6 → 31) |
+| First scored proof after the warm-up | 23.55-23.66 s (quiet) | 23.58 s (cold-b). The warm-up absorbs the remaining PSO builds |
+| Idle gap before the timed call (H1f) | warm-up: 4.0-4.7 s (the setup; above H1f's 2.5 s, paid in the warm-up); scored proofs: 0.60-0.69 s (execute + setup) | warm-up 28.5 s |
+
+A cold start costs about 25 s of setup plus 3 s of warm-up, the PSO builds without an archive (O8). The
+worker's warm-up proof leaves no cold cost in the scored runs. On this evidence the worker's protocol does
+not need a separate PSO prewarm for scoring, but a job-deadline path would (PLAN §2.1).
+
+#### Per-phase table (24 GB tier, `RUST_LOG=debug SP1_METAL_PROFILE=1`, load 6.7, `t24-prof-b`)
+
+Scored proofs 1-3 took 23.66 / 23.65 / 23.71 s, the same as without logging. The figures come from
+`tools/phases.py` (the W3 gate's) and `tools/phases_v8.py`.
+
+| Phase | Per scored proof |
+|---|---|
+| `ProveShard` tasks (core shard, then its lift), 1 core worker, serialized | 22 tasks, sum 23.23-23.29 s, mean 1.056-1.059 s; gaps between them 0.01 s in all |
+| Core part (task start → first `normalize` log line: main tracegen + core shard STARK) | sum **15.22-15.28 s**, median 0.641 s per shard |
+| Lift part (normalize setup + prove) | sum **8.00-8.01 s**, median 0.364 s per shard |
+| Execution (`CoreExecute`, alongside) | until +20.8-21.4 s |
+| `RecursionReduce` (7 compose tasks, alongside) | the last ends 0.35 s after the last `ProveShard` (the compress tail) |
+
+Derived: 64 % of the chain is the core shards and 34 % the lifts. Neither execution nor compose is on the
+critical path (as in E-W3-3).
+
+#### Host waits per proof (`metal-waits` line, new in V8; every process)
+
+| Setting | Waits per scored proof | Blocked (summed over threads) | Readbacks | Launches |
+|---|---|---|---|---|
+| 24 GB tier | 26,504-26,508 | 20.3-22.0 s | 26,916 | 106,513 |
+| 36 GB, 2^27 (either variant) | 26,471-26,487 | 19.6-21.8 s | 26,894-26,895 | 105,611-105,652 |
+| 24 GiB, 2^28 | 13,450-13,457 | 15.5-21.7 s | 13,656 | 54,080 |
+| warm-up zkop-mix(200), 2^27 / 2^28 | 3,569 / 2,511 | | | |
+
+Per stage, 24 GB tier, one scored proof (`t24-prof-b` proof 2). The figures are waits / blocked time /
+launches. Stages are process-wide labels (E-W2-4), so the attribution is approximate:
+
+| Stage | Waits | Blocked | Launches |
+|---|---|---|---|
+| `logup_gkr_sumcheck` (host rounds) | **19,341** | 5.15 s | 62,204 |
+| `commit` | 50 | **5.26 s** | 1,064 |
+| `zerocheck` | 1,144 | 2.83 s | 8,642 |
+| `basefold_commit_phase` | 2,288 | 1.86 s | 16,353 |
+| `basefold_batch` | 51 | 1.46 s | 605 |
+| `setup` (lift) | 22 | 1.14 s | 440 |
+| `jagged_sumcheck` | 812 | 1.11 s | 1,587 |
+| `logup_gkr_circuit` | 204 | 0.61 s | 3,393 |
+| `basefold_query` | 2,390 | 0.54 s | 2,820 |
+| others | under 100 each | under 0.25 s each | |
+
+LogUp-GKR host rounds are 73 % of all host waits. Each wait is a copy wait: a blocking readback. I2c's
+device rounds (opt-in, E-W2-10 a) are the measured lever for that count. 2^28 halves the per-proof count
+because it has fewer and larger shards.
+
+#### Memory (G-MEM; `metal-mem` after each proof, plus the 1 s `metal-mem-sample` curve)
+
+| Setting | GPU-resident peak | Server `phys_footprint` lifetime max | memguard |
+|---|---|---|---|
+| 24 GB tier | **12.85-12.89 GiB** | **14.96-15.25 GiB** (the W3 gate measured 16.90 before V5's `MallocLargeCache=0`) | no action in 10 processes |
+| 36 GB, 2^27 full settings | 13.73-13.78 GiB | 15.80-16.08 GiB | no action in 5 processes |
+| 36 GB, 2^27 threshold only | 14.52-14.55 GiB | 16.48-16.68 GiB | 1 SIGSTOP in the warm-up, 4 of 5 processes |
+| 24 GiB, 2^28 | 23.25-23.89 GiB | 25.49-26.24 GiB (killed at 25.0-26.8 GiB) | 2 SIGSTOPs in all 3, then SIGKILL in 2 |
+| 36 GB, 2^28 | 20.6 GiB at the last sample before the kill | 22.6 GiB sampled; 25.2-26.5 GiB at the kill | 2 SIGSTOPs, then SIGKILL in all 3 |
+
+#### What this means for E-W3-9(a) (information; the tier table is unchanged)
+
+- At this Mac's own budget, the 2^28 default did not complete the scoring input in any of 3 processes
+  under memguard.
+- At 24 GiB, 2^28 completed once in 3. Unpaused, it is the fastest measured setting: 17.6-17.7 s, above
+  M-3.
+- Its footprint, 25.5-26.2 GiB, is above memguard's stop line. ZS3's footprint + 3 GiB rule gives
+  28.5-29.2 GiB, which does not fit a 36 GB Mac's 28 GiB line.
+- The 2^27 settings completed in 10 of 10 processes at 28.08 GiB, at 22.5-22.9 s. The full 24 GB-tier
+  settings were about 0.3 s faster than the threshold-only variant, with 0.8 GiB less GPU-resident.
+- Both were about 1 s faster than the same 2^27 settings at the 16 GiB budget (23.6 s). That gap was seen
+  in 2 of 3 interleaved rounds. It is not established, but it is consistent with less pool eviction at
+  the larger budget.

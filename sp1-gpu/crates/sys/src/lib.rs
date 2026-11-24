@@ -170,6 +170,74 @@ pub fn metal_alloc_resident_bytes() -> Option<(u64, u64)> {
     None
 }
 
+/// The `SP1_METAL_PROFILE` counters since process start, as one line of host waits (count and
+/// blocked time), readbacks, host callbacks and launches (`metal::launch::profile::snapshot`,
+/// always kept), and the raw `(host_waits, host_wait_nanos)` pair; `None` on macOS builds of the
+/// other backends. The server diffs two of them for its per-proof G-PERF line
+/// (docs/metal-port/PLAN.md V8: host-wait counts per proof; added by V8).
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_profile_totals() -> Option<MetalProfileTotals> {
+    let c = metal::launch::profile::snapshot();
+    Some(MetalProfileTotals {
+        host_waits: c.host_waits,
+        host_wait_nanos: c.host_wait_nanos,
+        readbacks: c.readbacks,
+        host_callbacks: c.host_callbacks,
+        launches: c.launches,
+    })
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_profile_totals() -> Option<MetalProfileTotals> {
+    None
+}
+
+/// What [`metal_profile_totals`] returns (V8).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetalProfileTotals {
+    /// Host waits for the GPU or a host callback (the unit of cost on Metal, PLAN 3.5).
+    pub host_waits: u64,
+    /// Time blocked in those waits.
+    pub host_wait_nanos: u64,
+    /// Readbacks into pageable host memory.
+    pub readbacks: u64,
+    /// Host callbacks run.
+    pub host_callbacks: u64,
+    /// Kernel launches.
+    pub launches: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalProfileTotals {
+    /// `self - earlier`, field by field.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            host_waits: self.host_waits.wrapping_sub(earlier.host_waits),
+            host_wait_nanos: self.host_wait_nanos.wrapping_sub(earlier.host_wait_nanos),
+            readbacks: self.readbacks.wrapping_sub(earlier.readbacks),
+            host_callbacks: self.host_callbacks.wrapping_sub(earlier.host_callbacks),
+            launches: self.launches.wrapping_sub(earlier.launches),
+        }
+    }
+}
+
+/// The `SP1_METAL_PROFILE` per-stage report (cumulative since process start) when
+/// `SP1_METAL_PROFILE=1`, else `None`; `None` on macOS builds of the other backends. The server
+/// prints it after each proof (V8), since a server stopped by its client never runs the atexit
+/// report.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_profile_report() -> Option<String> {
+    metal::launch::profile::enabled().then(metal::launch::profile::report)
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_profile_report() -> Option<String> {
+    None
+}
+
 /// What the Metal allocator's GPU-resident bytes are made of, as one line: live device bytes (and
 /// their largest size classes), cached, pinned host, registered host and releasing bytes; `None`
 /// on macOS builds of the other backends. For the G-MEM breakdown of what stays resident while
