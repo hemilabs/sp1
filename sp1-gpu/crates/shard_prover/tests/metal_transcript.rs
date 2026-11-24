@@ -4359,8 +4359,14 @@ fn recording_outer_challenger_is_transparent() {
                     rec.observe(v);
                 }
                 1 => {
-                    // A digest: one BN254 element, observed as four base-field elements.
-                    let d: OuterDigest = [slop_bn254::Bn254Fr::from_canonical_u64(next())].into();
+                    // A digest: one BN254 element, observed as four base-field elements. Every
+                    // other one spans the whole field (all four 32-bit limbs of the split used),
+                    // as the Poseidon2-BN254 hashes of the wrap proofs do.
+                    let d: OuterDigest = if next() % 2 == 0 {
+                        [full_field_bn254([next(), next(), next(), next()])].into()
+                    } else {
+                        [slop_bn254::Bn254Fr::from_canonical_u64(next())].into()
+                    };
                     plain.observe(d);
                     rec.observe(d);
                 }
@@ -4421,13 +4427,31 @@ fn recording_outer_challenger_is_transparent() {
     assert!(matches!(events[n - 1].op, Op::SampleBits { bits: 8, value: 0, .. }));
 }
 
+/// A BN254 element from four 64-bit words (`((w0 * 2^64 + w1) * 2^64 + w2) * 2^64 + w3`, reduced),
+/// for digests that span the whole field rather than 64 bits.
+fn full_field_bn254(words: [u64; 4]) -> slop_bn254::Bn254Fr {
+    let two_64 = slop_bn254::Bn254Fr::from_canonical_u64(1 << 32)
+        * slop_bn254::Bn254Fr::from_canonical_u64(1 << 32);
+    words.iter().fold(slop_bn254::Bn254Fr::zero(), |acc, &w| {
+        acc * two_64 + slop_bn254::Bn254Fr::from_canonical_u64(w)
+    })
+}
+
 /// A positive control for the transparency test above: a recorder that observed a digest's four
-/// base-field elements in the wrong order ends in another state.
+/// base-field elements in the wrong order ends in another state. The digest spans the whole field,
+/// so that every one of its four base-field elements is non-zero (the upper ones too).
 #[test]
 fn outer_digest_felts_order_matters() {
-    let d: OuterDigest = [slop_bn254::Bn254Fr::from_canonical_u64(0x1234_5678_9abc_def0)].into();
+    let d: OuterDigest = [full_field_bn254([
+        0x1234_5678_9abc_def0,
+        0x0fed_cba9_8765_4321,
+        0x5555_aaaa_3333_cccc,
+        0x0123_4567_89ab_cdef,
+    ])]
+    .into();
     let felts = OuterGC::digest_felts(&d);
     assert_eq!(felts.len(), OUTER_F_ELMS_PER_DIGEST_ELEMENT);
+    assert!(felts.iter().all(|f| *f != Felt::zero()), "{felts:?}");
     let mut plain = OuterGC::default_challenger();
     plain.observe(d);
     let mut reversed = OuterGC::default_challenger();

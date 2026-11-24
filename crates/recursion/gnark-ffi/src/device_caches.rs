@@ -131,6 +131,13 @@ pub fn set_before_shrink_wrap(release: fn()) {
     let _ = BEFORE_SHRINK_WRAP.set(release);
 }
 
+/// Whether a GPU prover registered a release for the start of each shrink-wrap task (only the
+/// Metal builder does; a CPU prover on a Mac never does).
+#[cfg(target_os = "macos")]
+pub fn has_before_shrink_wrap() -> bool {
+    BEFORE_SHRINK_WRAP.get().is_some()
+}
+
 /// Gives back what the GPU prover registered for the start of a shrink-wrap task, if it did: on
 /// Metal, the core and compress provers' idle trace buffers and the allocator's cached blocks,
 /// which the shrink and wrap shards would otherwise sit beside in the one unified pool.

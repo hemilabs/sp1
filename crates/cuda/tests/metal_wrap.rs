@@ -42,13 +42,40 @@ use sp1_prover_types::network_base_types::ProofMode;
 use sp1_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
 use std::{path::PathBuf, time::Instant};
 
-/// `sp1_gpu_prover::WRAP_TRACE_ALLOCATION`: the elements of the Metal wrap prover's pinned trace
-/// buffer, which the server's Metal releaser logs when it frees it before and after gnark.
-const WRAP_TRACE_ALLOCATION: &str = "85376340";
+/// The source of `sp1_gpu_prover::WRAP_TRACE_ALLOCATION` (this crate does not link the GPU
+/// prover), read at build time so that the test follows the constant.
+const GPU_BUILDER_SOURCE: &str =
+    include_str!("../../../sp1-gpu/crates/prover_components/src/builder.rs");
+
+/// `sp1_gpu_prover::WRAP_TRACE_ALLOCATION`, parsed from [`GPU_BUILDER_SOURCE`]: the elements of
+/// the Metal wrap prover's pinned trace buffer, which the server's Metal releaser logs when it
+/// frees it before and after gnark. Checked to differ from the other provers' sizes, so that a
+/// release of another buffer is never taken for the wrap prover's.
+fn wrap_trace_allocation() -> String {
+    let constant = |name: &str| -> String {
+        let prefix = format!("pub const {name}: usize = ");
+        let line = GPU_BUILDER_SOURCE
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("builder.rs no longer defines {name}"));
+        let value = line.trim_end_matches(';').trim().replace('_', "");
+        if let Some((base, exp)) = value.split_once(" << ") {
+            (base.parse::<u64>().unwrap() << exp.parse::<u32>().unwrap()).to_string()
+        } else {
+            value.parse::<u64>().unwrap_or_else(|e| panic!("{name} = {value}: {e}")).to_string()
+        }
+    };
+    let wrap = constant("WRAP_TRACE_ALLOCATION");
+    for other in ["RECURSION_TRACE_ALLOCATION", "SHRINK_TRACE_ALLOCATION"] {
+        assert_ne!(constant(other), wrap, "{other} equals WRAP_TRACE_ALLOCATION");
+    }
+    wrap
+}
 
 /// The server's log lines (in `SP1_V5_SERVER_LOG`) of the Metal releaser that freed the Metal wrap
 /// prover's idle trace buffer.
 fn metal_wrap_buffer_releases(log: &std::path::Path) -> usize {
+    let wrap = wrap_trace_allocation();
     let text = std::fs::read(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
     String::from_utf8_lossy(&text)
         .lines()
@@ -57,9 +84,7 @@ fn metal_wrap_buffer_releases(log: &std::path::Path) -> usize {
                 && line
                     .split_once("(elements [")
                     .and_then(|(_, rest)| rest.split_once(']'))
-                    .is_some_and(|(list, _)| {
-                        list.split(',').any(|n| n.trim() == WRAP_TRACE_ALLOCATION)
-                    })
+                    .is_some_and(|(list, _)| list.split(',').any(|n| n.trim() == wrap))
         })
         .count()
 }
@@ -216,8 +241,9 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
                 assert!(
                     after > before,
                     "run {run}: the server logged no release of the Metal wrap prover's trace \
-                     buffer ({WRAP_TRACE_ALLOCATION} elements) for this Groth16 proof in {}: the \
+                     buffer ({} elements) for this Groth16 proof in {}: the \
                      wrap did not run on Metal (or RUST_LOG is above info)",
+                    wrap_trace_allocation(),
                     log.display()
                 );
                 eprintln!("V5: run {run}: the server freed the Metal wrap prover's trace buffer");

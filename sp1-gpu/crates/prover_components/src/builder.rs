@@ -630,6 +630,10 @@ pub async fn try_cuda_worker_builder_with_machine(
         // shards would otherwise sit beside. The device caches (preprocessed data) stay: the
         // release before gnark empties them. The next proof's shards allocate all of it again, as
         // after the release before gnark, which already frees the same buffers and blocks.
+        // On every tier (4-6 ms measured; notes/V5.md). In a server proving several requests at
+        // once (one shared node), it also frees the idle buffers and cached blocks of the other
+        // proofs in flight, which re-allocate them: correct (a buffer a shard holds is never idle),
+        // but that cost is not measured (PAR8).
         if is_metal() {
             sp1_recursion_gnark_ffi::device_caches::set_before_shrink_wrap(|| {
                 let resident = || {
