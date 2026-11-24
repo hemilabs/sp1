@@ -66,33 +66,34 @@ fn device_id(value: Option<String>, metal: bool) -> Result<u32, String> {
 #[cfg(target_os = "macos")]
 const MALLOC_LARGE_CACHE_ENV: &str = "MallocLargeCache";
 
-/// Metal (docs/metal-port/PLAN.md V5, section 2.2; notes/V5.md fix rounds 2 and 5): starts this
-/// server again, as the same process (`exec`), with `MallocLargeCache=0`, when
+/// Metal (docs/metal-port/PLAN.md V5, section 2.2; notes/V5.md fix rounds 2, 5 and 6): starts
+/// this server again, as the same process (`exec`), with `MallocLargeCache=0`, when
 /// [`wants_restart_without_malloc_large_cache`] says so: the Metal build, the variable unset (any
-/// value is kept, so `MallocLargeCache=1` keeps the cache), not the Groth16 CPU helper, and a
-/// working-set budget of the 24 GB tier. The system allocator (the Metal build's host allocator)
-/// otherwise keeps every freed large block mapped and dirty, which `phys_footprint` counts and
-/// `malloc_zone_pressure_relief` does not return: in a long-running server it held 1.7-2.6 GiB
-/// beside gnark's peak and grew from proof to proof (zkop-mix(200), 9 Groth16 proofs, 16 GiB
-/// budget: server 7.65 -> 8.3 GiB during gnark; without the cache it stayed at 5.09 GiB).
+/// value is kept, so `MallocLargeCache=1` keeps the cache) and not the Groth16 CPU helper. This
+/// holds on every Metal tier. The system allocator (the Metal build's host allocator) otherwise
+/// keeps every freed large block mapped and dirty, which `phys_footprint` counts and
+/// `malloc_zone_pressure_relief` does not return, so a long-running server grows from proof to
+/// proof: zkop-mix(200), 16 GiB budget, 9 Groth16 proofs: server 7.65 -> 8.3 GiB during gnark
+/// (5.09 GiB without the cache); 24 GiB budget, 6 proofs: 9.52 -> 10.31 GiB after each Groth16,
+/// group peak 24.02 GiB, and memguard killed the server in proof 5 (6.84 GiB flat, group peak
+/// 19.90 GiB, 6 of 6 proofs without the cache). Fix round 5 kept the cache on the larger tiers;
+/// that measurement withdrew it.
 ///
 /// The cost: about 50 ms (+1.8-1.9 %) on every compressed proof (zkop-mix(200), 16 GiB budget,
-/// review A/B: median 2.797 s without the cache, 2.745-2.747 s with it). Only the 24 GB tier,
-/// where the Groth16 phase is sequenced against the budget (section 2.2 item 5), pays it; the
-/// larger tiers keep the cache and its speed. The Groth16 CPU helper this server starts inherits
-/// the variable. If the `exec` fails, the server runs on with the cache.
+/// review A/B at steady state: median 2.797 s without the cache, 2.745-2.747 s with it). The
+/// decision reads no budget and creates no Metal device. The Groth16 CPU helper this server
+/// starts inherits the variable. If the `exec` fails, the server runs on with the cache.
 #[cfg(target_os = "macos")]
 fn restart_without_malloc_large_cache() {
     use std::os::unix::process::CommandExt;
     let is_helper = std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(sp1_recursion_gnark_ffi::CPU_HELPER_ARG));
     // Metal arm (docs/metal-port/PLAN.md H3, V5): only the Metal build restarts without the
-    // large-block cache; other backends return here unchanged (the budget is not even read).
+    // large-block cache; other backends return here unchanged.
     if !wants_restart_without_malloc_large_cache(
         sp1_gpu_cudart::sys::BACKEND,
         std::env::var_os(MALLOC_LARGE_CACHE_ENV).is_some(),
         is_helper,
-        || sp1_gpu_prover::metal_sizing().ok().map(|tier| tier.min_budget),
     ) {
         return;
     }
@@ -110,22 +111,16 @@ fn restart_without_malloc_large_cache() {
 }
 
 /// Whether [`restart_without_malloc_large_cache`] restarts: on the Metal backend only, with
-/// `MallocLargeCache` unset, outside the Groth16 CPU helper (which inherits the variable from a
-/// server that restarted, and otherwise keeps the cache as its server did), and when
-/// `tier_min_budget` (the least budget of this process's Metal tier, `None` when the budget is
-/// refused or unknown) is that of the 24 GB tier. `tier_min_budget` is called only then.
+/// `MallocLargeCache` unset, and outside the Groth16 CPU helper (which inherits the variable from
+/// its server, set by the restart or by the caller).
 #[cfg(target_os = "macos")]
 fn wants_restart_without_malloc_large_cache(
     backend: &str,
     variable_set: bool,
     is_groth16_cpu_helper: bool,
-    tier_min_budget: impl FnOnce() -> Option<u64>,
 ) -> bool {
     // Metal arm (docs/metal-port/PLAN.md H3, V5): CUDA, HIP and SYCL never restart.
-    if backend != "metal" || variable_set || is_groth16_cpu_helper {
-        return false;
-    }
-    tier_min_budget().is_some_and(|min| min < sp1_gpu_prover::metal_tier::METAL_MID_TIER_MIN_BUDGET)
+    backend == "metal" && !variable_set && !is_groth16_cpu_helper
 }
 
 fn main() {
@@ -160,7 +155,7 @@ async fn serve() {
 
     tracing::info!("host allocator: {}", sp1_gpu_host_alloc::host_allocator_name());
     // Metal arm (docs/metal-port/PLAN.md H3, V5): the Metal build logs whether it runs without
-    // the large-block cache (24 GB tier, `restart_without_malloc_large_cache`); CUDA, HIP and SYCL
+    // the large-block cache (`restart_without_malloc_large_cache`); CUDA, HIP and SYCL
     // never set the variable and log nothing here.
     #[cfg(target_os = "macos")]
     if sp1_gpu_cudart::sys::BACKEND == "metal" {
@@ -239,26 +234,22 @@ mod tests {
         assert!(device_id(Some("GPU-abc".to_string()), true).is_err());
     }
 
-    /// V5 fix round 5: only the Metal server of the 24 GB tier restarts without the large-block
-    /// cache; the larger tiers, a set variable, the Groth16 helper and other backends never do.
+    /// V5 fix round 6: the Metal server restarts without the large-block cache on every tier
+    /// (the decision reads no budget); a set variable, the Groth16 helper and other backends never
+    /// do.
     #[cfg(target_os = "macos")]
     #[test]
-    fn malloc_large_cache_restart_only_on_the_24_gb_tier() {
-        use sp1_gpu_prover::metal_tier::{
-            METAL_HIGH_TIER_MIN_BUDGET, METAL_MID_TIER_MIN_BUDGET, METAL_MIN_BUDGET,
-        };
-        let wants = |backend, set, helper, tier: Option<u64>| {
-            wants_restart_without_malloc_large_cache(backend, set, helper, || tier)
-        };
-        assert!(wants("metal", false, false, Some(METAL_MIN_BUDGET)));
-        assert!(!wants("metal", false, false, Some(METAL_MID_TIER_MIN_BUDGET)));
-        assert!(!wants("metal", false, false, Some(METAL_HIGH_TIER_MIN_BUDGET)));
-        assert!(!wants("metal", false, false, None));
-        assert!(!wants("metal", true, false, Some(METAL_MIN_BUDGET)));
-        assert!(!wants("metal", false, true, Some(METAL_MIN_BUDGET)));
+    fn malloc_large_cache_restart_on_every_metal_tier() {
+        assert!(wants_restart_without_malloc_large_cache("metal", false, false));
+        assert!(!wants_restart_without_malloc_large_cache("metal", true, false));
+        assert!(!wants_restart_without_malloc_large_cache("metal", false, true));
+        assert!(!wants_restart_without_malloc_large_cache("metal", true, true));
         for backend in ["cuda", "hip", "sycl", "none"] {
-            let never = || -> Option<u64> { panic!("budget read on {backend}") };
-            assert!(!wants_restart_without_malloc_large_cache(backend, false, false, never));
+            for set in [false, true] {
+                for helper in [false, true] {
+                    assert!(!wants_restart_without_malloc_large_cache(backend, set, helper));
+                }
+            }
         }
     }
 
