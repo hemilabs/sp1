@@ -687,3 +687,51 @@ are less documented than the note says (I3d review). The verdict does not depend
   required. The R17 reproducer is present at O2 and auto-O2 (informational).
 - Kernel table: 273 declared, 177 live, **149 ported, 51 live unported**; strict ABI 333/333; H3 scan 67
   sites, 67 armed.
+
+### W3 V3: P1-MEM-GPU, server memory per tier (item measurements, not a gate run)
+
+`notes/V3.md`; logs in `~/zkminer/scratch/sp1/W3/V3/runs/`. M5 Max 36 GB, `sp1metal/V3`, release
+server through `sp1_cuda::CudaProver`, memguard running, **loaded machine** (load average 10-44, other
+agents' builds and proofs). GPU-resident = Metal allocator bytes (live + cached + pinned), the binding
+metric; `phys_footprint` of the server (and the gnark helper for Groth16). 24 GB tier = gpu-run's
+16 GiB budget; 32-48 GB tier = `--budget 24G` (above gpu-run's 22 GiB SP1 ceiling: memguard SIGSTOPs
+the server once for ~5 s at its first shard, marked; this Mac's own budget is 28.08 GiB). zkop-mix
+inputs: 200 (3 shards at 2^27, 2 at 2^28), 300 (2 shards at 2^28, the first 93.8 % of the dense
+buffer), 1000 (5 shards at 2^28, the fullest 99.2 %). Hybrid = V2's `SP1_METAL_HYBRID=1` (CPU
+compress/shrink/wrap, gnark CPU): Metal compress/wrap (V4/V5) will change those rows.
+
+| Tier / budget | Mode, input | Proof (warm) | GPU-resident peak | Server `phys_footprint` max | Group max |
+|---|---|---|---|---|---|
+| 24 GB / 16 GiB | core, zkop-mix(200) x10 | 1.23-1.51 s (no vmmap) | 12.19 GiB | 16.12 GiB (plateau from proof 8) | — |
+| 24 GB / 16 GiB | compressed (hybrid), zkop-mix(200) | 25.2 / 29.4 s | 7.36 GiB | 24.49 / 24.56 GiB | same |
+| 24 GB / 16 GiB | Groth16 (hybrid), zkop-mix(200) | 133.3 s (warm circuit) | 7.36 GiB; 0.59 after | 27.71 GiB (shrink/wrap) | **30.23 GiB** (helper 13.00) |
+| 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(300) x4 | 1.27-1.29 s | 17.69 GiB | 22.54 GiB | — |
+| 32-48 GB / 24 GiB, 2 buffers | core, zkop-mix(300) x4 | 1.28-1.34 s | 19.20 GiB | 24.07 GiB | — |
+| 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(1000) x3, 2 runs | 3.60-3.66 s | 18.70 / 18.81 GiB | 23.49 / 23.57 GiB (before the plateau) | — |
+| 32-48 GB / 24 GiB, 1 buffer | core, zkop-mix(1000) x12 (fix round 1) | 3.64-3.78 s (proofs 2-6; later ones under a memguard pause) | 18.81 GiB | **24.40 GiB** (plateau from proof 8) | 24.40 GiB |
+| 32-48 GB / 24 GiB, 2 buffers | core, zkop-mix(1000) x3, 2 runs | 3.62-4.97 s | 20.27 / 20.22 GiB | 25.07 / 25.02 GiB | — |
+| 32-48 GB / 24 GiB, 2 buffers, 2 core workers | core, zkop-mix(1000) x3 | 4.91-5.03 s | 20.27 GiB | 27.03 GiB | — |
+| 32-48 GB / 24 GiB, 1 buffer | compressed (hybrid), zkop-mix(200) | 16.3 s | 9.52 GiB | 26.99 GiB | same |
+
+- **One 2^28 shard (E-W2-1):** the 99.2 % shard of zkop-mix(1000) holds the GPU permit (main tracegen +
+  shard proof) for 0.905-0.917 s warm (12 shards over 4 runs; 0.88-0.92 s for zkop-mix(300)'s 93.8 %
+  shard), against 0.575 s for zkop shard 0 at 2^27 in W2.1. Both buffers at 2^28 (272,629,760 felts
+  after V3): host traces 266,764,864 (97.8 %), device dense 270,532,608 (99.2 %); at 2^27
+  (138,412,032): zkop host 95.8 %, dense 98.5 % (100.0 % of the pre-V3 length).
+- **Setup in the Metal server** (24 GB tier): worker build 3.8 s to 5.3 GiB GPU-resident (the Metal
+  compress keys and shrink setup on the GPU), proving-key setup to 7.58 GiB, first proof to 12.17 GiB;
+  the hybrid server's setup stays at 0.59 GiB GPU-resident (its recursion keys are CPU-side). Start-up
+  trace buffers (`metal_startup_trace_buffers`): 1.52 GiB on the 32-48 GB tier (one buffer, V3), 1.64
+  with the shrink setup's; 1.02 / 1.14 GiB on the 24 GB tier.
+- **Host footprint growth at 2^28 (fix round 1):** 12 zkop-mix(1000) proofs, end-of-proof footprint
+  21.82 → 23.87 GiB by proof 8, then 23.81-23.85; lifetime max 24.40 GiB from proof 8 (a reviewer's
+  10-proof run: 24.27 GiB). Use **24.4 GiB** for the 2^28 tier's admission (ZS3), not the 3-proof 23.6.
+- **Host footprint growth (E-W2-9):** with the system allocator the server's footprint grows 15.05 →
+  16.12 GiB over 10 zkop-mix(200) core proofs while GPU-resident stays 12.17-12.19 GiB; `vmmap`
+  puts the growth in libmalloc's large blocks (dirty in-use plus freed-but-retained "Malloc Large
+  (empty)": 2.26 → 2.76 GiB), not in Metal or small allocations. With `SP1_HOST_ALLOCATOR=mimalloc`:
+  15.15-15.26 → 15.25-15.37 GiB (+0.10-0.12 GiB), same core time (1.235-1.243 vs 1.217-1.239 s, the
+  quieter pair), but the hybrid's CPU compress took 63.8 s against 25.2-29.4 s with the system
+  allocator (one run), so the default stays the system allocator.
+- T2′ (det) after V3's buffer change: zkop and fib 20/20 byte-equal to `cpu-det`, zkop under G-VAL
+  1/1.

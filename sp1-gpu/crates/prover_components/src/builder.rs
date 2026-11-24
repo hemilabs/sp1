@@ -12,7 +12,9 @@ use sp1_prover::{
     CORE_LOG_STACKING_HEIGHT,
 };
 
-use crate::metal_tier::{metal_tier, MetalSizingError, MetalTier, TraceBufferSizes};
+use crate::metal_tier::{
+    metal_core_trace_buffer_len, metal_tier, MetalSizingError, MetalTier, TraceBufferSizes,
+};
 
 /// Default core worker count for the GPU prover (see `cuda_worker_builder_with_machine`).
 pub const GPU_NUM_CORE_WORKERS: usize = 8;
@@ -234,10 +236,16 @@ fn gpu_memory_gb() -> usize {
 /// pin ~6 GB of host memory across the four provers, which leaves too little beside the Groth16
 /// prover on a 28 GB host.
 ///
-/// Metal: the tier's 1 or 2 (X4).
+/// Metal: the tier's 1 or 2 (X4), or `SP1_METAL_TRACE_BUFFERS` (1 to 4; V3's backpressure
+/// measurements, see [`metal_trace_buffers_override`]). As on CUDA this one count sizes the pools
+/// of all four provers (core, recursion, shrink, wrap). A worker holds its buffer from before
+/// host tracegen until its proof is done, so on the 32-48 GB tier (1 buffer, 2 recursion
+/// workers) the two recursion workers take turns on one buffer once compress runs on Metal: V4
+/// measures that and, if it costs time, counts the recursion pool by its worker count.
 pub fn trace_buffer_count() -> usize {
     if is_metal() {
-        return metal_tier_or_panic().trace_buffers;
+        return metal_trace_buffers_override(std::env::var(METAL_TRACE_BUFFERS).ok())
+            .unwrap_or_else(|| metal_tier_or_panic().trace_buffers);
     }
     if gpu_memory_gb() <= 30 {
         2
@@ -246,10 +254,29 @@ pub fn trace_buffer_count() -> usize {
     }
 }
 
+/// Metal only (docs/metal-port/PLAN.md V3): the trace buffers per prover, instead of the tier's.
+pub const METAL_TRACE_BUFFERS: &str = "SP1_METAL_TRACE_BUFFERS";
+
+/// The trace buffer count `SP1_METAL_TRACE_BUFFERS` asks for: 1 to 4 (CUDA's largest), else
+/// `None` (the tier's). Read on Metal only.
+pub fn metal_trace_buffers_override(value: Option<String>) -> Option<usize> {
+    let n: usize = value?.trim().parse().ok()?;
+    (1..=4).contains(&n).then_some(n)
+}
+
 /// Elements of one trace buffer of each of the four provers, for the core options `opts`.
+///
+/// Metal (docs/metal-port/PLAN.md E-W2-8, V3): the core buffers have room for the worst padded
+/// shard at the threshold (`metal_core_trace_buffer_len`), 2^21 elements more than CUDA's rule at
+/// the tier thresholds.
 pub fn trace_buffer_sizes(opts: &SP1CoreOpts) -> TraceBufferSizes {
+    let threshold = opts.sharding_threshold.element_threshold;
     TraceBufferSizes {
-        core: opts.sharding_threshold.element_threshold as usize + (1 << CORE_LOG_STACKING_HEIGHT),
+        core: if is_metal() {
+            metal_core_trace_buffer_len(threshold, CORE_LOG_STACKING_HEIGHT)
+        } else {
+            threshold as usize + (1 << CORE_LOG_STACKING_HEIGHT)
+        },
         recursion: RECURSION_TRACE_ALLOCATION,
         shrink: SHRINK_TRACE_ALLOCATION,
         wrap: WRAP_TRACE_ALLOCATION,
@@ -863,5 +890,23 @@ pub fn apply_metal_worker_config(
     }
     if !is_set("SP1_WORKER_RECURSION_PROVER_BUFFER_SIZE") {
         recursion.recursion_prover_buffer_size = tier.recursion_prover_buffer_size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_metal_trace_buffer_override_takes_1_to_4() {
+        let n = |v: &str| metal_trace_buffers_override(Some(v.into()));
+        assert_eq!(metal_trace_buffers_override(None), None);
+        assert_eq!(n(""), None);
+        assert_eq!(n("0"), None);
+        assert_eq!(n("5"), None);
+        assert_eq!(n("two"), None);
+        assert_eq!(n("1"), Some(1));
+        assert_eq!(n(" 2 "), Some(2));
+        assert_eq!(n("4"), Some(4));
     }
 }

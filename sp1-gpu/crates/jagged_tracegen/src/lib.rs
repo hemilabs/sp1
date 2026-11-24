@@ -83,6 +83,23 @@ fn note_high_water(hw: &std::sync::Mutex<(usize, usize)>, used: usize, buffer_le
     }
 }
 
+/// Metal (docs/metal-port/PLAN.md E-W2-8, V3): the {phase} traces, padded to the next multiple of
+/// the stacking height, end at `end` felts of the device dense trace buffer of `buffer_len` felts
+/// (its column index is half as long). [`generate_jagged_traces`] checks this before it writes
+/// anything, so a shard whose padded traces do not fit panics here with its sizes, not later in a
+/// slice bound. The trace buffers are sized for the worst shard the executor cuts at the tier's
+/// threshold (`metal_tier::metal_core_trace_buffer_len` in sp1-gpu-prover), so this is the
+/// safety net. macOS only, like [`check_host_traces_fit`].
+#[cfg(target_os = "macos")]
+fn check_device_dense_fits(phase: &str, end: usize, buffer_len: usize) {
+    assert!(
+        end <= buffer_len,
+        "the {phase} traces padded to the stacking height need {end} felts but the device dense \
+         trace buffer holds {buffer_len} felts (E-W2-8): raise the trace buffer size or lower the \
+         element threshold"
+    );
+}
+
 /// Records the end of the device inputs staged past the host traces ([`InputStager`], which
 /// never stages past the buffer: an input that does not fit is uploaded from where it is).
 #[cfg(target_os = "macos")]
@@ -752,6 +769,14 @@ async fn generate_jagged_traces(
             }
         }
     }
+    // Metal (E-W2-8, V3): the padded end must fit the device dense buffer before anything is
+    // written (the final padding below ends at the next multiple of the stacking height).
+    #[cfg(target_os = "macos")]
+    check_device_dense_fits(
+        if initial_offset == 0 { "preprocessed" } else { "main" },
+        offset.next_multiple_of(1 << log_stacking_height),
+        dense_data.len(),
+    );
     offset = initial_offset;
     cols_so_far = initial_cols;
 
@@ -2680,5 +2705,18 @@ mod pinned_buffer_bounds_tests {
     #[should_panic(expected = "pinned trace buffer holds 100 felts (E-W1b-10)")]
     fn host_traces_past_the_buffer_are_refused() {
         check_host_traces_fit("main", 101, 100);
+    }
+
+    #[test]
+    fn padded_traces_that_fit_the_device_buffer_are_accepted() {
+        check_device_dense_fits("main", 0, 0);
+        check_device_dense_fits("main", 1 << 21, 1 << 21);
+    }
+
+    #[test]
+    #[should_panic(expected = "the main traces padded to the stacking height need 4194304 felts \
+                               but the device dense trace buffer holds 2097152 felts (E-W2-8)")]
+    fn padded_traces_past_the_device_buffer_are_refused() {
+        check_device_dense_fits("main", 1 << 22, 1 << 21);
     }
 }

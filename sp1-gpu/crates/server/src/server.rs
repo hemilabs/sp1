@@ -49,6 +49,11 @@ impl Server {
             self.cuda_device_id
         );
         let socket_path = socket_path(self.cuda_device_id);
+        // Metal arm (docs/metal-port/PLAN.md H3, V3): the per-phase G-MEM sampler, opt-in.
+        #[cfg(target_os = "macos")]
+        if sp1_gpu_cudart::sys::BACKEND == "metal" {
+            start_metal_memory_sampler();
+        }
 
         // A Unix socket (replacing one a dead server left behind), or a named pipe on Windows.
         let mut listener = Listener::bind(&socket_path).expect("Failed to bind to socket addr");
@@ -262,6 +267,57 @@ fn log_metal_memory(mode: &str, secs: f64) {
     );
 }
 
+/// The variable that turns on [`start_metal_memory_sampler`]: the sampling period in milliseconds.
+#[cfg(target_os = "macos")]
+const METAL_MEM_SAMPLE_MS: &str = "SP1_METAL_MEM_SAMPLE_MS";
+
+/// Metal (docs/metal-port/PLAN.md V3, section 7 G-MEM per phase, E-W2-9): with
+/// `SP1_METAL_MEM_SAMPLE_MS=<period>` set (10 ms or more), a thread prints one `metal-mem-sample`
+/// line on stderr each period: the wall clock (Unix seconds, to line up with the log's phase
+/// events), the Metal allocator's GPU-resident bytes now and at peak, and `phys_footprint`. The
+/// `metal-mem` line after each proof only has the proof's end; these give the curve through its
+/// phases (core, compress, shrink, wrap, Groth16) and between proofs. Off when the variable is
+/// unset, empty or not a number, and in other macOS builds (no Metal allocator).
+#[cfg(target_os = "macos")]
+fn start_metal_memory_sampler() {
+    let Some(period) = metal_mem_sample_period(std::env::var(METAL_MEM_SAMPLE_MS).ok()) else {
+        return;
+    };
+    if sp1_gpu_cudart::sys::metal_alloc_resident_bytes().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("metal-mem-sample".into()).spawn(move || {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        loop {
+            let (resident, peak) =
+                sp1_gpu_cudart::sys::metal_alloc_resident_bytes().unwrap_or((0, 0));
+            let (footprint, _) = phys_footprint();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            eprintln!(
+                "metal-mem-sample: t {now:.3}; GPU-resident {:.3} GiB (peak {:.3} GiB); \
+                 phys_footprint {:.3} GiB",
+                gib(resident),
+                gib(peak),
+                gib(footprint)
+            );
+            std::thread::sleep(period);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("{METAL_MEM_SAMPLE_MS}: no sampler thread: {e}");
+    }
+}
+
+/// The sampler period `SP1_METAL_MEM_SAMPLE_MS` asks for: `None` when unset, empty or not a
+/// number; at least 10 ms.
+#[cfg(target_os = "macos")]
+fn metal_mem_sample_period(value: Option<String>) -> Option<std::time::Duration> {
+    let ms: u64 = value?.trim().parse().ok()?;
+    Some(std::time::Duration::from_millis(ms.max(10)))
+}
+
 /// This process's `phys_footprint` and its lifetime maximum, from
 /// `proc_pid_rusage(RUSAGE_INFO_V4)`: `ri_phys_footprint` is the 8th and
 /// `ri_lifetime_max_phys_footprint` the 29th 64-bit field after the 16-byte uuid
@@ -302,4 +358,22 @@ async fn send_response(stream: &mut ServerStream, response: Response) -> Result<
     stream.write_all(&response_bytes).await?;
 
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_sampler_is_opt_in() {
+        assert_eq!(metal_mem_sample_period(None), None);
+        assert_eq!(metal_mem_sample_period(Some(String::new())), None);
+        assert_eq!(metal_mem_sample_period(Some("off".into())), None);
+        let ms = |v: &str| metal_mem_sample_period(Some(v.into())).map(|d| d.as_millis());
+        assert_eq!(ms("250"), Some(250));
+        assert_eq!(ms(" 100 "), Some(100));
+        // Never faster than 10 ms.
+        assert_eq!(ms("0"), Some(10));
+        assert_eq!(ms("1"), Some(10));
+    }
 }
