@@ -59,3 +59,64 @@ pub fn release() -> Vec<usize> {
     });
     freed
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use slop_futures::queue::WorkerQueue;
+    use sp1_gpu_cudart::PinnedBuffer;
+
+    /// V7 (correctness review of V5): what [`super::release`] frees. Only the idle buffers of a
+    /// live pool, each once: a buffer a shard holds keeps its memory, a freed buffer is not
+    /// reported again, and a pool that is gone is dropped from the list. Element counts unique to
+    /// this test, so pools that other tests in this binary register do not mix in.
+    #[test]
+    fn release_frees_only_idle_buffers_of_live_pools() {
+        // Metal arm (docs/metal-port/PLAN.md H3, V7): pinned buffers need the Metal allocator;
+        // the module is registered only by the Metal prover.
+        if sp1_gpu_cudart::sys::BACKEND != "metal" {
+            return;
+        }
+        const HELD: usize = 7_919;
+        const IDLE: [usize; 2] = [7_927, 7_933];
+        const GONE: usize = 7_937;
+        let mine = |freed: &[usize]| {
+            let mut mine: Vec<usize> =
+                freed.iter().copied().filter(|n| (HELD..=GONE).contains(n)).collect();
+            mine.sort_unstable();
+            mine
+        };
+
+        let pool = Arc::new(WorkerQueue::new(
+            [HELD, IDLE[0], IDLE[1]].into_iter().map(PinnedBuffer::<u32>::with_capacity).collect(),
+        ));
+        super::register(Arc::downgrade(&pool));
+        let gone = Arc::new(WorkerQueue::new(vec![PinnedBuffer::<u32>::with_capacity(GONE)]));
+        super::register(Arc::downgrade(&gone));
+        drop(gone);
+
+        // A shard holds the first buffer (the queue pops in push order).
+        let held = pool.clone().try_pop().unwrap();
+        assert_eq!(held.capacity(), HELD);
+
+        // The two idle buffers are freed; the held one and the dropped pool's are not.
+        assert_eq!(mine(&super::release()), IDLE.to_vec());
+        assert_eq!(held.capacity(), HELD, "a held buffer keeps its memory");
+        // The idle buffers went back to the pool, empty, for `get_buffer` to allocate again.
+        {
+            let a = pool.clone().try_pop().unwrap();
+            let b = pool.clone().try_pop().unwrap();
+            assert_eq!((a.capacity(), b.capacity()), (0, 0));
+            assert!(pool.clone().try_pop().is_err(), "the held buffer is still out");
+        }
+        // Nothing of this pool's is freed twice.
+        assert_eq!(mine(&super::release()), Vec::<usize>::new());
+
+        // Once the shard gives its buffer back, it is idle and freed.
+        drop(held);
+        assert_eq!(mine(&super::release()), vec![HELD]);
+        let all: Vec<_> = (0..3).map(|_| pool.clone().try_pop().unwrap()).collect();
+        assert_eq!(all.iter().map(|b| b.capacity()).collect::<Vec<_>>(), [0, 0, 0]);
+    }
+}
