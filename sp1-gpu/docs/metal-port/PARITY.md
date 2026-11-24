@@ -415,6 +415,17 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | `try_core_prover_and_verifier` | — (the panicking `core_prover_and_verifier` only) | budget refusal as an error, used by T2′; same function on every backend | none |
 | Core shard proof on Metal | CUDA shard prover | byte-equal to the CPU prover in deterministic-grind mode (fib, zkop shard 0), verifies in first-wins mode | W2→W3 gate (this item) |
 
+### V0 (`notes/V0.md`, W3)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| `sp1-cuda` `start_server` on macOS arm64 (S1) | panics ("Unsupported architecture"); x86_64 downloads the Linux release when missing or of another version | starts the installed `~/.sp1/bin/<name>`; missing or other `--version` is an error naming the install steps; never downloads, never stops other servers | none (no macOS release exists) |
+| Default server name in `~/.sp1/bin` | `sp1-gpu-server` (`SP1_GPU_SERVER_NAME` overrides) | `sp1-gpu-server-metal` on macOS arm64 (`SP1_GPU_SERVER_NAME` overrides); socket naming unchanged (`sp1-cuda-<id>` unless the env names the build) | none |
+| `CUDA_VISIBLE_DEVICES` in the server (S3) | required; panics if unset or not one id | optional (0 when unset or empty); a malformed value exits 2 with a message; only names the socket | none |
+| `--capabilities` (S5/S6) | `fd-shared-memory` (memfd sharing with the native executor's runner) | `backend=metal`, `executor=portable`; no `fd-shared-memory` (portable in-process executor, no memfd) | ZS1 (zk-miner reads these lines on macOS) |
+| Per-proof memory line | none | `metal-mem:` line on stderr after each ProveWithMode (GPU-resident now/peak, `phys_footprint` now/lifetime max); macOS Metal build only | none (Metal profiling) |
+| `sys::metal_alloc_resident_bytes()` | — | allocator resident and peak resident bytes; `None` on macOS non-Metal builds, absent elsewhere | none |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

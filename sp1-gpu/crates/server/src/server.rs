@@ -196,12 +196,67 @@ impl Server {
                     );
                 };
                 let context = SP1Context::builder().proof_nonce(proof_nonce).build();
-                match prover.prove_with_mode(&cached.elf, stdin, context, mode).await {
+                let start = std::time::Instant::now();
+                let result = prover.prove_with_mode(&cached.elf, stdin, context, mode).await;
+                // Metal arm (docs/metal-port/PLAN.md H3, V0): one G-MEM line per proof.
+                #[cfg(target_os = "macos")]
+                if sp1_gpu_cudart::sys::BACKEND == "metal" {
+                    log_metal_memory(&format!("{mode:?}"), start.elapsed().as_secs_f64());
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = start;
+                match result {
                     Ok(proof) => Response::Proof { proof },
                     Err(e) => Response::ProverError(e.to_string()),
                 }
             }
         }
+    }
+}
+
+/// Metal (docs/metal-port/PLAN.md V0, section 7 G-MEM): after each proof, the Metal allocator's
+/// GPU-resident bytes (now and the process's peak) and the server's `phys_footprint` (now and its
+/// lifetime maximum), on stderr as one `metal-mem` line. Other macOS builds print nothing.
+#[cfg(target_os = "macos")]
+fn log_metal_memory(mode: &str, secs: f64) {
+    let Some((resident, peak_resident)) = sp1_gpu_cudart::sys::metal_alloc_resident_bytes() else {
+        return;
+    };
+    let (footprint, max_footprint) = phys_footprint();
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    eprintln!(
+        "metal-mem: proof {mode} {secs:.3} s; GPU-resident {:.2} GiB (peak {:.2} GiB); \
+         phys_footprint {:.2} GiB (lifetime max {:.2} GiB)",
+        gib(resident),
+        gib(peak_resident),
+        gib(footprint),
+        gib(max_footprint)
+    );
+}
+
+/// This process's `phys_footprint` and its lifetime maximum, from
+/// `proc_pid_rusage(RUSAGE_INFO_V4)`: `ri_phys_footprint` is the 8th and
+/// `ri_lifetime_max_phys_footprint` the 29th 64-bit field after the 16-byte uuid
+/// (`<sys/resource.h>`). Zeros if the call fails.
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> (u64, u64) {
+    #[repr(C)]
+    struct RusageInfoV4 {
+        uuid: [u8; 16],
+        fields: [u64; 40],
+    }
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+    }
+    let mut info = RusageInfoV4 { uuid: [0; 16], fields: [0; 40] };
+    // SAFETY: `info` is larger than a `rusage_info_v4` and valid for writes.
+    let rc = unsafe {
+        proc_pid_rusage(std::process::id() as i32, 4, (&mut info as *mut RusageInfoV4).cast())
+    };
+    if rc == 0 {
+        (info.fields[7], info.fields[28])
+    } else {
+        (0, 0)
     }
 }
 
