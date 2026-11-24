@@ -19,8 +19,17 @@
 //! SP1_V0_HOME=<scratch dir>                       # HOME for the client and the server
 //! SP1_GROTH16_CIRCUIT_PATH=~/.sp1/circuits/groth16  # optional; this is the default (real HOME)
 //! SP1_V5_GUEST=zkop-mix-sp1-guest SP1_V5_INPUT=200 SP1_V5_REPEAT=2  # optional; the defaults
-//! cargo test --release -p sp1-cuda --test metal_wrap -- --ignored --test-threads=1
+//! SP1_V5_SERVER_LOG=<file this test's stderr goes to>  # optional, with RUST_LOG=info: asserts
+//!                                                     # the wrap ran on Metal (below)
+//! SP1_V5_PAUSE_SECS=<s>                               # optional: idle time after each Groth16
+//! cargo test --release -p sp1-cuda --test metal_wrap -- --ignored --test-threads=1 2>> <file>
 //! ```
+//!
+//! The server inherits this test's stderr. With `SP1_V5_SERVER_LOG` naming the file it goes to,
+//! the test asserts after every Groth16 proof that the server logged, for that proof, the release
+//! of an idle pinned trace buffer of `WRAP_TRACE_ALLOCATION` elements: the Metal wrap prover's
+//! pool starts empty (V1′), so that buffer exists only if the Metal wrap prover proved the wrap
+//! shard (a CPU wrap, as `SP1_METAL_HYBRID`'s, never allocates it).
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use sp1_core_executor::SP1Context;
@@ -32,6 +41,28 @@ use sp1_prover::worker::{SP1LightNode, SP1Proof};
 use sp1_prover_types::network_base_types::ProofMode;
 use sp1_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
 use std::{path::PathBuf, time::Instant};
+
+/// `sp1_gpu_prover::WRAP_TRACE_ALLOCATION`: the elements of the Metal wrap prover's pinned trace
+/// buffer, which the server's Metal releaser logs when it frees it before and after gnark.
+const WRAP_TRACE_ALLOCATION: &str = "85376340";
+
+/// The server's log lines (in `SP1_V5_SERVER_LOG`) of the Metal releaser that freed the Metal wrap
+/// prover's idle trace buffer.
+fn metal_wrap_buffer_releases(log: &std::path::Path) -> usize {
+    let text = std::fs::read(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
+    String::from_utf8_lossy(&text)
+        .lines()
+        .filter(|line| {
+            line.contains("idle trace buffers freed")
+                && line
+                    .split_once("(elements [")
+                    .and_then(|(_, rest)| rest.split_once(']'))
+                    .is_some_and(|(list, _)| {
+                        list.split(',').any(|n| n.trim() == WRAP_TRACE_ALLOCATION)
+                    })
+        })
+        .count()
+}
 
 /// The name `sp1-cuda` looks for on an Apple-silicon Mac when `SP1_GPU_SERVER_NAME` is unset.
 const METAL_SERVER_NAME: &str = "sp1-gpu-server-metal";
@@ -115,6 +146,11 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
     );
     let input = std::env::var("SP1_V5_INPUT").map_or(200, |v| v.parse().unwrap());
     let repeat = std::env::var("SP1_V5_REPEAT").map_or(2, |v| v.parse().unwrap());
+    let pause = std::env::var("SP1_V5_PAUSE_SECS").map_or(0, |v| v.parse::<u64>().unwrap());
+    let server_log = std::env::var_os("SP1_V5_SERVER_LOG").map(PathBuf::from);
+    if server_log.is_none() {
+        eprintln!("V5: SP1_V5_SERVER_LOG unset: the Metal wrap is not checked in the server's log");
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let t = Instant::now();
@@ -124,6 +160,7 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
         let verifier = SP1LightNode::new().await;
         let vkey_hash = pk.verifying_key().bytes32();
         for run in 0..repeat {
+            let releases_before = server_log.as_deref().map(metal_wrap_buffer_releases);
             let t = Instant::now();
             let compressed = prover
                 .prove_with_mode(&pk, stdin(input), SP1Context::default(), ProofMode::Compressed)
@@ -173,6 +210,22 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
                 seal.len(),
                 public_values.len()
             );
+            if let (Some(log), Some(before)) = (server_log.as_deref(), releases_before) {
+                // The release before gnark frees it; the one after gnark finds it already freed.
+                let after = metal_wrap_buffer_releases(log);
+                assert!(
+                    after > before,
+                    "run {run}: the server logged no release of the Metal wrap prover's trace \
+                     buffer ({WRAP_TRACE_ALLOCATION} elements) for this Groth16 proof in {}: the \
+                     wrap did not run on Metal (or RUST_LOG is above info)",
+                    log.display()
+                );
+                eprintln!("V5: run {run}: the server freed the Metal wrap prover's trace buffer");
+            }
+            if pause > 0 {
+                eprintln!("V5: run {run}: idle {pause} s");
+                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+            }
         }
         drop(pk); // Destroy
         drop(prover);

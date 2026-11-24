@@ -625,6 +625,33 @@ pub async fn try_cuda_worker_builder_with_machine(
         sp1_recursion_gnark_ffi::device_caches::set_gpu_resident_bytes(|| {
             sp1_gpu_cudart::sys::metal_alloc_resident_bytes().map(|(resident, _)| resident)
         });
+        // And before each shrink-wrap task (PLAN.md section 2.2 item 5, V5): the core and compress
+        // provers' idle trace buffers and the allocator's cached blocks, which the shrink and wrap
+        // shards would otherwise sit beside. The device caches (preprocessed data) stay: the
+        // release before gnark empties them. The next proof's shards allocate all of it again, as
+        // after the release before gnark, which already frees the same buffers and blocks.
+        if is_metal() {
+            sp1_recursion_gnark_ffi::device_caches::set_before_shrink_wrap(|| {
+                let resident = || {
+                    sp1_gpu_cudart::sys::metal_alloc_resident_bytes()
+                        .map_or(0.0, |(resident, _)| resident as f64 / (1u64 << 30) as f64)
+                };
+                let before = resident();
+                let started = std::time::Instant::now();
+                let freed = sp1_gpu_shard_prover::idle_trace_buffers::release();
+                // SAFETY: takes nothing; waits for the device and frees blocks no one holds.
+                unsafe { sp1_gpu_cudart::sys::runtime::cuda_release_cached_memory() };
+                let bytes: usize = freed.iter().map(|n| n * std::mem::size_of::<u32>()).sum();
+                tracing::info!(
+                    "Metal: released the compress pools before shrink-wrap in {:.0?}: idle trace \
+                     buffers freed {:.0} MiB (elements {freed:?}); GPU-resident {before:.2} -> \
+                     {:.2} GiB",
+                    started.elapsed(),
+                    bytes as f64 / (1u64 << 20) as f64,
+                    resident()
+                );
+            });
+        }
     }
     // HIP's arena holds the card's memory, out of a helper's reach: it gives an allocation back
     // only when that is wholly free, and only to make room for one of this process's blocks.

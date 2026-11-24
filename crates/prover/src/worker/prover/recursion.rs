@@ -933,6 +933,15 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
             .instrument(tracing::debug_span!("download compress proof"))
             .await?;
 
+        // Metal (sp1-gpu docs/metal-port/PLAN.md V5, section 2.2 item 5): the compress pools are
+        // given back before the shrink and wrap shards, where the GPU prover registered it.
+        #[cfg(target_os = "macos")]
+        tokio::task::spawn_blocking(
+            sp1_recursion_gnark_ffi::device_caches::release_before_shrink_wrap,
+        )
+        .await
+        .map_err(|e| TaskError::Fatal(e.into()))?;
+
         // The wrap prover (built once, mostly on the CPU) is built while the shrink proof runs.
         let (shrink_proof, wrap_prover) = tokio::join!(
             self.shrink_prover

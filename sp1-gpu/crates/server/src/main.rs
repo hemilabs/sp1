@@ -61,7 +61,43 @@ fn device_id(value: Option<String>, metal: bool) -> Result<u32, String> {
     }
 }
 
+/// The macOS system allocator's variable for its cache of freed large blocks, which it reads at
+/// process start (see [`restart_without_malloc_large_cache`]).
+#[cfg(target_os = "macos")]
+const MALLOC_LARGE_CACHE_ENV: &str = "MallocLargeCache";
+
+/// Metal (docs/metal-port/PLAN.md V5, section 2.2; notes/V5.md fix round 2): starts this server
+/// again, as the same process (`exec`), with `MallocLargeCache=0`, unless the variable is already
+/// set (any value is kept, so `MallocLargeCache=1` keeps the cache). The system allocator (the
+/// Metal build's host allocator) otherwise keeps every freed large block mapped and dirty, which
+/// `phys_footprint` counts and `malloc_zone_pressure_relief` does not return: in a long-running
+/// server it held 1.7-2.6 GiB beside gnark's peak and grew from proof to proof (zkop-mix(200),
+/// 9 Groth16 proofs: server 7.65 -> 8.3 GiB during gnark). Without the cache it stayed at
+/// 5.09 GiB, with compressed and Groth16 times unchanged. The Groth16 CPU helper this server
+/// starts inherits the variable. If the `exec` fails, the server runs on with the cache.
+#[cfg(target_os = "macos")]
+fn restart_without_malloc_large_cache() {
+    use std::os::unix::process::CommandExt;
+    if sp1_gpu_cudart::sys::BACKEND != "metal" || std::env::var_os(MALLOC_LARGE_CACHE_ENV).is_some()
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    // Only returns if it failed.
+    let error = command.args(args).env(MALLOC_LARGE_CACHE_ENV, "0").exec();
+    eprintln!(
+        "could not restart with {MALLOC_LARGE_CACHE_ENV}=0 ({error}); running with the cache"
+    );
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    restart_without_malloc_large_cache();
     // First, before the runtime or CUDA start: when started as its own Groth16 CPU helper, prove
     // and exit here. See `sp1_recursion_gnark_ffi::run_groth16_cpu_helper_if_requested`.
     sp1_recursion_gnark_ffi::run_groth16_cpu_helper_if_requested();
@@ -90,6 +126,13 @@ async fn serve() {
     }
 
     tracing::info!("host allocator: {}", sp1_gpu_host_alloc::host_allocator_name());
+    #[cfg(target_os = "macos")]
+    if sp1_gpu_cudart::sys::BACKEND == "metal" {
+        tracing::info!(
+            "{MALLOC_LARGE_CACHE_ENV}={}",
+            std::env::var(MALLOC_LARGE_CACHE_ENV).unwrap_or_else(|_| "(unset)".into())
+        );
+    }
 
     // Metal arm (docs/metal-port/PLAN.md H3, V0): the variable is optional on Metal (S3).
     let metal = sp1_gpu_cudart::sys::BACKEND == "metal";

@@ -119,6 +119,28 @@ pub fn release_before_groth16() -> bool {
         )
 }
 
+/// What the Metal GPU prover gives back before a shrink-wrap task (docs/metal-port/PLAN.md V5,
+/// section 2.2 item 5: compress pools released before wrap).
+#[cfg(target_os = "macos")]
+static BEFORE_SHRINK_WRAP: OnceLock<fn()> = OnceLock::new();
+
+/// Registers what the GPU prover gives back before each shrink-wrap task (Metal only). Only the
+/// first registration counts.
+#[cfg(target_os = "macos")]
+pub fn set_before_shrink_wrap(release: fn()) {
+    let _ = BEFORE_SHRINK_WRAP.set(release);
+}
+
+/// Gives back what the GPU prover registered for the start of a shrink-wrap task, if it did: on
+/// Metal, the core and compress provers' idle trace buffers and the allocator's cached blocks,
+/// which the shrink and wrap shards would otherwise sit beside in the one unified pool.
+#[cfg(target_os = "macos")]
+pub fn release_before_shrink_wrap() {
+    if let Some(release) = BEFORE_SHRINK_WRAP.get() {
+        release();
+    }
+}
+
 /// What tells the GPU prover's resident bytes (on Metal, the allocator's buffers: live, cached,
 /// pinned and registered), for the log of [`release_before_groth16_if_asked`].
 #[cfg(target_os = "macos")]

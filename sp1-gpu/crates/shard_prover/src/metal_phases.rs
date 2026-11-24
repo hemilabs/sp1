@@ -1,14 +1,18 @@
 //! Metal (docs/metal-port/PLAN.md I6, section 7 G-MEM/G-PERF): the phases of one shard proof,
 //! each with its wall time and its peak GPU-resident bytes.
 //!
-//! The shard prover marks its phases (`tracegen`, `commit`, `logup_gkr`, `zerocheck`,
-//! `evaluation_claims`, `jagged_sumcheck`, `jagged_eval`, `basefold`). Each mark:
+//! The shard prover marks its phases (`setup`, only where a shard is set up and proved in one go
+//! (`setup_and_prove_shard`: the preprocessed commit, V5), then `tracegen`, `commit`, `logup_gkr`,
+//! `zerocheck`, `evaluation_claims`, `jagged_sumcheck`, `jagged_eval`, `basefold`). Each mark:
 //! - ends the previous phase and records it;
 //! - begins a Metal allocator phase (`metal_alloc_begin_phase`), whose peak GPU-resident bytes
 //!   (live, cached, pinned and registered: the binding G-MEM metric) the next mark reads;
 //! - names the `SP1_METAL_PROFILE` stage (E-W1b-6), so that host waits are counted per phase
-//!   also where a stage sets no name of its own (tracegen, commit, the jagged sumcheck); the
-//!   stages that name sub-stages (`logup_gkr_circuit`, `basefold_query`, ...) override it;
+//!   also where a stage sets no name of its own (commit, the jagged sumcheck); the stages that
+//!   name sub-stages (`logup_gkr_circuit`, `basefold_query`, ...) override it. The `tracegen`
+//!   phase's stage is overridden in the same way by `sp1-gpu-jagged-tracegen` (V5): its host
+//!   waits appear under `tracegen_host`, `tracegen_device` and `tracegen_jagged`, never under
+//!   `tracegen`, in `SP1_METAL_PROFILE` output (the phase record keeps the name `tracegen`);
 //! - resets `sp1-gpu-cudart`'s VRAM peak, whose phase peak (its own device allocations) is
 //!   recorded too.
 //!

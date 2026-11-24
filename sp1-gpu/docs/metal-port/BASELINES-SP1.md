@@ -780,3 +780,22 @@ preprocessed BN254 commit), which fix round 1 marks as its own phase. Host waits
 | Groth16 through the server, zkop-mix(200), 16 GiB budget, 6 proofs (3 processes × 2) | **26.4–27.5 s** client; compressed 2.92–2.95 s | the server now also frees the provers' idle pinned trace buffers before gnark (1494 MiB) |
 | Server GPU-resident after the release before gnark | **4.21–4.32 GiB** (was 5.78) | live device 4306–4426 MiB, of which 5 × (544 + 256 + 68) MiB are the five recursion compose/deferred keys; pinned 0 |
 | Gnark phase, process group `phys_footprint` (server + gnark CPU helper, sampled each second) | **20.66–21.83 GiB** (was 22.18 here, 22.96 in the review) | server 7.7–7.9 GiB during gnark (was 9.1–9.2), helper 13.0–13.95 GiB; a 24 GB Mac has 22.35 GiB |
+
+#### W3 V5 fix round 2 (2026-11-24, same machine, load average 6–10; logs `scratch/sp1/W3/V5/r2/logs/`)
+
+All rows: Groth16 through `sp1-gpu-server-metal`, zkop-mix(200), compressed then Groth16 per run, 9 runs
+in **one** server process unless stated (`tools/g16.sh`: `phys_footprint` of the server and the gnark
+helper each second, `vmmap -summary` of the server in a 10 s idle gap after each Groth16). Every
+Groth16 proof verifies, its seal is accepted, and the test now asserts the Metal wrap ran
+(`SP1_V5_SERVER_LOG`). Superseded figures are kept above.
+
+| What | Before (round 1 code, `base9` / `idle9b`) | Fix round 2 (`final16-9`) | Notes |
+|---|---|---|---|
+| Server `phys_footprint` after each Groth16 (9 proofs) | 7.65 → 8.15 (plateau from proof 4) / 7.65 → 8.29 GiB; review: 7.65 → 9.38 GiB | **5.21, then 5.09–5.10 GiB** (flat) | growth was `Malloc Large (empty)`: the system allocator's cache of freed large blocks, 1.70 → 2.60 GiB, malloc-allocated flat at 1.6 GiB; now `MallocLargeCache=0` |
+| Server during gnark | 7.65–8.39 GiB | **5.09–5.21 GiB** | GPU-resident 4.21 GiB of it (keys) |
+| Gnark-phase group peak per proof | 20.65–22.10 GiB (`idle9`), 20.88–22.02 (`base9`) | **18.09–19.05 GiB** | helper 12.98–13.96 GiB in these runs (12.97–14.47 over all round-2 runs; review: up to 14.66 under load 19) |
+| STARK-phase GPU-resident peak (`metal-mem` peak) | 15.70 (proofs 1–2), **15.97–15.99 GiB** from proof 3 | **13.16 GiB** (compressed proof's own peak; was the wrap beside the compress cache) | compress pools released before shrink-wrap: 12.78–13.16 → 4.22–4.34 GiB in 4–6 ms |
+| Server `phys_footprint` lifetime max | 20.29 / 20.34 GiB (review 21.45) | **15.07 GiB** | |
+| Compressed / Groth16 client time | 2.92–2.94 s / 26.3–27.7 s | **2.94–2.98 s / 26.42–27.65 s** | no measurable cost from the release before shrink-wrap or the large-cache change |
+| 14 GiB budget, 3 proofs (`final14-3`) | — | Groth16 26.67–27.43 s, compressed 2.93–2.95 s; GPU-resident peak 12.91 GiB; server after Groth16 5.09–5.10 GiB; group peak 18.09–18.22 GiB | |
+| **32–48 GB tier, 24 GiB budget**, 2 proofs (`final24-2`) | not run before (V3: "not run") | Groth16 **24.18 / 26.41 s**; compressed 7.67 / 8.08 s (**each includes a ~5 s memguard SIGSTOP**: the 24 GiB budget is above gpu-run's 22 GiB ceiling; not a Metal figure); GPU-resident peak 16.74 / 17.47 GiB; after the release before gnark 6.01 GiB (persistent shrink/wrap keys); server during gnark 6.84 GiB; helper 13.79–13.83 GiB; **group peak 20.63–20.67 GiB**; server lifetime max 19.43 GiB | 2 proofs only |
