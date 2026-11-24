@@ -154,7 +154,8 @@ fn run_stage(variants: &[Codewords], repeats: usize) -> usize {
     let det = slop_challenger::deterministic_grind_enabled();
     let requested = std::env::var(slop_challenger::DETERMINISTIC_GRIND_ENV).is_ok_and(|v| v == "1");
     assert_eq!(
-        det, requested,
+        det,
+        requested,
         "{}=1 needs a build with --features sp1-gpu-challenger/deterministic-grind",
         slop_challenger::DETERMINISTIC_GRIND_ENV
     );
@@ -233,7 +234,8 @@ fn run_stage(variants: &[Codewords], repeats: usize) -> usize {
             false,
         ));
 
-        let (cpu_prep_commit, cpu_prep_data) = cpu_prover.commit_mles(preprocessed.clone()).unwrap();
+        let (cpu_prep_commit, cpu_prep_data) =
+            cpu_prover.commit_mles(preprocessed.clone()).unwrap();
         let (cpu_main_commit, cpu_main_data) = cpu_prover.commit_mles(main.clone()).unwrap();
 
         // A fixed evaluation point, and the claims at it.
