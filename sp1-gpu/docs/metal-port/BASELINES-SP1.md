@@ -750,3 +750,19 @@ agents), memguard running, gpu-run's default 16 GiB budget (24 GB tier) unless s
 | Compressed proof, in-process, zkop-mix(200) (3 shards + compose) | 45.5 s (80.4 s first run) | **2.73–2.75 s** (runs 1–19) | CPU peak RSS 23.4 GiB; Metal process `phys_footprint` ≤ 16.5 GiB |
 | Compressed through `sp1-gpu-server-metal` (client time), zkop-mix(200) | hybrid (V2) 21.6 s | **2.75–2.92 s** | server `metal-mem`: GPU-resident peak **12.80 GiB**, `phys_footprint` 16.4–16.6 GiB |
 | Compressed through the server, zkop-mix(3202) (the scoring program's input) | CPU reference 441 s `stark_secs` (E-W0-2, other settings) | **23.37–23.52 s** (2 runs) | same `metal-mem` peaks; includes execution; not V8's `stark_secs` protocol |
+
+### W3 V5: shrink and wrap on Metal (item measurements, not a gate run)
+
+Item runs on 2026-11-24 at branch `sp1metal/V5`, loaded machine (load average 10–13 from other
+agents), memguard running, gpu-run's default 16 GiB budget (24 GB tier) unless stated; fixtures at
+2^27 (`t2p.sh`). Logs: `scratch/sp1/W3/V5/logs/`. Recorded, not benchmarks. Shard figures are the
+same for fib and zkop (both shrink and wrap shards have the same shape for both).
+
+| What | CPU | Metal | Notes |
+|---|---|---|---|
+| Shrink shard, setup + prove (`setup_and_prove_shard`) | 2.4–2.7 s race; 7.1–8.3 s det (sequential smallest-witness grind) | **0.233 s** median (0.231–0.235, runs 1–19, zkop; fib 0.229) | trace area 21,469,200; 12,627 transcript events; peak GPU-resident 1.48 GiB; pinned shrink buffer 64.0 % (of 2^25) |
+| Shrink shard, Metal phases (median, 19 runs, zkop) | — | tracegen 53 ms, commit 32, logup_gkr 62, zerocheck 23, jagged_sumcheck 7.5, jagged_eval 4.2, basefold 51 | `phys_footprint` 2.18 GiB (test process) |
+| Wrap shard (BN254, MultiField32), setup + prove | 60.4–65.3 s race; 81.6–86.5 s det | **7.426 s** median (7.421–7.443, runs 1–19, zkop; fib 7.432) | trace area 81,331,856; 11,992 events; CPU peak RSS 13.6 GiB |
+| Wrap shard, Metal phases (median, 19 runs, zkop) | — | tracegen **2016 ms** (host, G0), commit **2768 ms**, logup_gkr 113, zerocheck 31, jagged_sumcheck 19, jagged_eval 59, basefold **2409 ms** | peak GPU-resident **5.71 GiB**; `phys_footprint` 7.0–7.4 GiB; pinned wrap buffer **95.3 %** (81,331,856 of 85,376,340), device dense 95.8 % |
+| Shrink + wrap through `SP1LocalNode::shrink_wrap` (in-process, from the compressed golden) | 89.3–93.5 s det | **7.72–7.74 s** det, 7.53–8.06 s race (runs 1–19 / 1–9) | Metal process (whole worker) `phys_footprint` ≤ 14.3 GiB; CPU peak RSS 20.2 GiB |
+| Groth16 through `sp1-gpu-server-metal`, zkop-mix(200), client time (non-hybrid: Metal core, compress, shrink, wrap; gnark CPU) | hybrid (V2) 113.1 s cold / STARK part 84.7 s | **26.7–27.8 s** (wrap time = Groth16 − compressed = 23.3–24.9 s, derived); gnark "Generating proof" 14.2–14.5 s | server `metal-mem`: GPU-resident peak **15.70 GiB** at the 16 GiB budget, **13.61 GiB** at 14 GiB (the pool adapts); `phys_footprint` lifetime max 20.0 / 19.0 GiB |
