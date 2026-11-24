@@ -750,3 +750,122 @@ agents), memguard running, gpu-run's default 16 GiB budget (24 GB tier) unless s
 | Compressed proof, in-process, zkop-mix(200) (3 shards + compose) | 45.5 s (80.4 s first run) | **2.73–2.75 s** (runs 1–19) | CPU peak RSS 23.4 GiB; Metal process `phys_footprint` ≤ 16.5 GiB |
 | Compressed through `sp1-gpu-server-metal` (client time), zkop-mix(200) | hybrid (V2) 21.6 s | **2.75–2.92 s** | server `metal-mem`: GPU-resident peak **12.80 GiB**, `phys_footprint` 16.4–16.6 GiB |
 | Compressed through the server, zkop-mix(3202) (the scoring program's input) | CPU reference 441 s `stark_secs` (E-W0-2, other settings) | **23.37–23.52 s** (2 runs) | same `metal-mem` peaks; includes execution; not V8's `stark_secs` protocol |
+
+---
+
+## Wave 3 (2026-11-24)
+
+Assembled at the W3→W4 gate. Rows marked **gate** were measured at the gate on `zkminer/metal` at
+`90504778c` (H1f, T1b, V0, V2, V6, V3 and V4 merged; V5, V7, SEC1 and V8 not merged, PLAN "Errata after
+Wave 3"; logs `scratch/sp1/W3/GATE/`), between 2026-11-24 13:04 and 13:45 UTC (06:04-06:45 local). The item
+sections "W3 V3" and "W3 V4" above are item measurements. Setup: the M5 Max of §0, release builds,
+`CARGO_TARGET_DIR=target-merge`, memguard running, the server through `sp1_cuda::CudaProver`
+(`crates/cuda/tests/metal_compress.rs`) under `gpu-run --huge`, T2′ runs under exclusive `gpu-run` on a
+copy of the fixtures (`scratch/sp1/W3/GATE/fixtures`, E-W2-13). One-minute load average 3.2-8.2 for the
+server runs, up to 15 for the Groth16 run (other agents' work was not stopped). **Not quiet-machine figures**
+(PLAN §8 asks for load under 1): ranges over the runs given.
+
+### W3.1 T2′ regression on the merged tree (gate)
+
+| Run | Result | Time (runs after the first) |
+|---|---|---|
+| core shard, det, zkop / fib, 5 runs each | 5/5 accepted, proof bytes equal to `cpu-det` | `prove_shard` 0.577-0.579 s / 0.331-0.334 s (W2.1: 0.555-0.577 / 0.322-0.333) |
+| lift shard, det, zkop, 3 runs | 3/3 byte-equal to `lift-cpu-det` | 0.383-0.384 s |
+| whole compressed proof, det, zkop-mix(200) / fib, 3 runs each | 3/3 byte-equal to `compress-cpu-det`, repeats identical | 2.74 s / 1.69-1.70 s |
+| compressed, race, zkop, 2 runs | 2/2 verify | 2.74 s |
+| compressed, det, zkop, `T2P_BUDGET` 16 GiB, 2 runs | 2/2 byte-equal | 2.73 s; `phys_footprint` 16.43 GiB |
+| refusal at 10.7 GiB, core (`refuse`) and worker builder (`compress-refuse`) | both refused with the budget error, no panic | — |
+| G-VAL (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`, det, 1 run): core fib, core zkop, compressed fib | all accepted byte-equal; validation banner in each log; no validation message, fault word or pointer report | — |
+
+### W3.2 Gate test status (gate)
+
+- `cargo test --release -p sp1-gpu-sys` under `gpu-run --light`: **337 passed, 1 failed, 50 ignored** (35
+  binaries). The failure is again `free_live_blocks` (1 GiB over the 2 GiB light budget); it passes under
+  exclusive `gpu-run`. Strict ABI 333/333 symbols, `metal_kernel_table` 11/11; H3 scan **74 sites, 74
+  armed**.
+- `T3-status.md` rewritten from a full run at `90504778c`: **600 rows, 498 pass, 0 fail, 22 unported, 80
+  ignored** (W2: 580 rows, 485 pass, 1 fail). `test_zerocheck_real_traces` now passes (H1f, heavy class,
+  5.2 s). The 22 unported are still PAR1/PAR2/PAR3 tracegen.
+- `make metal-gates` split per setting (`tools/metal/README.md`, `SP1_METALLIB` = the cargo-built library,
+  `IR_SCAN_JOBS=8`), all steps at `90504778c` in one sequence: **verdict PASS**, every step of the six
+  settings plus loops and prod. `ir-O0` 307 s, `audit-O0` 63 s, `lib-O0` 53 s (E-W2-5's false positive is
+  gone after T1b), the other settings 1-19 s per step.
+- C1 preflight (`c1-preflight.sh --allow-dirty`, only the gate's doc edits uncommitted, `target-merge/`
+  excluded): lockfile pass, audit pass (279 files), `cargo check` cuda / hip / sycl pass. The Linux and
+  Windows builds are still OWNER-BLOCKED (E-W1b-1).
+
+### W3.3 Hybrid Groth16 through the server (gate)
+
+V2's `metal_hybrid_groth16_proof_verifies_and_its_seal_is_accepted` (Metal core, CPU compress, shrink and
+wrap, gnark CPU helper), zkop-mix(200), 16 GiB budget, `gpu-run --huge`, 1 run, load average about 15:
+Setup 7.217 s; **Groth16 108.756 s client**; node verifier 0.267 s; 356-byte seal accepted, altered seal and
+public values rejected. Server GPU-resident peak 7.36 GiB (0.59 GiB after the proof), `phys_footprint`
+lifetime max 27.79 GiB. The Metal-wrap Groth16 (V5, 26.4-27.7 s client in V5's own runs) is not merged
+and was not run at this gate.
+
+---
+
+## E2E: `zkop-mix` compressed proof through `sp1-gpu-server-metal` (W3 gate; V8 extends this section)
+
+Measured at the W3 gate (setup above). The guest is `zkop-mix-sp1-guest` at input 3202 (50,007,139 cycles,
+§0.1). Each server process gets one Setup, then 4 compressed proofs (`SP1_V4_REPEAT=4`), each verified with
+the CPU verifier. **Protocol difference from PLAN §8:** the worker's benchmark warms up with one input-200
+proof and takes the median of up to 3 runs within 60 s. Here, run 0 (a full input-3202 proof, the first in
+the process) is the warm-up, and the median is over runs 1-3. The time is the client's
+`prove_with_mode(.., Compressed)` wall time: execution + core + compress tree, key setup excluded, plus
+the client-server round trip. That is the same span as `stark_secs` (E9), but it was not measured by the
+zk-miner worker. Logs: `scratch/sp1/W3/GATE/e2e/`.
+
+### Headline (24 GB tier = 16 GiB budget, 2^27 element threshold)
+
+| Quantity | Measured or derived |
+|---|---|
+| Compressed proof, runs 1-3 | 23.368, 23.268, 23.340 s; **median 23.340 s** |
+| Run 0 (first proof in the process) | 23.448 s; a second process: 23.464 s (run 1: 23.296 s) |
+| Throughput, derived as 50,007,139 / median | **2.143 M c/s** (range over the 6 measured proofs: 2.131-2.149) |
+| Against the CPU prover (§0.1, 441.398 s, one run, other settings) | **18.9×** (derived); against the CPU floor 0.21-0.22 M c/s, about 10× |
+| Against the targets (PLAN §8) | M-1 met; M-2 (1.0 M c/s) exceeded; **M-3 (2.7 M c/s, 18.5 s) not met: 79 % of it, 4.84 s short** (derived) |
+| Server start + Setup (client side) | 4.676, 4.402, 4.443 s in three processes (OS shader and file caches warm; a cold-PSO start was not measured) |
+| GPU-resident peak | **12.82 GiB** (budget − 3 GiB = 13 GiB) |
+| Server `phys_footprint` | 16.38, 16.70, 16.79, 16.90 GiB after proofs 0-3; lifetime max **16.90 GiB** (still creeping, O12) |
+| memguard | no action in either 24 GB-tier server run |
+
+### 32-48 GB tier (this Mac's own tier: `--budget 24G`, 2^28 element threshold)
+
+| Quantity | Measured |
+|---|---|
+| Compressed proof run 0 | 26.885 s, **including a 5.1 s memguard SIGSTOP** (fast wired growth, wired 20.62 GiB); no unpaused figure was measured |
+| Run 1 | **killed by memguard** (second SIGSTOP at a footprint of 25,097 MiB, SIGKILL at 25,748 MiB, "STOP tier, would be stop #3"); the test failed |
+| GPU-resident peak | **20.50 GiB** (V3's core-only figure: 18.81 GiB) |
+| Server `phys_footprint` | 24.51 GiB lifetime max after run 0; 25.14 GiB at the kill |
+| Trace buffers | host traces 266,764,864 / 272,629,760 (97.8 %), device dense 270,532,608 (99.2 %) |
+
+24 GiB is above gpu-run's 22 GiB SP1 ceiling (gpu-run warned). The kill is memguard's (the system still had
+6.7 GiB available), not the OS's, but ZS3's admission rule (footprint + 3 GiB) would be at least 28.1 GiB,
+above memguard's 28 GiB line. On this evidence the 2^27 settings are the only ones measured to complete the
+scoring input on a 36 GB Mac (PLAN "Errata after Wave 3").
+
+### Per-phase timeline (24 GB tier, `RUST_LOG=debug`, 2 proofs, separate server process)
+
+Task spans from the server's debug log (`e2e/z3202-24gb-prof.phases.txt`, parser `GATE/tools/phases.py`);
+times from the `Proving with mode` line. Client times 23.464 / 23.296 s, the same as without debug logging.
+
+| Phase | Proof 0 | Proof 1 |
+|---|---|---|
+| Execution (`CoreExecute`, runs beside proving) | +0.00 to +20.62 s | +0.00 to +21.07 s |
+| First `ProveShard` starts | +0.07 s | +0.05 s |
+| `ProveShard` tasks (core shard STARK + its lift/normalize proof; 1 core worker, serialized) | 22 tasks, **sum 23.05 s**, mean 1.048 s (0.960-1.542) | 22 tasks, **sum 22.89 s**, mean 1.041 s (0.936-1.280) |
+| Idle gaps between `ProveShard` tasks | 0.01 s in all | 0.01 s in all |
+| `RecursionReduce` (compose), overlapped with core | 7 tasks, done at +12.45 … +23.46 s | 7 tasks, done at +8.37 … +23.29 s |
+| Compress tail after the last `ProveShard` | **0.34 s** | **0.34 s** |
+
+Derived: the proof is the chain of 22 back-to-back `ProveShard` tasks. Execution and composition are hidden
+behind it except for the 0.34 s tail. V4's review split one task into about 0.58 s core shard and 0.38 s
+lift (`BASELINES` "W3 V4"; W3.1 above: 0.578 / 0.384 s). M-3 needs the chain at about 0.82 s per task (18.5 s less the 0.4 s start and tail, over 22
+tasks), or the core and lift work overlapped (O7, O11).
+
+### Not measured at the gate (V8)
+
+`stark_secs` from the zk-miner worker itself; host-wait counts per proof (V4's review: about 472 waits per
+lift shard, 588 per core shard in W2.2); a cold start with an empty shader cache; the idle gap before each
+cold/warm-start figure (H1f hand-off); a quiet-machine run.
