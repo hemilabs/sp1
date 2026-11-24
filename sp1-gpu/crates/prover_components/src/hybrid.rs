@@ -174,7 +174,8 @@ pub async fn try_metal_hybrid_worker_builder_with_machine(
 /// The hooks the final wrap reads, registered as `try_cuda_worker_builder_with_machine` registers
 /// them on Metal: what empties the Metal prover's device caches and the allocator's cached blocks
 /// (called after each Groth16 proof, so that gnark's ~14 GiB peak finds the unified pool
-/// returned), no arena, the live-block freer, and the runtime's memory figures.
+/// returned; and before each, V6), no arena, the live-block freer, and the runtime's memory
+/// figures.
 fn register_final_wrap_hooks() {
     sp1_recursion_gnark_ffi::device_caches::set_releaser(|| {
         sp1_gpu_cudart::release_device_caches(true);
@@ -183,6 +184,11 @@ fn register_final_wrap_hooks() {
         unsafe { sp1_gpu_cudart::sys::runtime::cuda_release_cached_memory() };
     });
     sp1_recursion_gnark_ffi::device_caches::set_release_after_groth16(true);
+    // And before each (V6), so that gnark's peak finds the unified pool returned.
+    sp1_recursion_gnark_ffi::device_caches::set_release_before_groth16(true);
+    sp1_recursion_gnark_ffi::device_caches::set_gpu_resident_bytes(|| {
+        sp1_gpu_cudart::sys::metal_alloc_resident_bytes().map(|(resident, _)| resident)
+    });
     sp1_recursion_gnark_ffi::device_caches::set_arena_bytes(|| 0);
     // SAFETY: takes nothing; called only by a process about to reset its device.
     sp1_recursion_gnark_ffi::device_caches::set_live_blocks_freer(|| unsafe {

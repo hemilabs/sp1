@@ -574,6 +574,16 @@ pub async fn try_cuda_worker_builder_with_machine(
             || sp1_gpu_cudart::sys::BACKEND == "sycl"
             || (sp1_gpu_cudart::sys::BACKEND == "hip" && gpu_memory_gb() <= 20),
     );
+    // Metal only (docs/metal-port/PLAN.md V6): also before each, for gnark's peak (in the CPU
+    // helper or in this process) not to sit beside the allocator's cached blocks in the one
+    // unified pool. `SP1_METAL_RELEASE_BEFORE_GROTH16=0` turns it off.
+    #[cfg(target_os = "macos")]
+    {
+        sp1_recursion_gnark_ffi::device_caches::set_release_before_groth16(is_metal());
+        sp1_recursion_gnark_ffi::device_caches::set_gpu_resident_bytes(|| {
+            sp1_gpu_cudart::sys::metal_alloc_resident_bytes().map(|(resident, _)| resident)
+        });
+    }
     // HIP's arena holds the card's memory, out of a helper's reach: it gives an allocation back
     // only when that is wholly free, and only to make room for one of this process's blocks.
     // Metal has no arena (E-W0-7): 0 explicitly, without the call.

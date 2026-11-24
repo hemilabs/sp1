@@ -33,6 +33,24 @@ extern "C" {
     static mach_task_self_: u32;
     #[cfg(feature = "native")]
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    #[cfg(feature = "native")]
+    fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+}
+
+/// `RUSAGE_INFO_V4` (`<sys/resource.h>`).
+#[cfg(feature = "native")]
+const RUSAGE_INFO_V4: c_int = 4;
+
+/// `rusage_info_v4` (`<sys/resource.h>`) up to `ri_phys_footprint`, then room for the rest of it
+/// (37 more `u64`s in V4) and later revisions.
+#[cfg(feature = "native")]
+#[repr(C)]
+struct RusageInfo {
+    uuid: [u8; 16],
+    /// `ri_user_time` .. `ri_resident_size`.
+    before: [u64; 7],
+    phys_footprint: u64,
+    rest: [u64; 64],
 }
 
 /// `HOST_VM_INFO64` (`<mach/host_info.h>`).
@@ -178,6 +196,22 @@ pub(crate) fn executable_path() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(buf)))
 }
 
+/// This process's `phys_footprint` (`proc_pid_rusage`, `RUSAGE_INFO_V4`): what macOS charges it
+/// for, the Metal prover's shared GPU buffers included. `None` if the call fails.
+#[cfg(feature = "native")]
+pub(crate) fn phys_footprint() -> Option<u64> {
+    let mut info = RusageInfo { uuid: [0; 16], before: [0; 7], phys_footprint: 0, rest: [0; 64] };
+    // SAFETY: `info` is larger than `rusage_info_v4`, which the call writes.
+    let rc = unsafe {
+        proc_pid_rusage(
+            std::process::id() as c_int,
+            RUSAGE_INFO_V4,
+            (&mut info as *mut RusageInfo).cast(),
+        )
+    };
+    (rc == 0 && info.phys_footprint > 0).then_some(info.phys_footprint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +269,38 @@ mod tests {
             seen.push((available, before, after));
         }
         panic!("available never within the vm_stat readings: {seen:?}");
+    }
+
+    /// The footprint grows by what this process touches (here 512 MiB of anonymous memory) and
+    /// shrinks once it is unmapped: a footprint read from the wrong field of `rusage_info_v4`
+    /// would not. Mapped directly, as the allocator would keep freed memory.
+    #[cfg(feature = "native")]
+    #[test]
+    fn phys_footprint_follows_touched_memory() {
+        const SIZE: usize = 512 << 20;
+        let before = phys_footprint().expect("proc_pid_rusage");
+        // SAFETY: an anonymous private mapping, touched only within its length, then unmapped.
+        let with = unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANON | libc::MAP_PRIVATE,
+                -1,
+                0,
+            );
+            assert_ne!(ptr, libc::MAP_FAILED);
+            for offset in (0..SIZE).step_by(4096) {
+                ptr.cast::<u8>().add(offset).write_volatile(1);
+            }
+            let with = phys_footprint().unwrap();
+            assert_eq!(libc::munmap(ptr, SIZE), 0);
+            with
+        };
+        let after = phys_footprint().unwrap();
+        let most = (SIZE as u64) * 9 / 10;
+        assert!(with >= before + most, "{before} -> {with}");
+        assert!(after + most <= with, "{with} -> {after} after the unmap");
     }
 
     /// A UUID, and the same on every call.

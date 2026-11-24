@@ -440,6 +440,15 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | CPU helper executable (S10) | `/proc/self/exe` (survives a replaced binary) | macOS: `proc_pidpath` (mapped file, symlinks resolved; a replaced binary names the new file, as `current_exe` did); `current_exe` if the call fails | none (no macOS equivalent of `/proc/self/exe`) |
 | `/dev/shm`, `oom_score_adj`, cgroup OOM counts (S10) | used | none on macOS: default root is the temp dir, `oom_score_adj` is a no-op, OOM counts are `None` (unchanged, now tested) | none |
 
+### V6 (`notes/V6.md`, W3)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Release of the GPU prover's cached memory **before** gnark (`device_caches::set_release_before_groth16`, `SP1_METAL_RELEASE_BEFORE_GROTH16=0` turns it off) | before a GPU helper only (`gpu_trim_memory_pool` / `device_caches::release` in `gpu_device`); nothing before the CPU prover, whose memory is the host's, not the card's | macOS + Metal only: `device_caches::release()` under the final-wrap slot in `prove_isolated_json`, before the CPU helper or the in-process gnark prover, also after (unchanged). Measured: GPU-resident 7.35 → 0.59 GiB (24 GB tier) / 10.52 → 2.09 GiB (32-48 GB tier); server `phys_footprint` during gnark 14.19 → 11.1–11.3 / 20.0 → 14.4 GiB; group peak in the gnark phase 28.68 → 24.3–25.2 / 33.49 → 28.84 GiB; the next proof re-uploads its device caches | none (no CUDA equivalent: unified memory); B5 re-measures with the Metal Groth16 |
+| Groth16 CPU prover placement on Metal | CPU helper process (`prove_isolated`), in-process only with GPU hooks / `SP1_GROTH16_IN_PROCESS` | unchanged: the self-hosted CPU helper, on every tier. In-process measured +18–20 GiB held by the server for its life (29.6–34.0 GiB), helper peak 13.0–14.5 GiB returned at exit | none; B5 chooses again for the Metal Groth16 |
+| CPU helper Go heap limit on Metal (`GOMEMLIMIT` from `host_memory::available()`) | from `MemAvailable` / cgroup headroom | from V1′'s budget − `phys_footprint` query, which is 0–5.4 GiB at the final wrap, so the helper is always limited to 12 GiB and warns "likely OOM-killed" (spurious). Measured cost: solve 3.5 vs 1.8 s, gnark phase 18.3 vs 16.7 s; unlimited helper peaks 16.0 GiB instead of 13.0 | V3 / ZS3 (whether the CPU heap counts against the GPU budget) |
+| Helper process name | `sp1-groth16-cpu` (`prctl PR_SET_NAME`) | the binary's name (`sp1-gpu-server-metal`; macOS cannot rename a process); the command line carries `--sp1-groth16-cpu-helper` | ZS2 (the macOS reaper must tell the helper by its arguments) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
