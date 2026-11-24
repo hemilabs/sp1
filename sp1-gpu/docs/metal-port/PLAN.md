@@ -1042,3 +1042,167 @@ item tables) and §2 ("Added at the W1b gate").
   `git worktree remove` (branches kept). P1-BUILD and P1-PROF have uncommitted W0 instrumentation, saved as
   `scratch/sp1/W0/P1-BUILD/stub-metal-backend.patch` and `scratch/sp1/W0/P1-PROF/instrumentation.patch`, so
   they need `--force`.
+
+## Errata after Wave 2 (2026-11-24)
+
+The W2→W3 gate ran on 2026-11-24 (02:04–03:07 UTC; the evening of 2026-11-23 local time) on `zkminer/metal`
+at `92e6b0c70`, the I6 merge. The gate's own commit after it changes docs only. **Verdict: PASS. W3 can
+start.** C1 is still **OWNER-BLOCKED** (E-W1b-1): it does not block W3 work, but it must be green before
+anything is pushed or shipped. The plan body above is unchanged. Gate logs: `scratch/sp1/W2/GATE/`
+(`env.sh` holds the setup). Per-item merge logs: `scratch/sp1/W2/merge-<ID>.log`. Numbers: `BASELINES-SP1.md`
+"Wave 2". PARITY rows: `PARITY.md` §1b and §2 "Added at the W2 gate".
+
+**All 12 W2 items are merged; none is unmerged.** G0 `197210d3b` (W1b), I2a `d02d638a2`, I4a `7b5bc230a`,
+I3a `267aa802f`, I1 `22a4cd95b`, I2b `96c7cf4d9`, I3b `1dd7bdc93`, I2c `6050d9b17`, I4b `102618041`, I3d
+`eed4d928c` (note only; NO-GO), I5 `91e970342`, I6 `92e6b0c70`. Each merge passed its four merge gates.
+Table conflicts were regenerated with `gen_kernel_table.py`, never hand-merged.
+
+**Gate bullets, as checked at this gate** (release, `CARGO_TARGET_DIR=target-merge`, memguard running,
+Metal runs under exclusive `gpu-run` (16 GiB = 24 GB tier) unless stated)
+
+| Bullet | Verdict | Evidence |
+|---|---|---|
+| I6 passes: deterministic-grind byte equality, both fixtures, 20 runs | **PASS** | `T2P_DET=1 T2P_REPEAT=20 t2p.sh metal fib` and `… zkop`: 20/20 accepted each, every run's proof bytes asserted equal to `cpu-det/proof.bin`, transcripts equal (43,037 / 42,791 events), repeats identical (`t2p/fib-det20.out`, `zkop-det20.out`) |
+| The proof verifies | **PASS** | every det run above verifies. Race mode (first-wins grind) 10/10 per fixture also verifies, and diverges from a CPU golden rerun at the gate only at the first grind: event 569 (fib) and 529 (zkop), `GrindWitness`, `logup_gkr` (`t2p/metal-*-race10.out`) |
+| Budget success at the 24 GB tier | **PASS** | `T2P_BUDGET=17179869184` det, 3/3 per fixture, byte-equal (`t2p/*-bud16.out`). The 20-run sets also ran at gpu-run's 16 GiB default. Peaks: 3.41 / 6.86 GiB GPU-resident |
+| Clean refusal at 10.7 GiB | **PASS** | `t2p.sh refuse`: budget error ("10.69 GiB … below … 14.00 GiB"), no panic; allocator free 9,341,095,116 B before and after (`t2p/refuse.out`) |
+| No P0: nondeterminism beyond the grind | **PASS** | the 20+20 det runs above. `run_stress.sh` 30 reps at all 6 settings (O2 O0 Oz auto-O2 auto-O0 auto-Oz): every family 0/30 differs from rep 0 and from the CPU, `control race` 29/30 at every setting, `r17-index-init` 0/30 (`stress/{a,b}.log`). Device-round GKR (opt-in): 10/10 byte-equal per fixture (`gkr-device/`) |
+| No P0: gate failures | **PASS, with recorded non-P0 failures** | Full `cargo test --release -p sp1-gpu-sys` under `gpu-run --light`: 336 passed, 1 failed, 47 ignored, 33 binaries (`logs/sys-tests.log`). The failure is `free_live_blocks` (a 1 GiB allocation over the 2 GiB light budget); it passes under exclusive `gpu-run` (`logs/free-live-blocks.log`). Strict ABI: `metal_kernel_table` 11/11, 333/333 symbols; `metal_policy_arms` 2/2, 67 sites, 67 armed. `make metal-gates` with `SP1_METALLIB` = the cargo-built library, split per setting (`gates/`): selftest, table, ir/audit/lib at O2, Oz, auto-O2, auto-Oz, loops and prod all PASS. prod: 171 modules, 0 findings, byte-identical to the O2 library. O0 and auto-O0: ir_scan A=S=P=I=0 and metal_audit 218 kernels with 0 findings. The `lib` step fails on **one tool false positive**: E-W2-5. **`T3-status.md` rewritten** from a full run at `92e6b0c70`: 580 rows, **485 pass, 1 fail, 22 unported, 72 ignored**. The fail is `test_zerocheck_real_traces`, a pay-per-use timing assertion, not a correctness check (E-W2-6). The 22 unported are PAR1/PAR2/PAR3 tracegen tests |
+| No P0: unresolved R17-shape findings | **PASS** | none open. The R17 reproducer is present at O2/auto-O2 (informational), and every R17-shaped family (zerocheck, zerocheck_seq, x1) is 0/30 at every setting |
+| No P0: residency / debug failures | **PASS** | one G-VAL run (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1 T2P_DET=1 t2p.sh metal fib` and `… zkop`): both accepted byte-equal; "Metal API/GPU Validation Enabled" printed; no validation message, fault word, or unresolved or non-resident pointer report (`gval/`). The pointer check still does not see pointers inside I2a's `JaggedMle` / `Interactions` structs (PARITY I2a row) |
+| (extra) non-Metal behaviour | **PASS (Mac preflight only)** | `c1-preflight.sh --allow-dirty` (only `T3-status.md` modified; `target-merge/` excluded per process): lockfile pass, audit pass (254 files), `cargo check` cuda/hip/sycl pass (`c1-preflight/summary.txt`). The Linux and Windows builds are still OWNER-BLOCKED |
+
+**What changes for W3 and W6**
+- **E-W2-1. Deferred W2 acceptance parts, now closed or open.**
+  - Closed by the whole-shard det byte equality at this gate: the stage T2′ rows of I1 (commit), I2b
+    (GKR transcript), I3b (zerocheck on every chip of both fixtures), I4a and I4b. I2c's
+    "G-BX/G-DET on both fixtures" for device rounds is also closed (W2.3).
+  - Recorded, not comparable to CUDA's: I2b "Peak GPU-resident (CUDA ~13 GiB)" and I4a "(CUDA ~9 GiB)".
+    On Metal at 2^27 the whole zkop shard peaks at 6.86 GiB. In run 0, logup_gkr added 2.11 GiB and
+    jagged_sumcheck 0.27 GiB of GPU-resident memory (the pool is reused across phases). CUDA's figures
+    are at its own tier.
+  - Still open: G-PERF figures exist only per item, on a loaded machine. The 2^28 tier (the Metal tier
+    default, E-W1-5) has no shard run yet. **V0/V3 must measure one 2^28 shard** (time, GPU-resident,
+    both trace buffers) before sizing the 24 GB tier on it.
+- **E-W2-2. Numbers that change W3/W6 sizing** (BASELINES W2.1–W2.3).
+  - Core shard STARK on Metal: fib 0.330 s vs 8.94 s CPU (27×); zkop shard 0 0.575 s vs 13.40 s (23×),
+    medians, race grind.
+  - Derived, not measured: the 22 core shards of `zkop-mix` at this tier would take about 12.7 s of
+    serialized core STARK on Metal. M-3 (18.5 s `stark_secs`) then leaves about 6 s for execution,
+    tracegen not overlapped, and compress. CPU compress is about 171 s summed (§0.1), so **V4 is the
+    critical path**. As V2's row already says, the hybrid cannot score.
+  - Host waits: 588 per shard, 444 of them LogUp-GKR host rounds. I2c's device rounds (opt-in) cut this to
+    206 and the shard time by 10 % (fib) and 4 % (zkop), byte-equal. The largest phases on zkop are
+    LogUp-GKR (164.5 ms) and commit (160.5 ms), then basefold (105.8 ms) and zerocheck (58.6 ms): O4 and
+    O5 rank ahead of O3 for zkop.
+  - Memory: shard GPU-resident 6.86 GiB (zkop at 2^27), inside the 24 GB tier's 16 GiB budget. The test
+    process's `phys_footprint` reaches 12.8 GiB, host memory that grows over the first ~9 runs (E-W2-9).
+  - I3d is NO-GO (0.77× zkop, 0.91× fib; cold PSO 114–118 s without archive). O3 should not re-open
+    per-chip AOT on time share alone. The corrected hot-chip ceiling is about 1.53×, not 1.3× (I3d
+    reviews), but the measured per-chip extension kernels are slower than the interpreter even for the
+    hot chips.
+- **E-W2-3. New blockers.** No P0. Carried over: C1 OWNER-BLOCKED (E-W1b-1) and P1-M14 pending (E-W2-12).
+  These block the I2c default flip and I4b's look-back default on other Macs, not W3 on this M5.
+- **E-W2-4. Profile stage attribution.** `profile::set_stage` is process-wide. I6 sets a stage at each of the
+  8 phases, so stages no longer leak across phases. Inside a phase, the items' stages (`logup_gkr_circuit`,
+  `logup_gkr_sumcheck`, `jagged_eval`, `basefold_*`) still absorb what follows them, and concurrent shard
+  provers (V-wave server, O7) overwrite each other's stage and phase records. Per-stage counters are
+  valid only for one shard at a time. O1 owns a scoped or per-task stage. The `SP1_METAL_PROFILE` gaps of
+  E-W1b-6 (stream destroy, back-pressure, settle waits uncounted) are unchanged; every W2 host-wait figure
+  carries that caveat.
+- **E-W2-5. G-IR tool false positive at O0 and auto-O0.** `ir_scan --scan-metallib` reports
+  `jagged_fold_metadata_kernel` as R17b ("differs from jagged_fold_metadata.ll's copy"). Verified at the
+  gate: same instruction count (419 / 311). The only 4 differing instructions are loads and stores of two
+  one-element threadgroup arrays (`bid_s`, `previous_sum`) that the metallib linker scalarised
+  (`@X.0` for `getelementptr ([1 x i32], @X, 0, 0)`). After folding that form, 0 differences remain
+  (`gates/lib-{O0,auto-O0}-r17b-diff.log`, script `GATE/tools/diff_r17b.py`). It is not cross-TU code. I4b
+  scanned only its own TUs at O0, so this first showed at the gate. **Owner: the next item that touches
+  `tools/metal` (T1 tooling) normalises this form in `norm_inst`, with a control.** Also:
+  - The 3 stale `compat.h` entries in `loops_reviewed.txt` (E-W1b-7) are still there.
+  - The serial O0 `ir_scan` over all TUs did not finish within 590 s. With `IR_SCAN_JOBS=8` it takes 311 s, so
+    run `metal_gates.sh` per setting (`GATES_SETTINGS=<one>`), with `IR_SCAN_JOBS=8` and the O0 steps
+    by hand (see `GATE/gates/`).
+- **E-W2-6. `test_zerocheck_real_traces` (T3 fail) gets an owner: new item H1f** (W3-parallel, allocator /
+  residency owner; not on the W3 critical path). The test asserts pay-per-use: per-shard zerocheck time
+  for 5,000 chips at most 1.5× that for 122 chips. It measures 2.37× at this gate, 2.39–3.40× in the I3b
+  review. The I3b reviewer measured the cause:
+  - the GPU's first read of freshly CPU-written shared buffers, scaling with total buffer bytes
+    (1.29 GB), paid once per upload;
+  - **not residency commits** (explicit commits change nothing; heap mode is the same);
+  - a device-to-device touch after upload removes most of it.
+
+  H1f acceptance: `test_zerocheck_real_traces` 3/3 in a warm process, and a check of whether large trace
+  uploads pay the same first-touch cost. Production uploads the bytecode once per process, so this is a
+  P1 timing defect, not a P0. **Owner: confirm this classification.**
+- **E-W2-7. Test budget classes.** These pass only under exclusive `gpu-run`, not `--light` (2 GiB):
+  - sys `free_live_blocks`;
+  - basefold `fri::tests::test_basefold` and the PCS stage oracle (about 9.8 GB);
+  - shard-prover `test_prove_trusted_evaluations`, jagged-tracegen `test_jagged_tracegen`;
+  - zerocheck `test_jagged_mle_eval_*` and `test_zerocheck_real_traces`.
+
+  T3's heavy rerun handles them. Merge gates that run crate lib tests under `--light` must rerun these
+  exclusive.
+- **E-W2-8. Trace buffer margin on Metal (V3).** zkop shard 0's host traces take 97.2 % of the pinned buffer.
+  The Global chip is traced on the host into this buffer on Metal (G0). The **device dense buffer** (same
+  length, traces padded to 2^21 columns) is **100 % full** (I6 review). A buffer that is slightly smaller
+  passes E-W1b-10's host check and then panics in `generate_jagged_traces` with a slice bound. Neither
+  corrupts memory. **V3 must size both buffers** (`element_threshold + 2^21` plus the Global chip's maximum,
+  or a smaller executor threshold) before the server takes real shards, and must check the device-buffer
+  bound with its own message.
+- **E-W2-9. G-MEM gaps that W3 inherits.**
+  - `phys_footprint` is recorded per run, not per phase (PLAN §7). The per-phase GPU-resident figure is
+    cumulative (it includes the cached pool), so it identifies phases only in run 0.
+    `PhaseStats::peak_live_device_bytes` exists, and `metal_phases` should report it.
+  - The host `phys_footprint` growth (+1.7 GiB fib, +4.4 GiB zkop over ~9 runs, then flat) is not
+    explained. V3/O12 measure it in the server process.
+  - Each `metal_phases` mark clones the allocator's phase history under its lock (42–86 µs once 4,096
+    entries are held, after about 455 shards). W6 should read only the current phase.
+- **E-W2-10. Owner decisions needed.**
+  - (a) **I2c device-rounds default.** Metal stays at host rounds. The flip needs P1-M14 on M1–M4 and
+    macOS 26. Measured on M5: −10 % (fib) and −4 % (zkop) per shard, byte-equal.
+  - (b) **I4b look-back default.** Ticketed (CUDA's) on M5. It is slower than the multi-pass fallback
+    above about 16 tiles (945.6 vs 53.7 µs at 2048 tiles), so the owner chooses a threshold or the
+    default. The fixture shards stay below the crossover (1160 columns).
+  - (c) E-W1b-11 is still unsigned (H1c release-mode `DevPtr`, X2 grind deviations, T2′ `serde`
+    dev-dependency, shared-file edits).
+  - (d) Ungated fork changes added in W2, which the C1 builds must compile: I5's
+    `println!`→`eprintln!` in `basefold/src/encoder.rs`, and I6's `try_core_prover_and_verifier` in
+    `prover_components/src/builder.rs` (behaviour-identical).
+  - (e) The H1f classification in E-W2-6.
+
+  The only external crate is still `metal` 0.29. I2c added `slop-challenger` as a dev-dependency of
+  `sp1-gpu-sys`, a workspace crate (one `Cargo.lock` line).
+- **E-W2-11. Hand-offs to W3 items.**
+  - V0/V3 use `try_core_prover_and_verifier` for refusals (I6) and read
+    `pinned_trace_buffer_high_water()`. V4 reads it on recursion fixtures, where G0 routes the recursion
+    chips to the host.
+  - V4/V5 reuse T2′ unchanged. The recursion machine needs its own CPU goldens. A det-mode byte-equal
+    proof plus a race-mode verify is the acceptance pattern that worked here.
+  - Small parity follow-ups (PARITY §2 W2 rows), none blocking:
+    - `pad_adj_coop` slot bounds check;
+    - the coop 32 KiB threshold taken from the device;
+    - the `@sp1-kernel` annotation for I2c's `_device_round` kernels;
+    - the `BACKEND == "metal"` guard for `basefold/tests/metal_basefold_pcs.rs`;
+    - the I1 note's wording for byte values 256..319;
+    - the I2b-found upstream bug (`fix_last_variable_materialized_round` launches a 4-parameter kernel
+      with 2 arguments; one-interaction circuits only).
+  - E-W1b-5 (free and reallocate on the same stream; `cuda_free_async` on the prover path) was not audited
+    across the W2 stage code. The only `cuda_free` found by a review is test-only (`layout_probes.rs`). The
+    W6 allocator item audits the shard path.
+
+**Process and environment**
+- **E-W2-12. P1-M14 is still pending** (E-W1b-13 unchanged): no owner results for M1–M4 or macOS 26.
+- **E-W2-13. Gate commands on this Mac.**
+  - E-W1b-12 still applies (`SP1_SKIP_PROGRAM_BUILD=true` plus `prepare_elfs.sh`; `SP1_GPU_BACKEND=none`
+    for non-Metal checks).
+  - `t2p.sh cpu` **rewrites the golden** under `T2P_FIXTURE_ROOT`. The gate reran CPU references on a copy
+    (`T2P_FIXTURE_ROOT=scratch/sp1/W2/GATE/fixtures`). Do the same whenever the stored goldens must stay.
+  - A full T3 run needs the 3 `--only` groups (5.1, 2.3 and 2.2 minutes here, including the light and heavy passes) plus `--report-from`.
+- **E-W2-14. Disk and worktrees at the gate.**
+  - 95 GiB free on `/System/Volumes/Data` after the gate runs. Every W2 item target dir was deleted at its
+    merge.
+  - `deps/sp1-metal/target-merge` holds 82 GB: `debug/` 40 GB, `release/` 15 GB, `sp1-native-bins/`
+    7.5 GB, and the c1-preflight `c1-{cuda,hip,sycl}/` 6.2 GB each.
+  - All 37 item worktrees `deps/sp1-wt-*` (the 26 of E-W1b-14, G0 included, plus the 11 W2 I-items) are merged into `zkminer/metal`, and none
+    has a target dir. They can be removed with `git worktree remove` (branches kept). P1-BUILD and P1-PROF
+    hold uncommitted W0 instrumentation, saved as patches (E-W1b-14), so they need `--force`.

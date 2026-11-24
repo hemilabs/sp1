@@ -14,7 +14,9 @@ one table per item. The last column says how the row ends:
 Later items add rows to their own item's table, or start a new table, and say so in their note. The W1b
 continuation items (H1b, H1c, K1, X1–X5, T3, T2′) were added at the W1b gate on 2026-11-23 from their notes on
 `zkminer/metal` at `726d0fe9e`, verbatim except that every header reads "Parity item" in the last column. G0
-added its own table at its merge. C1 adds none (`notes/C1.md`).
+added its own table at its merge. C1 adds none (`notes/C1.md`). The W2 items (I1, I2a–c, I3a, I3b, I3d, I4a, I4b, I5, I6) were
+added at the W2 gate on 2026-11-24 (§1b, and §2 "Added at the W2 gate"); rows of earlier tables that a W2 item
+changed keep their text and say what changed in the last column.
 
 ## 1. Rows from the W1 item notes
 
@@ -70,7 +72,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
 | Getter → kernel resolution | getter returns the `__global__` address | getter returns a tagged id into `KERNELS`; unknown pointer → panic | none (mechanism) |
-| Live getters without an MSL kernel (175 today) | all implemented | `Unported`; launching one panics with its name | K1, X1–X5, I1–I6, G0/PAR1–PAR4 per kernel |
+| Live getters without an MSL kernel (175 today) | all implemented | `Unported`; launching one panics with its name | K1, X1–X5, I1–I6, G0/PAR1–PAR4 per kernel ; **W2 gate: 177 live, 149 ported, 51 unported (PAR1–PAR4, §1b)** |
 | Off-path getters (2 test-only, 90 unreferenced) | implemented | `Unported` | PAR13 |
 | GPU SNARK entry points (45) | CUDA (groth16/plonk crates, behind their `cuda` feature) | not exported; off the server path while `sp1-recursion-gnark-ffi/cuda` is off; deferred in the audit | W5 (22, Groth16), W7 (23, PLONK) |
 
@@ -81,10 +83,10 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Zerocheck wave-uniform kernels (`SP1_GPU_ZEROCHECK_UNIFORM`) | off by default, env-selectable | off; env ignored with a warning | PAR4 |
 | Zerocheck cooperative kernels (coop, coop-wide) | chosen per chunk (96 KiB cap) | never chosen (32 KiB cap, `coop_max_phys = 0`) | PAR4 |
 | Zerocheck interpreter tiers 256/512/1024 | available | host assert max_reg ≤ 128 (measured 94) | PAR4 |
-| Zerocheck bivariate G default (`SP1_GPU_ZEROCHECK_BIV_G`) | 4 (vec4) | 1 (generic tiered), env honoured | I3b (measure vec4), PAR4 |
+| Zerocheck bivariate G default (`SP1_GPU_ZEROCHECK_BIV_G`) | 4 (vec4) | 1 (generic tiered), env honoured | I3b (measure vec4), PAR4 ; **W2 gate: I3b set Metal to 1 (generic tiered), other values ignored with a warning; vec kernels PAR4, vec4 measurement W6/O3** |
 | Zerocheck tuned/untuned defaults (coop-wide 0, min cost 300) | untuned | untuned (= CUDA) | none |
 | LogUp-GKR `fill_grid_one_wave` cap (`SP1_GPU_REDUCE_BLOCKS_PER_SM`) | 1 block per SM | uncapped (assumed better: 32 cores) | W6 measurement (A/B switch) |
-| LogUp-GKR device rounds | 1 | 0 (host rounds) | I2c |
+| LogUp-GKR device rounds | 1 | 0 (host rounds) | I2c ; **W2 gate: I2c ported them, default still 0 on Metal (opt-in `SP1_METAL_GKR_DEVICE_ROUNDS=1`), flip waits on P1-M14 (I2c row, §1b)** |
 | Trace prefetch (`SP1_GPU_TRACE_PREFETCH_MIB`) default | 4096 MiB above 24 GiB | 0 | PAR8 (O13 zero-copy first) |
 | Preprocessed-data cache (`SP1_GPU_PREP_CACHE_MIB`) default | 2048 MiB above 24 GiB | same rule on the working-set budget | none (V1′/V2 check G-BUD) |
 | Host codewords, `SP1_GPU_TRACEGEN`, merkle compress block, `CUDA_VISIBLE_DEVICES` | — | = CUDA | none |
@@ -204,7 +206,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Pageable D2H | returns once the data landed | synchronize the stream, then CPU copy (counted readback) | none (same contract) |
 | Staging buffers | driver-internal | `newBufferWithBytes` per upload ≤ 4 MiB, outside the allocator budget and the GPU-resident counters, released when its command buffer completes; the command buffer is committed once 64 MiB are staged into it | none (transient, bounded per command buffer) |
 | Copy range past the allocation | undefined / illegal address | error naming the pointer; the allocator's size-class rounding counts as addressable | none |
-| `bytes:…:ptrs` debug check | n/a | every 8-byte word of such an argument is checked as a pointer: annotate `ptrs` only on structs whose aligned 8-byte words are all pointers or null | H2 (finer annotation if a kernel needs it) |
+| `bytes:…:ptrs` debug check | n/a | every 8-byte word of such an argument is checked as a pointer: annotate `ptrs` only on structs whose aligned 8-byte words are all pointers or null | H2 (finer annotation if a kernel needs it) ; **W2 gate: I4a added `bytes:<size>:<align>:ptrs<k>` (BytesPtrPrefix)** |
 | `SP1_METAL_DEBUG=1` timing | n/a | every launch commits and waits (debug only) | none |
 
 ### K1 (`notes/K1.md`, merged at W1b)
@@ -277,7 +279,7 @@ X3 replaces H1d's `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeh
 
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
-| `zerocheck_layout_*` FFI layout probes (`layout_check.cu`, test-only) | C++ `sizeof`/`offsetof` of the `.cuh` structs | exported, panic "not ported" | I3a/I3b (write the MSL structs, report their layout) |
+| `zerocheck_layout_*` FFI layout probes (`layout_check.cu`, test-only) | C++ `sizeof`/`offsetof` of the `.cuh` structs | exported, panic "not ported" | I3a/I3b (write the MSL structs, report their layout) ; **W2 gate: closed by I3a (`zerocheck_layout_probe`)** |
 | `test-artifacts` guest ELFs in crate tests | built by `cargo prove` in CI | placeholders; `fibonacci-program-tests` is the sp1-gpu fibonacci ELF with `n = 10` (test harness only, not the product) | ZS5/P1-ELF (a durable guest-ELF source) or a Mac guest toolchain |
 
 ### T2′ (`notes/T2p.md`, merged at W1b)
@@ -286,6 +288,132 @@ X3 replaces H1d's `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeh
 |---|---|---|---|
 | Transcript conformance harness (`shard_prover/tests/metal_transcript.rs`) | none (CUDA CI compares proofs by verification only) | CPU-vs-Metal transcript diff via verifier replay, macOS only | T2′ (test tooling; a Linux arm comparing CPU and CUDA is possible later, D6) |
 | T2′ fixture shard threshold | tier threshold | fixtures pin 2^27 (the Metal tier default is 2^28, E-W1-5) to keep the CPU reference under one heavy slot | none (test harness only) |
+
+## 1b. Rows from the W2 item notes
+
+Added at the W2 gate on 2026-11-24 from the "PARITY.md rows to add" sections of the merged W2 item notes
+(`zkminer/metal` at `92e6b0c70`), verbatim except that every header reads "Parity item" in the last column
+and superseded rows are left out where a later item's note says so (noted under the table). G0's table is
+in §1. **Every "Remaining unported live getters" row gives the count on that item's branch; on the merged
+tree at the W2 gate it is 51** (273 declared, 177 live, 149 ported; §3): 24 zerocheck variants (PAR4),
+4 septic-curve scans (PAR2) and 23 tracegen kernels (PAR1 recursion, PAR2 Global, PAR3 RISC-V).
+
+### I1 (`notes/I1.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| `count_and_add_kernel` histogram layout | per-thread `[16][320]` shared histograms (20 KiB) + tree sum + thread-0 `atomicAdd`; caller also passes 16 KiB of unused dynamic shared memory | one 320-bin threadgroup histogram (1,280 B) with threadgroup atomics, bins added with device `atomicAdd` over all threads; same counts (order-independent integer sums) | none |
+| Stacking kernels on undefined inputs (`rows < 2`, `max_log_row_count` outside 1..31, out-of-range histogram values) | division by zero / bad shift / out-of-bounds shared write | `FAULT_SHAPE` / `FAULT_INDEX`, request fails naming the kernel (histogram: value skipped) | none |
+| T2′ commit-stage acceptance (`t2p.sh commit`) | none | vk, main commitment and vk/header transcript stages against the CPU golden, macOS only | none (test tooling) |
+| Remaining unported live getters | — | 123 (from 128) | K/X/I items, PAR13 |
+
+### I2a (`notes/I2a.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| LogUp-GKR circuit generation (populate, first-layer and circuit transitions, extract) and first-layer / interactions-layer sumcheck kernels | `logup_gkr/{execution,first_layer,tracegen}.cu`, `round.cu` interactions kernels | ported (`logup_gkr.metal`), bit-exact vs CPU models | none |
+| populate staged-path pair load | one 64-bit `uint2` load (needs an 8-byte-aligned trace column) | two 32-bit loads (same words, no alignment requirement) | none |
+| `partialBlockReduce` back-to-back calls | no barrier between calls (rank 0's value only) | extra barrier at the end of each call (same result) | none |
+| Debug pointer check of struct-embedded pointers (JaggedMle, Interactions) | n/a | not checked (structs annotated without `:ptrs`); needs a pointer-word mask | H1c/H2 follow-up |
+| `logup_gkr_fix_last_variable_first_layer`, `logup_gkr_sum_as_poly_interactions_layer` | defined, no Rust caller | ported, test-only | none |
+| Remaining unported live getters | — | 121 (from 128) | I-items, PAR13 |
+
+### I2b (`notes/I2b.md`, merged at W2)
+
+Gate: the row "LogUp-GKR device rounds (`logup_gkr_device_rounds`…" is left out, replaced by I2c's first row (I2c note).
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| LogUp-GKR sumcheck round kernels (sum-as-poly, fused fix-and-sum for circuit / last circuit / interactions layers, two-round lookahead) | `logup_gkr/round.cu`, `lookahead.cu` | ported (`logup_gkr_round.metal`), sumcheck transcript equal to the CPU dense oracle | none |
+| Two-round fold, odd pair height | `__trap()` | fault word `FAULT_TRAP`, quad skipped, request fails | none |
+| `logup_gkr_fix_last_variable_circuit_layer` | defined, no caller | Unported (Unreferenced) | PAR13 |
+| `fix_last_variable_materialized_round` 2-argument launch of a 4-parameter kernel (one-interaction circuits only) | bug on every backend | same (not reached by any real shard) | upstream fix |
+| Remaining unported live getters | — | 111 (from 121) | I-items, PAR13 |
+
+### I2c (`notes/I2c.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| LogUp-GKR device rounds (`GkrRoundFinalize`, last-block finalize, warp duplex challenger) | `round.cu:247-364`, `logup_gkr_device_rounds() = 1`, used with `SP1_GPU_GKR_DEVICE_ROUNDS=1` | ported (`logup_gkr_round.metal`); `logup_gkr_device_rounds()` = **0 by default**, 1 with `SP1_METAL_GKR_DEVICE_ROUNDS=1`; with both variables set the prover runs device rounds, transcript-equal to host rounds and the CPU on M5 | deviation until the flip (conditions above: P1-M14, T2′ via I6); replaces I2b's "device rounds: 0, request faults 0x100" row |
+| Device round without a device challenge | not checked (null dereference) | `FAULT_TRAP` (0x2), request fails | none |
+| Counter reset | plain store at the end | `atomicExch`, right after the last threadgroup's acquire fence (before the trap / SIMD checks) | none (same effect) |
+| Host and device rounds of a fix-and-sum kernel | one kernel, run-time branch on `finalize.counter` | two library functions per getter (`<name>`, `<name>_device_round`); `cuda_launch_kernel` picks by the counter | none (same getters and arguments; avoids a 5–10 % host-round cost of the compiled-in finalize on Metal) |
+
+### I3a (`notes/I3a.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| `zerocheck_pad_adj_coop` dynamic threadgroup memory over 32 KiB | launched (fails at launch above the device's shared-memory limit) | the tier falls back to the tiered `zerocheck_pad_adj_*` kernel (bit-identical result) | PAR4 (with the cooperative interpreter) |
+| `zerocheck_pad_adj_*` register operand above the tier | out-of-bounds private-array access | `FAULT_INDEX`, nothing written, the request fails naming the kernel | none |
+| `zerocheck_gkr_{,corner_}sweep` with a block other than 256; `pad_adj_coop` with a block other than 32 | wrong rows or wrong reduction (assumed shape) | `FAULT_SHAPE`, nothing written | none |
+| `pad_adj_coop` unknown opcode | `__trap()` aborts the kernel | `FAULT_TRAP`, the walk finishes with a zero value, the request fails | none |
+| `pad_adj_coop` on SYCL (two 16-wide sub-groups) | SYCL block reduce in the slots' memory | CUDA/HIP form: one 32-lane SIMD-group sum | none |
+| `zerocheck_layout_*` FFI layout probes (test-only) | static C arrays of `sizeof`/`offsetof` | measured once on the GPU by `zerocheck_layout_probe` (replaces the T3 row "exported, panic not ported") | closed |
+| Remaining unported live getters | — | 108 (from 128) | I-items, PAR13 |
+
+### I3b (`notes/I3b.md`, merged at W2)
+
+I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zerocheck bivariate G default"; §2 row "`SP1_GPU_ZEROCHECK_BIV_G=2/4/12`"), and also kept here as I3b wrote them.
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Zerocheck interpreter `zerocheck_fused_sequential_{kb,ext}_{32,64,128}`, `_bivariate_kb_{32,64,128}` | ported | ported (closes their "Unported" rows) | closed |
+| §1 row "Zerocheck bivariate G default (`SP1_GPU_ZEROCHECK_BIV_G`)": change Metal to "1 (generic tiered); other values ignored with a warning", item "PAR4 (vec kernels); vec4 measurement I3d/W6" | 4 (vec4) | 1 | PAR4 |
+| §2 row "`SP1_GPU_ZEROCHECK_BIV_G=2/4/12` still honoured on Metal" (H3 review) | — | **closed by I3b**: filtered to 1 on Metal | closed |
+| Interpreter register operand above the tier | out-of-bounds private-array access | masked to the tier, `FAULT_INDEX`, the request fails naming the kernel | none |
+| Interpreter unknown opcode | `__trap()` aborts the kernel | `FAULT_TRAP`, value zero, the walk finishes (barriers), the request fails | none |
+| Interpreter with a 2-D/3-D block | assumed 1-D | `FAULT_SHAPE`, nothing written | none |
+| Bivariate interpreter accumulation order | 12 private accumulators, reduced after the row loop | node loop outside, one accumulator reduced per node (same partials); about 5% slower than CUDA's order in a review measurement, kept for R17 | I3d/W6 |
+| First zerocheck after a machine-bytecode upload | (not measured on CUDA) | one-time ~14 ms (122 chips) / ~65 ms (5,000 chips) extra, steady state pay-per-use; `test_zerocheck_real_traces` fails its 1.5x assertion | H1e / I3d (hand-off) |
+| Remaining unported live getters | — | 66 on this branch after the I1/I2b merge (81 before it) | I-items, PAR13 |
+
+### I3d (`notes/I3d.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Zerocheck per-chip AOT specialisation (I3d) | not present (CUDA interprets bytecode) | **not adopted: NO-GO by measurement** (0.77× zkop, 0.91× fib; cold PSO 114–118 s without archive). The interpreter (I3b) stays the only path | none (O3 may revisit) |
+
+### I4a (`notes/I4a.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Block reductions of the jagged / hadamard sumcheck kernels | `partialBlockReduce` (`cg::reduce` + shared tree), no sync between back-to-back calls in `jaggedTwoRoundSumAsPoly` | SIMD xor butterfly + the same tree, a barrier after each reduction; same field values | none |
+| Struct arguments with scalars after pointers (`JaggedMle<JaggedSumcheckData>`) under `SP1_METAL_DEBUG` | n/a | `bytes:<size>:<align>:ptrs<k>` / `ArgKind::BytesPtrPrefix`: only the first k words are checked as pointers | none (closes the "finer annotation" note of the §2 row "`bytes:…:ptrs` debug check") |
+| Jagged-sumcheck stage transcript check | CUDA CI checks the proof verifies | stage-level CPU-vs-Metal transcript test (`jagged_sumcheck/tests/metal_jagged_sumcheck.rs`); whole-shard T2′ once the earlier stages are ported | I6 (whole-shard T2′) |
+| Remaining unported live getters | — | 117 on this branch (128 at the W1b gate, less the 11 here); other W2 items change it in parallel | K/X/I items, PAR13 |
+
+### I4b (`notes/I4b.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Fold-metadata scan (`jagged_fold_metadata_kernel`) | ticketed decoupled look-back, one launch | the same ticketed kernel by default on chips with P1-M14 results (M5); elsewhere a three-pass fallback (`jagged_fold_metadata_mp_*`); `SP1_METAL_LOOKBACK=auto\|ticketed\|multipass`; same output words | P1-M14 (owner runs on M1–M4 decide the default there) |
+| `scan_values` / `block_counter` / `flags` after the fold-metadata launch | counter = tiles, flags set, scan = inclusive tile prefix | ticketed: the same; multi-pass: scan the same, counter and flags untouched (no caller reads them) | none |
+| Round-finalize challengers of the jagged eval (`interpolateAndObserve_*`, `bp_cached_interpolate_*`) | three `observe_ext` and one `sample_ext` call sites | one `observe_exts_sample_ext(c0, c1, c2)` call (X5's one-site rule; E-W1b-7's MultiField32 instantiation); same transcript | none |
+| `bp_cached_interpolate` duplex on SYCL-style one-thread staging | not used on CUDA/HIP (warp path) | warp path, as CUDA | none |
+| Jagged-eval stage transcript check | CUDA CI checks the proof verifies | stage-level CPU-vs-Metal transcript test for both challengers and all three device paths (`jagged_assist/tests/metal_jagged_assist.rs`); whole-shard T2′ once earlier stages are ported | I6 |
+| Empty rho points in `branching_program_kernel` (round-by-round path) | the empty buffer's dangling address (never read) | null (fix round 1; the `SP1_METAL_DEBUG` pointer check accepts null, refuses the dangling address) | none |
+| Fold-metadata multi-pass scan of the tile sums | n/a (CUDA has the ticketed kernel only); PLAN 4.9 says "recursive above 1,024 tiles" | one threadgroup scans the tile sums 512 at a time with a carry (no recursion; tested to 8192 tiles); about 54 us per fold at 2048 tiles, serial cost beyond that unmeasured | P1-M14 / owner |
+| Fold-metadata default mode cost | ticketed | ticketed on M5 is faster below ~16 tiles, slower above (0.46 us per tile; crossover recorded in the note) | owner (threshold or default) |
+| Remaining unported live getters | — | 55 on this branch after the fix-round-1 merge (99 at its branch point); other W2 items change it in parallel | K/X/I items, PAR13 |
+
+### I5 (`notes/I5.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Basefold getters (4): batch, batch_flattened, transpose_even_odd, flatten_to_base | `basefold.cu` templates | ported (`basefold.metal`), same outputs | none (ported) |
+| PCS stage oracle (`basefold/tests/metal_basefold_pcs.rs`) | none (CUDA CI checks that proofs verify) | Metal vs CPU basefold opening, field-by-field equal in deterministic-grind mode, macOS only | none (test tooling) |
+| `DevicePoint::partial_lagrange`, dimension 0 | passes the empty buffer's address (never read) | null pointer (never read), so `SP1_METAL_DEBUG` accepts it | none (same results) |
+| Basefold `SP1_METAL_PROFILE` stages | none | `basefold_batch`, `basefold_commit_phase`, `basefold_query` | none (Metal profiling only) |
+| Remaining unported live getters | — | 51 (from 55) | K/X/I items, PAR13 |
+
+### I6 (`notes/I6.md`, merged at W2)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Pinned trace buffer bounds (host traces written with `from_raw_parts_mut`) | unchecked | asserted before writing, macOS only; high-water mark recorded (E-W1b-10) | none (a stricter check; same traces) |
+| Shard phase record (`metal_phases`) and profile stages `tracegen`, `commit`, `logup_gkr`, `zerocheck`, `evaluation_claims`, `jagged_sumcheck`, `jagged_eval`, `basefold`, `after_shard` | `sp1_gpu_vram` tracing phase peaks only | also wall time, allocator GPU-resident peak per phase, profile stage names (macOS only) | none (Metal profiling) |
+| `try_core_prover_and_verifier` | — (the panicking `core_prover_and_verifier` only) | budget refusal as an error, used by T2′; same function on every backend | none |
+| Core shard proof on Metal | CUDA shard prover | byte-equal to the CPU prover in deterministic-grind mode (fib, zkop shard 0), verifies in first-wins mode | W2→W3 gate (this item) |
 
 ## 2. Rows from the W1 reviews
 
@@ -299,8 +427,8 @@ now.
 | Full-warp `__shfl_{down,up,xor}_sync` with delta or mask ≥ 32 | only bits [4:0] are used | passed to MSL unmasked; the result is unspecified. The segmented forms clamp with `min(delta, 31)`. No call site passes 32 or more. | F3 follow-up (mask with `& 31`) | F3 review |
 | Device `printf` arguments | evaluated | not evaluated (`#define printf(...) ((void)0)`), so side effects in the arguments are lost | approved exception (PLAN 4.11); `TRANSLATION.md` should say this | F3 review |
 | Fault-word timing | `assert` aborts | the fault is raised at the check (F3), whereas PLAN 4.11 says "OR once per thread at kernel end". The outcome is the same and the change is safer. | none; recorded as erratum E-W1-11 | F3 review |
-| `SP1_GPU_ZEROCHECK_BIV_G=2/4/12` | selects the vec2/vec4/vec12 bivariate kernels | still honoured on Metal and selects kernels that are not ported. The launch or PSO check fails loudly. (`SP1_GPU_ZEROCHECK_UNIFORM`, by contrast, is ignored on Metal.) | I3b / PAR4: filter to ported values on Metal | H3 review |
-| Cooperative pad-adjustment kernel (`zerocheck_pad_adj_coop_kernel`) | launched by default | also launched by default on Metal, unless `SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY` is set. Its threadgroup memory is `max(coop_n_phys)*4` bytes and is not checked against 32 KiB on the host. The H3 note says the coop getters are never called on Metal, which is wrong for this kernel. | I3b (port it, or force legacy on Metal and add a PARITY row) | H3 review |
+| `SP1_GPU_ZEROCHECK_BIV_G=2/4/12` | selects the vec2/vec4/vec12 bivariate kernels | still honoured on Metal and selects kernels that are not ported. The launch or PSO check fails loudly. (`SP1_GPU_ZEROCHECK_UNIFORM`, by contrast, is ignored on Metal.) | I3b / PAR4: filter to ported values on Metal | H3 review ; **W2 gate: closed by I3b (filtered to 1 on Metal)** |
+| Cooperative pad-adjustment kernel (`zerocheck_pad_adj_coop_kernel`) | launched by default | also launched by default on Metal, unless `SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY` is set. Its threadgroup memory is `max(coop_n_phys)*4` bytes and is not checked against 32 KiB on the host. The H3 note says the coop getters are never called on Metal, which is wrong for this kernel. | I3b (port it, or force legacy on Metal and add a PARITY row) | H3 review ; **W2 gate: I3a ported it, with a Metal-only fallback to the tiered kernel above 32 KiB (hard-coded, untested branch; §2 W2 rows)** |
 | gnark-ffi `gpu_r1cs_solver_by_default` (`groth16_bn254.rs:207,644,996`) | true only with CUDA | the non-CUDA arm returns true; harmless, because `r1cs_solver_entry_points()` is `None` on Metal. Outside the H3 scan, which covers `sp1-gpu/crates` only. | W5 (B items) | H3 review |
 | Allocator eviction for requests under 16 MiB | driver pool | the largest cached blocks are evicted first (as HIP; SYCL does not evict below 16 MiB), which can drop far more than the shortfall. Heap mode under the device scope does the same with whole heaps (200 MiB evicted where 16 MiB would do). | W6 (allocator tuning) | H1a, H1e reviews |
 | `cuda_mem_get_info` in heap mode, device scope | driver free bytes | counts cached small blocks as free even while their shared heap holds a live block, so free memory can be over-read | V3 / H1a follow-up | H1e review |
@@ -328,52 +456,43 @@ now.
 | `SP1_METAL_GPU_TRACEGEN` debug assert | n/a | `debug_assert!(METAL_GATED_CHIPS.contains(&name))` in `device_tracegen_allowed` runs before the `BACKEND != "metal"` return, so it is compiled into CUDA/HIP/SYCL debug builds; it cannot fire today | G0 follow-up (move it below the backend check) | G0 review |
 | jagged-tracegen `test_utils` stand-in stdin hook | n/a | gated on `target_os = "macos"` only (the `metal_backend` cfg is not visible there); test-utils only, inactive unless `SP1_GPU_TEST_FIB_STDIN_N` is set | none (test-only) | T3 review |
 
+### Added at the W2 gate (2026-11-24), from the W2 merge reviews
+
+| Feature | CUDA | Metal (merged tree) | Parity item | Found in |
+|---|---|---|---|---|
+| `SP1_METAL_PROFILE` stage attribution | n/a | `profile::set_stage` is process-wide and never scoped. I6's `metal_phases` sets a stage at each of the 8 shard phases, so leakage is now bounded to a phase, but inside a phase the item stages (`logup_gkr_circuit`, `logup_gkr_sumcheck`, `jagged_eval`, `basefold_*`) still absorb the work after them (e.g. the post-GKR chip evaluations count under `logup_gkr_sumcheck`); concurrent shard provers overwrite each other's stage and phase records | W6 profiling item (O1: scoped or per-task stages) | I2a, I2b, I4a, I4b, I5, I6 reviews |
+| `count_and_add_kernel` byte values 256..319 | counted into bins 256..319 and added to `dst` (in bounds of the `[16][320]` histogram) | `FAULT_INDEX`, value not counted; ≥ 320 is CUDA's only out-of-bounds case. `fill_buffer` with `max_log_row_count = 32`: CUDA writes `dst[i] = val` (`1<<31` is `INT_MIN`), Metal `FAULT_SHAPE`. Honest tracegen produces neither. I1's table row "out-of-bounds shared write" overstates CUDA's case | none (stricter); I1 note wording | I1 review |
+| `zerocheck_pad_adj_coop` slot indices | unchecked | unchecked (as CUDA), while the tiered `pad_adj` checks every operand and raises `FAULT_INDEX`; an out-of-range threadgroup access corrupts silently on Metal (PLAN 4.5) | I3a follow-up / PAR4 (add the check) | I3a review |
+| Jagged fold output start index (`jagged_mle.metal` fixLastVariable / fixLastTwo) | `startIndices[c] << 1` in 32 bits, then widened (wraps at ≥ 2^31) | widened to 64 bits, then shifted | none (differs only for start indices ≥ 2^31, which no shard reaches) | I3a review |
+| Cooperative pad-adjustment fallback threshold | n/a | `max_phys * 4 <= 32 * 1024` hard-coded in `zerocheck/src/prover.rs`, not the device's `maxThreadgroupMemoryLength` nor `zerocheck_coop_smem_cap`; the tiered fallback branch is not exercised by any test (8,192 slots at exactly 32 KiB stays on coop) | PAR4 / H3 (take the limit from the device) | I3a review |
+| First zerocheck after a machine-bytecode upload | not measured | about 10–14 ms (122 chips) and 65 ms (5,000 chips) once per upload; the reviewer measured that the cost is the GPU's first read of freshly CPU-written shared buffers and tracks total buffer bytes (1.29 GB), not residency commits; `test_zerocheck_real_traces` fails its 1.5× pay-per-use assertion (2.37× at this gate) | **H1f (new, Errata after Wave 2 E-W2-6)** | I3b review, W2 gate |
+| Device-round GKR kernels (`*_device_round`) in `metal_audit` | n/a | no `@sp1-kernel` annotation, so the static audit's tg / simd32 annotation checks skip them; the runtime takes static tg from the PSO and a unit test asserts 212..=224 B | I2c follow-up (annotate) | I2c review |
+| `println!` → `eprintln!` in X3's encoder bench test (`basefold/src/encoder.rs:290`) | `println!` | `eprintln!` on **every** backend (test-only, ungated) | none (test-only); listed for C1 | I5 review |
+| `basefold/tests/metal_basefold_pcs.rs` gate | n/a | `#![cfg(target_os = "macos")]` only, no `BACKEND == "metal"` guard: compiles under `SP1_GPU_BACKEND=none` and its two default tests would try to prove without a device | I5 follow-up (add the guard) | I5 review |
+| Pinned and device dense trace buffers on Metal (E-W1b-10) | Global chip traced on the device | Global traced on the host into the pinned buffer: zkop shard 0 host traces 97.2 % (132,543,968 of 136,314,880 felts). The device dense buffer (same length, traces padded to 2^21 columns) is **100 % full** on zkop shard 0: a smaller buffer passes the host check and then panics in `generate_jagged_traces` with a slice bound, not the E-W1b-10 message | V3 (size the buffers on Metal) | I6 review |
+| `try_core_prover_and_verifier` (`prover_components/src/builder.rs`) | n/a | not cfg-gated; behaviour-identical on CUDA/HIP/SYCL (the try path never errors there) | none; listed for C1 | I6 note |
+| `metal_phases` phase marks | n/a | each of 9 marks per shard clones the allocator's whole phase history (up to 4,096 entries) under its global lock: 42–86 µs per mark once the history is full (after about 455 shards) | W6 (read only the current phase) | I6 review |
+| `generate_col_index`, `zerocheck_column_tile` | 64-bit `/` and `%` per element | the same (software divide on AGX): `generate_col_index` 1.6–3.1× slower than `fill_buffer` at 2^26; a 32-bit fast path measured −11 % (kb) / −6 % (ext) on `column_tile` | O4 / O3 (32-bit fast path) | I1, I3a reviews |
+| `count_and_add_kernel` block size | 16 threads (needed by the per-thread histograms) | 16 threads kept; 1.7–2.0× slower than 32 or 256 from 2^20 rows (36 µs at zkop's Global height) | O4 | I1 review |
+
 ## 3. Getter status (generated)
 
 `python3 -I sp1-gpu/tools/metal/gen_kernel_table.py --parity` prints one row per getter that is **not
-ported**. At the W1b gate (2026-11-23, `726d0fe9e`) the table has 273 declared getters, 177 live, 65 ported
-(K1, X1, X2, X3, X5 and the Metal-only test getters). The 208 rows below are: 128 live unported getters
-(parity item: the kernel item that ports each one), 3 test-only and 77 unreferenced getters (PAR13). Ported
-getters are no longer listed; their rows are closed by the item tables in §1. The table below is the
+ported**. At the W2 gate (2026-11-24, `92e6b0c70`) the table has 273 declared getters, 177 live, 149 ported.
+The 124 rows below are: 51 live unported getters, 1 test-only and 72 unreferenced getters (PAR13). The
+generator's "kernel item (W1/W2)" label on the live rows is out of date: after W2 they belong to PAR4
+(the 24 `zerocheck_fused_sequential_*` variants), PAR2 (the 4 `sys/src/scan.rs` septic-curve scans and the
+Global tracegen kernels) and PAR1 / PAR3 (recursion and RISC-V tracegen in `sys/src/tracegen.rs`). Ported
+getters are not listed; their rows are closed by the item tables in §1 and §1b. The table below is the
 generator's output, unchanged. Run the generator again to bring it up to date. Do not edit it by hand.
 
 | Getter | Declared in | Usage | Metal status | Parity item |
 |---|---|---|---|---|
-| `batch_koala_bear_base_ext_kernel` | `sys/src/basefold.rs` | live | Unported | kernel item (W1/W2) |
-| `batch_koala_bear_base_ext_kernel_flattened` | `sys/src/basefold.rs` | live | Unported | kernel item (W1/W2) |
-| `bp_cached_interpolate_kernel_duplex` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `bp_cached_interpolate_kernel_multi_field_32` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `bp_cached_precompute_kernel` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `bp_cached_round2_kernel` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `bp_cached_round_kernel` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `branching_program_kernel` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `count_and_add_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `curve_scan_local_kernel` | `sys/src/scan.rs` | live | Unported | kernel item (W1/W2) |
 | `curve_scan_offsets_kernel` | `sys/src/scan.rs` | live | Unported | kernel item (W1/W2) |
-| `fill_buffer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `fixLastVariable_kernel` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `fix_last_two_variables_jagged_felt` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `fix_last_variable_jagged_ext` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `fix_last_variable_jagged_felt` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `fix_last_variable_jagged_info` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
-| `flatten_to_base_koala_bear_base_ext_kernel` | `sys/src/basefold.rs` | live | Unported | kernel item (W1/W2) |
-| `generate_col_index` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `generate_start_indices` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_fix_last_variable_and_sum_as_poly_base_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_fix_last_variable_and_sum_as_poly_ext_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_fold1_grid1` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_fold1_grid2` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_fold2_grid1` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_fold2_grid2` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_sum_as_poly_base_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `hadamard_sum_as_poly_ext_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `hadamard_univariate_poly_eval_koala_bear_base_ext_kernel` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `hadamard_univariate_poly_eval_koala_bear_base_kernel` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `hadamard_univariate_poly_eval_koala_bear_ext_kernel` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
-| `initialize_jagged_info` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
-| `interpolateAndObserve_kernel_duplex` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `interpolateAndObserve_kernel_multi_field_32` | `sys/src/jagged.rs` | live | Unported | kernel item (W1/W2) |
-| `jagged_chip_layouts_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `jagged_constraint_poly_eval_1024_koala_bear_extension_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `jagged_constraint_poly_eval_1024_koala_bear_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `jagged_constraint_poly_eval_128_koala_bear_extension_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
@@ -386,47 +505,22 @@ generator's output, unchanged. Run the generator again to bring it up to date. D
 | `jagged_constraint_poly_eval_512_koala_bear_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `jagged_constraint_poly_eval_64_koala_bear_extension_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `jagged_constraint_poly_eval_64_koala_bear_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
-| `jagged_eval_kernel_chunked_ext` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
-| `jagged_eval_kernel_chunked_felt` | `sys/src/kernels.rs` | test only | Unported | PAR13 |
-| `jagged_fold_metadata_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `jagged_koala_bear_base_ext_sum_as_poly` | `sys/src/jagged.rs` | unreferenced | Unported | PAR13 |
 | `jagged_koala_bear_extension_populate` | `sys/src/jagged.rs` | unreferenced | Unported | PAR13 |
 | `jagged_koala_bear_extension_virtual_fix_last_variable` | `sys/src/jagged.rs` | unreferenced | Unported | PAR13 |
-| `jagged_two_round_fix_and_sum` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `jagged_two_round_sum_as_poly` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_circuit_transition` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_circuit_transition_koala_bear_extension` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_extract_output` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_extract_output_koala_bear` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_first_layer_transition` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_first_layer_transition_koala_bear` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_first_sum_as_poly_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_fix_and_sum_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_fix_and_sum_first_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_fix_and_sum_interactions_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_fix_and_sum_last_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_fix_last_row_last_circuit_layer_kernel_circuit_layer_koala_bear_extension` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
 | `logup_gkr_fix_last_variable_circuit_layer` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `logup_gkr_fix_last_variable_circuit_layer_kernel_koala_bear_extension` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_fix_last_variable_first_layer` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `logup_gkr_fix_last_variable_first_layer_kernel_koala_bear` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_fix_last_variable_interactions_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_fix_last_variable_interactions_layer_kernel_koala_bear_extension` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_fix_last_variable_last_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_populate_last_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_populate_last_circuit_layer_koala_bear` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_sum_as_poly_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_sum_as_poly_first_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `logup_gkr_sum_as_poly_first_layer_kernel_koala_bear` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_sum_as_poly_interactions_layer` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `logup_gkr_sum_as_poly_layer_kernel_circuit_layer_koala_bear_extension` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
 | `logup_gkr_sum_as_poly_layer_kernel_interactions_layer_koala_bear_extension` | `sys/src/logup_gkr.rs` | unreferenced | Unported | PAR13 |
-| `logup_gkr_two_round_fix_and_sum_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_two_round_fix_and_sum_first_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_two_round_sum_circuit_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `logup_gkr_two_round_sum_first_layer` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `mle_fix_last_variable_koala_bear_base_base_constant_padding` | `sys/src/kernels.rs` | test only | Unported | PAR13 |
-| `padded_hadamard_fix_and_sum` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `recursion_base_alu_generate_preprocessed_trace_koala_bear_kernel` | `sys/src/tracegen.rs` | live | Unported | kernel item (W1/W2) |
 | `recursion_base_alu_generate_trace_koala_bear_kernel` | `sys/src/tracegen.rs` | live | Unported | kernel item (W1/W2) |
 | `recursion_convert_generate_preprocessed_trace_koala_bear_kernel` | `sys/src/tracegen.rs` | live | Unported | kernel item (W1/W2) |
@@ -484,28 +578,17 @@ generator's output, unchanged. Run the generator again to bring it up to date. D
 | `round_kernel_8_64_2_3_true` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `scan_kernel_large_bb31_septic_curve` | `sys/src/scan.rs` | live | Unported | kernel item (W1/W2) |
 | `single_block_scan_kernel_large_bb31_septic_curve` | `sys/src/scan.rs` | live | Unported | kernel item (W1/W2) |
-| `sum_to_trace_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `sumcheck_observe_and_sample_cubic_duplex` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `sumcheck_observe_and_sample_cubic_multi_field_32` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `sumcheck_observe_and_sample_quadratic_duplex` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `sumcheck_observe_and_sample_quadratic_multi_field_32` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `sumcheck_observe_and_sample_quartic_duplex` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
 | `sumcheck_observe_and_sample_quartic_multi_field_32` | `sys/src/sumcheck.rs` | unreferenced | Unported | PAR13 |
-| `transition_kernel` | `sys/src/jagged.rs` | test only | Unported | PAR13 |
-| `transpose_even_odd_koala_bear_base_ext_kernel` | `sys/src/basefold.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_aggregate_partials_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_aggregate_partials_strided_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_column_tile_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_column_tile_kb_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fix_geq_state_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fix_last_variable_and_sum_as_poly_base_ext_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `zerocheck_fix_last_variable_and_sum_as_poly_ext_ext_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `zerocheck_fused_sequential_bivariate_kb_1024_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_bivariate_kb_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_bivariate_kb_256_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_bivariate_kb_32_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_bivariate_kb_512_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_bivariate_kb_64_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_bivariate_vec12_kb_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
@@ -517,33 +600,15 @@ generator's output, unchanged. Run the generator again to bring it up to date. D
 | `zerocheck_fused_sequential_coop_wide_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_coop_wide_kb_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_ext_1024_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_ext_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_ext_256_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_ext_32_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_ext_512_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_ext_64_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_kb_1024_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_kb_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_kb_256_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_kb_32_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_kb_512_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_fused_sequential_kb_64_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_uniform_ext_128_v0_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_uniform_ext_128_v16_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_uniform_ext_128_v32_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_uniform_kb_128_v0_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_fused_sequential_uniform_kb_128_v32_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_geq_corrections_bivariate_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_geq_corrections_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_gkr_corner_sweep_kb_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_gkr_sweep_ext_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_gkr_sweep_kb_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_1024_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_128_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_256_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_32_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_512_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_64_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
-| `zerocheck_pad_adj_coop_kernel` | `sys/src/kernels.rs` | live | Unported | kernel item (W1/W2) |
 | `zerocheck_sum_as_poly_base_ext_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |
 | `zerocheck_sum_as_poly_ext_ext_kernel` | `sys/src/kernels.rs` | unreferenced | Unported | PAR13 |

@@ -548,3 +548,142 @@ for). Totals: fib 588 host waits (388 ms), zkop 589 (654 ms); 2,439 launches eac
 | positive control: `refuse` at 16 GiB | fails ("the Metal prover was built under a 16.00 GiB budget") |
 
 memguard: no stop or kill during the item's runs.
+
+## Wave 2 (2026-11-23 to 2026-11-24)
+
+Assembled at the W2→W3 gate. Rows marked **gate** were measured at the gate on `zkminer/metal` at
+`92e6b0c70` (all 12 W2 items merged; logs `scratch/sp1/W2/GATE/`), between 2026-11-24 02:04 and 03:07 UTC
+(2026-11-23 evening local time). Rows marked with an item ID come from that item's note or its reviewer logs
+(`scratch/sp1/W2/<ID>/`). Setup: the M5 Max of §0, release builds, `CARGO_TARGET_DIR=target-merge`, T2′
+fixtures at threshold 2^27 on both paths (the 134M tier), memguard running, every Metal run under exclusive
+`gpu-run` (default 16 GiB budget = the 24 GB tier) and every CPU run under `gpu-run --huge`. One-minute load
+average at the gate runs: 1.8–12.4 (the gate was the main job; other agents' builds were not excluded).
+**Not quiet-machine figures** (PLAN §7 G-PERF): ranges over the runs given.
+
+`prove_shard` is the wall time of `SimpleProver::prove_shard`: main tracegen through the last FRI query,
+setup (vk) excluded. It is the core shard STARK only, not `stark_secs` (no executor, no compress).
+
+### W2.1 Core shard prove time, Metal vs CPU (gate)
+
+| Fixture | CPU prover, 2 runs (race grind) | Metal race grind, run 0 | Metal race, runs 1–9 min / median / max | Speed-up (derived, medians) |
+|---|---|---|---|---|
+| fib (2^20 cycles) | 8.99, 8.89 s; peak RSS 6.63 GiB | 0.37 s | 0.323 / **0.330** / 0.332 s | **27×** |
+| zkop-mix shard 0 | 13.47, 13.33 s; peak RSS 16.61 GiB | 0.68 s | 0.555 / **0.575** / 0.577 s | **23×** |
+
+- Deterministic-grind mode, 20 runs, runs 1–19 (gate): fib 0.322 / 0.325 / 0.333 s, zkop 0.555 / 0.558 /
+  0.577 s; run 0 0.37 / 0.66 s. Setup 0.08 s (run 0), 0.04 s warm.
+- Race mode first diverges from the CPU golden at the first grind (fib event 569, zkop event 529,
+  `GrindWitness`, `logup_gkr`) in all 10 runs, and every proof verifies.
+- CPU references were rerun at the gate on a copy of the fixtures (`scratch/sp1/W2/GATE/fixtures`, so the
+  stored goldens are unchanged); they agree with W1.14 (9.02–9.04 s, 13.50 s).
+- **Derived projection, not measured:** zkop-mix at this tier has 22 core shards (§0.1). At 0.575 s per
+  shard the Metal core STARK would be about 12.7 s serialized, against 306 s summed on the CPU. The CPU
+  compress work in §0.1 (normalize 128 s + reduce 43 s summed) is then the dominant cost until V4.
+
+### W2.2 Per-stage time, host waits, readbacks and memory per shard (gate)
+
+Phase wall times from `metal_phases` (I6), det mode, 20 runs, min / median / max over runs 1–19 in ms. The
+"run 0 GPU-resident" column is the allocator's cumulative GPU-resident peak (live + cached + pinned +
+registered; the binding G-MEM metric) at the end of each phase of the first run, so its growth per phase
+shows which phase took memory first. From run 1 on every phase reports the shard peak (the cached pool),
+so per-phase working sets after run 0 are not available. Host waits and readbacks come from one
+`SP1_METAL_PROFILE=1` det run per fixture. The wait time includes the GPU work waited for. The counter
+omits the waits E-W1b-6 lists (stream destroy, back-pressure, settle).
+
+| Phase (profile stages) | fib ms | zkop ms | fib waits (ms) / readbacks | zkop waits (ms) / readbacks | zkop run 0 GPU-resident |
+|---|---|---|---|---|---|
+| tracegen | 17.5 / 19.1 / 20.3 | 23.2 / 25.2 / 26.9 | 1 (0.9) / 1 | 1 (0.6) / 1 | 2.43 GiB |
+| commit | 67.7 / 67.8 / 68.2 | 160.4 / 160.5 / 160.7 | 1 (79.9) / 1 | 1 (192.8) / 1 | 4.43 GiB |
+| logup_gkr (`logup_gkr`, `_circuit`, `_sumcheck`) | 112.3 / 112.9 / 113.4 | 163.8 / 164.5 / 165.0 | 449 (111.3) / 449 | 449 (189.9) / 449 | 6.54 GiB |
+| zerocheck | 29.5 / 30.4 / 31.6 | 58.0 / 58.6 / 59.0 | 23 (32.5) / 25 | 23 (58.3) / 25 | 6.56 GiB |
+| evaluation_claims | 0.20 / 0.21 / 0.21 | 0.20 / 0.21 / 0.22 | 1 (0.2) / 1 | 1 (0.2) / 1 | 6.56 GiB |
+| jagged_sumcheck | 11.4 / 11.6 / 11.8 | 27.3 / 27.5 / 27.7 | 15 (15.2) / 16 | 16 (32.5) / 17 | 6.83 GiB |
+| jagged_eval | 4.67 / 4.72 / 4.74 | 4.93 / 4.98 / 4.99 | 1 (4.1) / 3 | 1 (4.3) / 3 | 6.83 GiB |
+| basefold (`_batch`, `_commit_phase`, `_query`) | 73.2 / 73.7 / 74.0 | 105.5 / 105.8 / 106.3 | 95 (72.8) / 95 | 95 (105.3) / 95 | 6.86 GiB |
+| **shard** | **prove 0.325 s** | **prove 0.558 s** | **588 (390.7) / 592** | **589 (657.1) / 593** | **7,367,380,992 B (6.86 GiB)** |
+
+- fib shard peak GPU-resident: 3,666,702,336 B (3.41 GiB). Run 0 per phase: 2.08, 2.71, 2.97, 3.13, 3.13,
+  3.38, 3.38 and 3.41 GiB.
+- Launches per shard: 2,439 (both fixtures); 0 full flushes; 1 host callback; 96 pageable staged uploads
+  (452,496 B fib, 538,260 B zkop); 0 faults. Prover build and setup (stage ""): 1 wait, 73 ms.
+- Of the 444 LogUp-GKR host rounds, 1 readback each (I2b's measured 1 per round).
+- **Per-stage GPU-only time is not measurable yet.** There is no per-kernel GPU timer on the shard path
+  (O1's `SP1_GPU_KERNEL_PROFILE`). The phase wall time bounds it from above, and the wait ms are GPU time
+  plus round trips. Kernel-level GPU figures for each stage are in W2.6.
+- **`phys_footprint` per shard** (test process; it also holds the CPU record and golden; gate det runs):
+  fib 4.24 GiB after run 0, 4.45 after run 1, 5.27 after run 5, plateau 5.88–5.91 GiB from run 9; zkop
+  8.43, 8.97, 11.16, plateau 12.80–12.82 GiB from run 9. GPU-resident and "budget − free" (2.60 GiB) stay
+  flat, so the growth is host memory (I6: not caused by the phase marks; cause not established).
+  `phys_footprint` **per phase is not recorded** (I6 records it once per run; E-W2-9). Peak RSS of the
+  20-run processes: 2.65 GiB (fib), 6.75 GiB (zkop).
+- `sp1-gpu-cudart` live-device peaks per phase (run 0, zkop, I6): commit 3,410 MiB, logup 3,068 MiB,
+  basefold 3,158 MiB.
+- Pinned trace buffer (E-W1b-10, gate): host traces 40,838,480 of 136,314,880 felts (30.0 %) for fib and
+  132,543,968 (97.2 %) for zkop. The device dense buffer is 100 % full on zkop (I6 review; E-W2-8).
+
+### W2.3 LogUp-GKR device rounds, opt-in (gate)
+
+`SP1_METAL_GKR_DEVICE_ROUNDS=1 SP1_GPU_GKR_DEVICE_ROUNDS=1`, det mode, 10 runs per fixture. Every run was
+accepted with proof bytes equal to the CPU golden. Not the default (I2c; the flip waits on P1-M14).
+
+| | fib | zkop shard 0 |
+|---|---|---|
+| prove_shard, runs 1–9, min / median / max | 0.284 / 0.291 / 0.293 s (host rounds 0.325 s) | 0.517 / 0.536 / 0.538 s (host rounds 0.558 s) |
+| logup_gkr phase median | 72.6 ms (host rounds 112.9) | 124.8 ms (host rounds 164.5) |
+| host waits per shard (profile run) | 206, 351.5 ms (host rounds 588) | 207, 622.3 ms (host rounds 589) |
+| `logup_gkr_sumcheck` waits | 62, 59.3 ms (host rounds 444, 97.1 ms) | 62, 98.0 ms (host rounds 444, 135.7 ms) |
+
+Derived: device rounds save 34 ms (−10 %) on fib and 22 ms (−4 %) on zkop per shard. They remove 382 of
+588 host waits.
+
+### W2.4 G-BUD and G-VAL (gate)
+
+- `T2P_BUDGET=17179869184` (16 GiB, the 24 GB tier), det, 3 runs: fib and zkop 3/3 accepted, byte-equal.
+  phys_footprint after run 1: 4.42 / 8.89 GiB.
+- `t2p.sh refuse` (11,489,037,516 B, 10.7 GiB): refused with the budget error ("10.69 GiB … below … 14.00
+  GiB"), no panic; allocator free 9,341,095,116 B before and after.
+- G-VAL (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`, det, 1 run): fib prove 2.139 s,
+  zkop 2.722 s, both accepted and byte-equal, no validation message, fault word or pointer report.
+
+### W2.5 I3d: per-chip AOT zerocheck specialisation, NO-GO (I3d)
+
+GO needed ≥ 1.5× on zerocheck time **and** cold PSO ≤ 30 s with archives. Interleaving and load averages
+are less documented than the note says (I3d review). The verdict does not depend on it.
+
+| Quantity | Measured |
+|---|---|
+| zkop shard 0 zerocheck, interpreter (I3b), warm median | 59.5 ms; with interpreter launches skipped 15.7 ms (interpreter 74 %; ceiling 3.8×) |
+| fib zerocheck, interpreter | 31.4 ms; skipped 9.4 ms (70 %; ceiling 3.3×) |
+| One-kernel specialisation (all chips) | zkop 77.1 ms (**0.77×**), fib 34.0 ms (0.91×); bivariate pass 31.7 vs 25.0 ms; extension rounds about 1.8× slower |
+| Per-chip kernels | zkop 122.8 ms (0.48×); bivariate-only per-chip 70–90 ms (≤ 0.85×); synced per chip: bivariate 36.8 → 34.5 ms (1.07×, best chip Global 1.82×), extension 131.8 → 162.6 ms (0.81×) |
+| Hot-chip ceiling (derived; corrected by the reviewers) | top 7 chips are 47 % of interpreter time, so free kernels for them give at most 1/(1 − 0.74 × 0.47) ≈ **1.53×**, not the note's "about 1.3×". The measured per-chip ext kernels are slower than the interpreter even for the hot chips (ShiftRight 0.57×, ShiftLeft 0.60×, Global 0.79×) |
+| Cold PSO without archive | 117.5 s (zkop, 2 kernels), 113.8 s (fib), 50.7 s (per-chip, 68 kernels) |
+| With an offline archive | PSO 1.3 ms + library/archive load 19.7 ms; archive build 118.8–150.8 s (20.4 MB), per-chip 36.1 s (21.6 MB) |
+| Max RSS | 2.00 GB (interpreter) vs 2.10 GB (specialised) |
+
+### W2.6 Stage and kernel figures from the items (item runs, loaded machine)
+
+| Stage | Figure | Source |
+|---|---|---|
+| Commit (I1) | T2′ commit stage (setup + main tracegen + commit): 3 host waits, 153 launches, 41 blits of 196 MB (fib); KB16 commit 64 × 2^22 55.2–55.4 ms warm; BN254 64 × 2^20 302–320 ms; `generate_col_index` 2^26 1.18–2.31 ms (154 GB/s) vs `fill_buffer` 0.73 ms (368 GB/s); `count_and_add` 2^22 0.50 ms (0.25 ms at block 256) | I1 note, I1 review-perf |
+| LogUp-GKR circuit (I2a) | 5,633,450-entry first layer: first_layer_transition 2.10–2.33 ms (363–400 GB/s), circuit_transition 2.8 M entries 1.43–1.62 ms, sum_as_poly_first_layer 1.35–1.40 ms, fix_and_sum_first_layer 2.35–2.48 ms; populate 2^20 × 48 interactions 6.60–17.0 ms; blit ceiling 364.8 GB/s | I2a review-perf |
+| LogUp-GKR rounds (I2b, I2c) | warm wait per host round 226–306 µs (one run; the reviewer saw up to 507 µs wall under load); device-round tail 0.04–0.10 ms per round; GPU idle gaps slow the next launch (2.14 ms after 1 ms idle vs 9.43 ms after 100 ms) | I2b, I2c notes and reviews |
+| Zerocheck aux (I3a) | gkr_sweep_kb 100 cols × 2^21 7.21 ms; corner_sweep 2.48 ms (338 GB/s); fix_last_variable_jagged_felt 2^26 pairs 5.65–5.84 ms; jagged_eval_chunked 2^26 4.36 ms; column_tile kb 64 × 2^20 8.93 ms (7.92 ms with a 32-bit index path) | I3a review-perf |
+| Zerocheck interpreter (I3b) | kernel-only medians, 32 registers used: kb 2.55–2.60 ms, ext 5.62–5.65 ms, bivariate 6.03–6.09 ms at every tier; full tier-128 registers: kb 2.74–2.77, ext 6.29–6.31, bivariate 6.90–6.92 ms; first zerocheck after a bytecode upload 32.0–32.8 ms (122 chips) vs 83.2–84.5 ms (5,000 chips), warm 18.1–18.3 ms for both | I3b note |
+| Jagged sumcheck (I4a) | 2^27 + 2^21 elements, lsh 21: 77.4 ms cold, **27.8–28.1 ms warm**; 2^26 pairs two_round_sum 5.48 ms, fix_and_sum 8.54 ms (warm kernels) | I4a note, review-perf |
+| Jagged eval (I4b) | 1160 columns, 58 rounds: 7.61–7.87 ms, 120 launches, 1 host wait; fold metadata ticketed vs multi-pass crossover about 16 tiles (2048 tiles: 945.6 vs 53.7 µs) | I4b note (BASELINES "W2 I4b") |
+| Basefold (I5) | PCS opening stand-in (2^21 stacking) 58.1 / 58.6 / 69.0 ms over 20 runs; FRI commit rounds 0–3 take about 34 of the ~46 ms of commit-phase waits (round 0, codeword 2^23: 13.6–13.7 ms); `basefold_batch` wait is mostly the re-encode of the dropped main codeword (fib 15.6 ms, zkop 48.1–50.3 ms) | I5 note, review-perf |
+
+### W2.7 Gate test status (gate)
+
+- `cargo test --release -p sp1-gpu-sys` under `gpu-run --light`: **336 passed, 1 failed, 47 ignored** (33
+  binaries). The one failure is `free_live_blocks` (1 GiB allocation over the 2 GiB light budget). It
+  passes under exclusive `gpu-run` (W1b gate: 242 passed).
+- `T3-status.md` rewritten from a full run at `92e6b0c70`: 580 rows, **485 pass, 1 fail, 22 unported, 72
+  ignored** (W1b: 442 rows, 339 pass, 62 unported). The fail is `test_zerocheck_real_traces` (2.37×
+  pay-per-use assertion; E-W2-6). The 22 unported tests are PAR1/PAR2/PAR3 tracegen.
+- `run_stress.sh`, 30 reps, all 6 settings, families control, smoke, fields, zerocheck, zerocheck_seq and
+  x1: every case 0/30 differs from rep 0 and from the CPU. `control race` is 29/30 at every setting, as
+  required. The R17 reproducer is present at O2 and auto-O2 (informational).
+- Kernel table: 273 declared, 177 live, **149 ported, 51 live unported**; strict ABI 333/333; H3 scan 67
+  sites, 67 armed.
