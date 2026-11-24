@@ -220,6 +220,37 @@ pub fn metal_tier(budget: u64) -> Result<MetalTier, MetalSizingError> {
         .ok_or(MetalSizingError { budget, min_budget: METAL_MIN_BUDGET })
 }
 
+/// The executor's row padding beyond its own estimate, bounded for every core shard (E-W2-8, V3).
+///
+/// The executor cuts a core shard when its estimate of the trace area (preprocessed plus main
+/// felts, from `rv64im_costs.json`, whose cost of a chip is its preprocessed plus main width)
+/// reaches the element threshold. The estimate counts the rows the events need, plus
+/// `MAXIMUM_PADDING_AREA` and `MAXIMUM_CYCLE_AREA` (2^18 each), and the threshold it compares with
+/// is lowered by `HALT_AREA` (2^18) for the halt. The traces themselves pad each chip's rows to a
+/// multiple of 32 (at least 16): up to 31 rows of every chip, which for all 122 core chips is
+/// 31 x 55,706 = 1,726,886 felts (`the_core_trace_margin_covers_the_row_padding_of_every_chip`).
+/// That is above the 2^18 the estimate allows for it, so a shard's traces can exceed the
+/// threshold by up to about 1.5 M felts. One stacking unit (2^21) covers it.
+pub const METAL_CORE_TRACE_MARGIN: usize = 1 << 21;
+
+/// Felts of one core trace buffer on Metal (the pinned host buffer and the device dense buffer
+/// have this length; the column index has half): room for the worst core shard the executor cuts
+/// at `element_threshold` (E-W2-8, V3).
+///
+/// The dense buffer holds the preprocessed traces padded to a multiple of the stacking unit
+/// (`1 << log_stacking_height`, 2^21 for the core machine), then the main traces padded the same
+/// way. Each padding adds less than one unit, so the padded total is a multiple of the unit below
+/// `traces + 2 units`, where `traces <= element_threshold + METAL_CORE_TRACE_MARGIN`. Hence
+/// `round_up(element_threshold) + unit + METAL_CORE_TRACE_MARGIN` (with the margin itself at most
+/// one unit) always fits. CUDA's `element_threshold + unit` fits only when the threshold is a
+/// multiple of the unit and the row padding stays within the executor's 2^18: at 2^27 zkop shard
+/// 0 filled the device buffer to 100.0 % (E-W2-8), and a `SP1_GPU_ELEMENT_THRESHOLD` that is not a
+/// multiple of 2^21 can overrun it by up to one unit.
+pub fn metal_core_trace_buffer_len(element_threshold: u64, log_stacking_height: u32) -> usize {
+    let unit = 1usize << log_stacking_height;
+    (element_threshold as usize).next_multiple_of(unit) + unit + METAL_CORE_TRACE_MARGIN
+}
+
 /// Elements of one trace buffer of each prover, as `builder.rs` allocates them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceBufferSizes {
@@ -308,13 +339,50 @@ mod tests {
     }
 
     #[test]
+    fn the_core_trace_margin_covers_the_row_padding_of_every_chip() {
+        // The cost of each core chip (preprocessed plus main width), as the executor reads it.
+        let costs = sp1_core_executor::rv64im_costs();
+        let widths: usize = costs.values().sum();
+        assert!(costs.len() >= 100, "{} chips", costs.len());
+        // Up to 31 padding rows per chip (rows go to a multiple of 32, at least 16).
+        let padding = 31 * widths;
+        assert!(padding <= METAL_CORE_TRACE_MARGIN, "{padding} > {METAL_CORE_TRACE_MARGIN}");
+        // The margin is one stacking unit at most, as `metal_core_trace_buffer_len` assumes.
+        assert!(METAL_CORE_TRACE_MARGIN <= 1 << 21);
+    }
+
+    #[test]
+    fn core_trace_buffers_hold_the_worst_padded_shard() {
+        let unit = 1usize << 21;
+        for threshold in [1u64 << 27, 1 << 28, 285_212_672, 100_000_000, (1 << 27) + 1] {
+            let len = metal_core_trace_buffer_len(threshold, 21);
+            assert_eq!(len % unit, 0, "{threshold}");
+            // Every split of the worst trace area into preprocessed and main traces, each padded
+            // to the unit, fits.
+            let traces = threshold as usize + METAL_CORE_TRACE_MARGIN;
+            for prep in [0, 1, unit - 1, unit, unit + 1, 3 * unit + 5, traces / 2, traces] {
+                let main = traces - prep;
+                let padded = prep.next_multiple_of(unit) + main.next_multiple_of(unit);
+                assert!(padded <= len, "{threshold}: prep {prep}: {padded} > {len}");
+            }
+        }
+        // This Mac's tier: 2^28 + 2^22 (CUDA's rule: 2^28 + 2^21).
+        assert_eq!(metal_core_trace_buffer_len(1 << 28, 21), 272_629_760);
+        assert_eq!(metal_core_trace_buffer_len(1 << 27, 21), 138_412_032);
+        // An override that is not a multiple of 2^21 is rounded up first.
+        assert_eq!(metal_core_trace_buffer_len(100_000_000, 21), 48 * unit + 2 * unit);
+    }
+
+    #[test]
     fn startup_trace_buffers_stay_under_4_gib() {
         // CUDA's choice on this Mac (33 "GB"): 4 eager buffers in every prover.
         let cuda = startup_trace_buffer_bytes(SIZES, 4, false);
         assert_eq!(cuda, 10_526_381_376);
         for tier in METAL_TIERS {
-            let sizes =
-                TraceBufferSizes { core: tier.element_threshold as usize + (1 << 21), ..SIZES };
+            let sizes = TraceBufferSizes {
+                core: metal_core_trace_buffer_len(tier.element_threshold, 21),
+                ..SIZES
+            };
             let bytes = startup_trace_buffer_bytes(
                 sizes,
                 tier.trace_buffers,
@@ -322,8 +390,9 @@ mod tests {
             );
             assert!(bytes <= 4 * GIB, "{}: {bytes}", tier.name);
         }
-        // The tier of this Mac: 2 x (2^28 + 2^21) + 2 x 2^27 elements.
-        let mid = TraceBufferSizes { core: (1 << 28) + (1 << 21), ..SIZES };
-        assert_eq!(startup_trace_buffer_bytes(mid, 2, true), 3_238_002_688);
+        // The tier of this Mac: 2 x (2^28 + 2^22) + 2 x 2^27 elements (V3: 2^21 more per core
+        // buffer than CUDA's rule, which gave 3,238,002,688 bytes).
+        let mid = TraceBufferSizes { core: metal_core_trace_buffer_len(1 << 28, 21), ..SIZES };
+        assert_eq!(startup_trace_buffer_bytes(mid, 2, true), 3_254_779_904);
     }
 }
