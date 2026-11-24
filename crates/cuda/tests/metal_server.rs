@@ -94,10 +94,15 @@ fn socket_exists(path: &Path) -> bool {
 }
 
 /// S1/S2/S3 and the protocol: the default name on a Mac, the version check, a core proof of
-/// `SP1_V0_GUEST` (default `fibonacci-sp1-guest`) with input `SP1_V0_INPUT` (default 208,000: one
-/// shard, the T2′ fixture) through
-/// Setup / ProveWithMode / Destroy, verified by the CPU verifier. Proves `SP1_V0_REPEAT` times
-/// (default 2) on one server, so the second proof reuses its prover and caches.
+/// `SP1_V0_GUEST` (default `fibonacci-sp1-guest`) with input `SP1_V0_INPUT` (default 208,000,
+/// the T2′ fib input; the core proof has 2 shards) through Setup / ProveWithMode / Destroy,
+/// verified by the CPU verifier. Proves `SP1_V0_REPEAT` times (default 2) on one server, so the
+/// later proofs reuse its prover and caches.
+///
+/// Both key handles are held until every proof is done. The server keys its proving keys by ELF
+/// hash and a dropped handle sends `Destroy` asynchronously, so dropping a key and calling Setup
+/// on the same ELF again can lose the new key to the late `Destroy` ("Missing proving key").
+/// That is upstream protocol behaviour, not changed here (V0 hand-off to ZS1/V3).
 #[test]
 #[ignore = "needs the Metal sp1-gpu-server (SP1_V0_SERVER) and the GPU"]
 fn metal_server_proves_core_and_the_proof_verifies() {

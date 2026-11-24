@@ -196,6 +196,7 @@ impl Server {
                     );
                 };
                 let context = SP1Context::builder().proof_nonce(proof_nonce).build();
+                #[cfg(target_os = "macos")]
                 let start = std::time::Instant::now();
                 let result = prover.prove_with_mode(&cached.elf, stdin, context, mode).await;
                 // Metal arm (docs/metal-port/PLAN.md H3, V0): one G-MEM line per proof.
@@ -203,8 +204,6 @@ impl Server {
                 if sp1_gpu_cudart::sys::BACKEND == "metal" {
                     log_metal_memory(&format!("{mode:?}"), start.elapsed().as_secs_f64());
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = start;
                 match result {
                     Ok(proof) => Response::Proof { proof },
                     Err(e) => Response::ProverError(e.to_string()),
@@ -216,7 +215,9 @@ impl Server {
 
 /// Metal (docs/metal-port/PLAN.md V0, section 7 G-MEM): after each proof, the Metal allocator's
 /// GPU-resident bytes (now and the process's peak) and the server's `phys_footprint` (now and its
-/// lifetime maximum), on stderr as one `metal-mem` line. Other macOS builds print nothing.
+/// lifetime maximum), and the process's trace buffer high-water marks (E-W2-1, E-W2-8, E-W2-11:
+/// the pinned host buffer's host traces and staged inputs, and the device dense buffer, each as
+/// used / length felts), on stderr as one `metal-mem` line. Other macOS builds print nothing.
 #[cfg(target_os = "macos")]
 fn log_metal_memory(mode: &str, secs: f64) {
     let Some((resident, peak_resident)) = sp1_gpu_cudart::sys::metal_alloc_resident_bytes() else {
@@ -224,13 +225,22 @@ fn log_metal_memory(mode: &str, secs: f64) {
     };
     let (footprint, max_footprint) = phys_footprint();
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let tb = sp1_gpu_jagged_tracegen::pinned_trace_buffer_high_water();
+    let fill = |(used, len): (usize, usize)| {
+        let pct = if len == 0 { 0.0 } else { 100.0 * used as f64 / len as f64 };
+        format!("{used}/{len} ({pct:.1} %)")
+    };
     eprintln!(
         "metal-mem: proof {mode} {secs:.3} s; GPU-resident {:.2} GiB (peak {:.2} GiB); \
-         phys_footprint {:.2} GiB (lifetime max {:.2} GiB)",
+         phys_footprint {:.2} GiB (lifetime max {:.2} GiB); trace buffer high water: \
+         host traces {}, staged {}, device dense {}",
         gib(resident),
         gib(peak_resident),
         gib(footprint),
-        gib(max_footprint)
+        gib(max_footprint),
+        fill(tb.host_traces),
+        fill(tb.staged),
+        fill(tb.device_dense)
     );
 }
 

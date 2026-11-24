@@ -24,6 +24,7 @@ is missing, or that reports a `--version` other than the SDK's, is an error.
 ```bash
 source sp1-gpu/scripts/metal-env.sh   # with the Metal toolchain and Go 1.24+ on PATH
 cargo build --release -p sp1-gpu-server
+mkdir -p "$HOME/.sp1/bin"
 install -m 755 target/release/sp1-gpu-server "$HOME/.sp1/bin/sp1-gpu-server-metal"
 ```
 

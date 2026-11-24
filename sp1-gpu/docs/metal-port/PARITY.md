@@ -423,8 +423,9 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | Default server name in `~/.sp1/bin` | `sp1-gpu-server` (`SP1_GPU_SERVER_NAME` overrides) | `sp1-gpu-server-metal` on macOS arm64 (`SP1_GPU_SERVER_NAME` overrides); socket naming unchanged (`sp1-cuda-<id>` unless the env names the build) | none |
 | `CUDA_VISIBLE_DEVICES` in the server (S3) | required; panics if unset or not one id | optional (0 when unset or empty); a malformed value exits 2 with a message; only names the socket | none |
 | `--capabilities` (S5/S6) | `fd-shared-memory` (memfd sharing with the native executor's runner) | `backend=metal`, `executor=portable`; no `fd-shared-memory` (portable in-process executor, no memfd) | ZS1 (zk-miner reads these lines on macOS) |
-| Per-proof memory line | none | `metal-mem:` line on stderr after each ProveWithMode (GPU-resident now/peak, `phys_footprint` now/lifetime max); macOS Metal build only | none (Metal profiling) |
+| Per-proof memory line | none | `metal-mem:` line on stderr after each ProveWithMode (GPU-resident now/peak, `phys_footprint` now/lifetime max, trace buffer high water: host traces, staged, device dense); macOS Metal build only | none (Metal profiling) |
 | `sys::metal_alloc_resident_bytes()` | — | allocator resident and peak resident bytes; `None` on macOS non-Metal builds, absent elsewhere | none |
+| `PinnedTraceBufferUse::device_dense` (jagged_tracegen) | — | largest end of the device dense buffer after the final padding, recorded in `generate_jagged_traces`; macOS only | V3 (E-W2-8 sizing and its own bound message) |
 
 ## 2. Rows from the W1 reviews
 

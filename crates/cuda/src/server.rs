@@ -80,9 +80,10 @@ mod native {
     pub(crate) async fn check_installed_server(path: &Path) -> Result<(), CudaClientError> {
         let expected = sp1_primitives::SP1_CRATE_VERSION;
         let install = format!(
-            "build the Metal server from source (`SP1_GPU_BACKEND=metal cargo build --release -p \
-             sp1-gpu-server`, with Go and the Metal toolchain on PATH) and copy \
-             target/release/sp1-gpu-server to {}",
+            "build the Metal server from source (`source sp1-gpu/scripts/metal-env.sh; cargo \
+             build --release -p sp1-gpu-server`, with Go and the Metal toolchain on PATH; see \
+             sp1-gpu/crates/server/README.md) and copy target/release/sp1-gpu-server to {} \
+             (`mkdir -p` its directory first)",
             path.display()
         );
         if !path.exists() {
