@@ -88,3 +88,78 @@ pub fn set_runtime(runtime: Runtime) {
 pub(crate) fn runtime() -> Option<Runtime> {
     RUNTIME.get().copied()
 }
+
+/// Whether the GPU prover asked for its device caches to be emptied before each Groth16 proof
+/// gnark's CPU prover makes for it (Metal only: docs/metal-port/PLAN.md V6).
+#[cfg(target_os = "macos")]
+static RELEASE_BEFORE_GROTH16: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What turns [`release_before_groth16`] off where the GPU prover turned it on: `0` or `false`.
+#[cfg(target_os = "macos")]
+pub const RELEASE_BEFORE_GROTH16_ENV: &str = "SP1_METAL_RELEASE_BEFORE_GROTH16";
+
+/// Sets whether the caches are emptied before each Groth16 proof gnark's CPU prover makes (see
+/// [`release_before_groth16`]). The Metal prover sets it: on a Mac the GPU's memory is the host's,
+/// so the allocator's cached blocks and the device caches would otherwise sit beside gnark's
+/// ~13 GiB peak, in the CPU helper or in this process.
+#[cfg(target_os = "macos")]
+pub fn set_release_before_groth16(release: bool) {
+    RELEASE_BEFORE_GROTH16.store(release, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the caches are emptied before each Groth16 proof gnark's CPU prover makes: when the GPU
+/// prover asked for it, unless [`RELEASE_BEFORE_GROTH16_ENV`] is `0` or `false`.
+#[cfg(target_os = "macos")]
+pub fn release_before_groth16() -> bool {
+    RELEASE_BEFORE_GROTH16.load(std::sync::atomic::Ordering::Relaxed)
+        && !matches!(
+            std::env::var(RELEASE_BEFORE_GROTH16_ENV).ok().as_deref(),
+            Some("0") | Some("false")
+        )
+}
+
+/// What tells the GPU prover's resident bytes (on Metal, the allocator's buffers: live, cached,
+/// pinned and registered), for the log of [`release_before_groth16_if_asked`].
+#[cfg(target_os = "macos")]
+static GPU_RESIDENT_BYTES: OnceLock<fn() -> Option<u64>> = OnceLock::new();
+
+/// Registers what tells the GPU prover's resident bytes. Only the first registration counts.
+#[cfg(target_os = "macos")]
+pub fn set_gpu_resident_bytes(resident: fn() -> Option<u64>) {
+    let _ = GPU_RESIDENT_BYTES.set(resident);
+}
+
+/// Empties the caches before a Groth16 proof by gnark's CPU prover where
+/// [`release_before_groth16`] says so, and logs what that gave back: the GPU prover's resident
+/// bytes (if registered), this process's `phys_footprint` (which counts the Metal prover's shared
+/// buffers) and
+/// [`crate::host_memory::available`] (on Metal, the working-set budget less that footprint)
+/// before and after. Returns whether it released.
+#[cfg(all(target_os = "macos", feature = "native"))]
+pub(crate) fn release_before_groth16_if_asked() -> bool {
+    if !release_before_groth16() {
+        return false;
+    }
+    let gib = |bytes: Option<u64>| {
+        bytes.map_or("?".to_string(), |b| format!("{:.2}", b as f64 / (1u64 << 30) as f64))
+    };
+    let resident = || GPU_RESIDENT_BYTES.get().and_then(|resident| resident());
+    let resident_before = resident();
+    let footprint_before = crate::macos_host::phys_footprint();
+    let available_before = crate::host_memory::available();
+    let started = std::time::Instant::now();
+    release();
+    tracing::info!(
+        "Groth16: released the GPU prover's cached memory before gnark in {:.0?}: GPU-resident \
+         {} -> {} GiB, phys_footprint {} -> {} GiB, unified memory available {} -> {} GiB",
+        started.elapsed(),
+        gib(resident_before),
+        gib(resident()),
+        gib(footprint_before),
+        gib(crate::macos_host::phys_footprint()),
+        gib(available_before),
+        gib(crate::host_memory::available()),
+    );
+    true
+}
