@@ -158,6 +158,11 @@ impl alloc::StreamOrder for AllocOrder {
         let _wait = launch::profile::HostWait::start(launch::profile::WaitKind::Alloc);
         let _ = drain_all_gpu();
     }
+
+    fn may_still_run(&self) -> bool {
+        // `drain_all_gpu` stops waiting once the device has failed (SEC1).
+        device_error().is_some()
+    }
 }
 
 /// The live stream whose handle is `key` (null: the default stream, once it exists).
