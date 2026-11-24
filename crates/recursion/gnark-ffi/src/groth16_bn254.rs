@@ -634,6 +634,11 @@ impl Groth16Bn254Prover {
         // host memory (and the card) beside it.
         crate::prestart::discard_before_new_helper();
         let _slot = crate::groth16_queue::acquire("Groth16 (CPU)");
+        // On a Mac the Metal prover's cached GPU memory is host memory that gnark's peak would
+        // otherwise sit beside, in the helper or here (docs/metal-port/PLAN.md V6). Under the slot,
+        // so that it is measured below (`GOMEMLIMIT`) with no other final wrap at its peak.
+        #[cfg(target_os = "macos")]
+        crate::device_caches::release_before_groth16_if_asked();
 
         let in_process = cfg!(feature = "groth16-cuda")
             || crate::ffi::groth16_gpu_hooks_registered()
@@ -1629,5 +1634,104 @@ done
 impl Default for Groth16Bn254Prover {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The Metal prover's release before gnark (docs/metal-port/PLAN.md V6), against a fake CPU
+/// helper that proves only if the release ran before it started.
+#[cfg(all(test, feature = "native", target_os = "macos"))]
+mod macos_release_tests {
+    use super::*;
+    use crate::device_caches::{set_release_before_groth16, RELEASE_BEFORE_GROTH16_ENV};
+
+    /// Where the registered releaser leaves its mark, while a test runs.
+    static MARK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+    fn releaser() {
+        if let Some(mark) = MARK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            std::fs::write(mark, b"released").unwrap();
+        }
+    }
+
+    /// Proves with a fake helper that fails (exit 70) unless the mark exists when it starts.
+    /// Returns the result and how many times a helper ran.
+    fn prove_with_fake_helper(
+        release: bool,
+        env: Option<&str>,
+    ) -> (Result<Groth16Bn254Proof>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let build_dir = root.join("v6.1.0");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("groth16_vk.bin"), b"pretend vk").unwrap();
+        let witness = root.join("witness.json");
+        std::fs::write(&witness, b"{}").unwrap();
+        let mark = root.join("mark");
+        let runs = root.join("runs");
+        let helper = root.join("helper");
+        let script = format!(
+            r#"#!/bin/sh
+echo run >> '{runs}'
+while [ $# -gt 0 ]; do
+  case "$1" in --out) out=$2 ;; esac
+  shift
+done
+[ -f '{mark}' ] || {{ echo "started before the release" >&2; exit 70; }}
+printf '{{"public_inputs":["1","2","3","4","5"],"encoded_proof":"e","raw_proof":"r","groth16_vkey_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}' > "$out"
+"#,
+            runs = runs.display(),
+            mark = mark.display(),
+        );
+        // Written by a child process, as `isolated_tests` does ("text file busy" otherwise).
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&helper)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+
+        let _helper = crate::test_env::set_var("SP1_GROTH16_CPU_HELPER", helper.to_str().unwrap());
+        // A private queue, never the host's (/private/tmp on a Mac).
+        let _queue =
+            crate::test_env::set_var("SP1_GROTH16_QUEUE_DIR", root.join("queue").to_str().unwrap());
+        let _slots = crate::test_env::set_var("SP1_GROTH16_SLOTS", "1");
+        let _limit = crate::test_env::set_var("GOMEMLIMIT", "16GiB");
+        let _env = env.map(|value| crate::test_env::set_var(RELEASE_BEFORE_GROTH16_ENV, value));
+        std::env::remove_var("SP1_GROTH16_IN_PROCESS");
+        if env.is_none() {
+            std::env::remove_var(RELEASE_BEFORE_GROTH16_ENV);
+        }
+        *MARK.lock().unwrap() = Some(mark);
+        crate::device_caches::set_releaser(releaser);
+        set_release_before_groth16(release);
+        let proved = Groth16Bn254Prover::prove_isolated_json(&witness, &build_dir);
+        set_release_before_groth16(false);
+        *MARK.lock().unwrap() = None;
+        let runs = std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
+        (proved, runs)
+    }
+
+    #[test]
+    fn the_metal_pools_are_released_before_the_cpu_helper_starts() {
+        let _env = crate::test_env::lock();
+        let (proved, runs) = prove_with_fake_helper(true, None);
+        assert!(proved.is_ok(), "{:#}", proved.unwrap_err());
+        assert_eq!(runs, 1);
+        let (proved, _) = prove_with_fake_helper(true, Some("1"));
+        assert!(proved.is_ok(), "{:#}", proved.unwrap_err());
+    }
+
+    /// Positive controls: the fake helper does fail when nothing is released first.
+    #[test]
+    fn without_the_request_or_with_the_kill_switch_nothing_is_released() {
+        let _env = crate::test_env::lock();
+        for (release, env) in [(false, None), (true, Some("0")), (true, Some("false"))] {
+            let (proved, runs) = prove_with_fake_helper(release, env);
+            let e = format!("{:#}", proved.expect_err("the helper started before any release"));
+            assert!(e.contains("started before the release"), "{release} {env:?}: {e}");
+            assert_eq!(runs, 1, "{release} {env:?}: a final failure is not retried");
+        }
     }
 }
