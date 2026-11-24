@@ -1089,3 +1089,95 @@ because it has fewer and larger shards.
 - Both were about 1 s faster than the same 2^27 settings at the 16 GiB budget (23.6 s). That gap was seen
   in 2 of 3 interleaved rounds. It is not established, but it is consistent with less pool eviction at
   the larger budget.
+
+---
+
+## W3b gate (2026-11-24): the merged tree with V5, V7, SEC1 and V8
+
+Re-run of the W3→W4 gate after the W3b continuation. Everything below was measured at the gate on
+`zkminer/metal` at `c268e0b45` (all 11 W3 items merged; PLAN "Errata after Wave 3b"), between 16:56 and
+17:38 UTC (09:56-10:38 local). Logs: `scratch/sp1/W3/GATE-3b/` (`GATE.log` is the index, `env.sh` the
+setup). Setup: the M5 Max of §0, release builds in `target-merge`, memguard running, exclusive
+`gpu-run --huge` for the server runs, T2′ on a copy of the fixtures (`GATE-3b/fixtures`, E-W2-13).
+**Not a quiet machine:** the one-minute load average was 3-14 (Spotlight's `mds_stores` was at about 100 % CPU when
+sampled at 10:36 local; other load not identified). Each figure is from one process unless stated, so treat them as ranges, not as
+quiet-machine baselines (PLAN §8).
+
+### W3b.1 Worker scoring benchmark (`stark_secs`, V8's `metal_worker_bench.rs`)
+
+One server process per setting, `SP1_V8_REPEAT` measurements of the worker protocol (one zkop-mix(200)
+warm-up, then 3 zkop-mix(3202) proofs; the first measurement's warm-up is the process's first proof).
+Every proof verified; every scored proof had 50,007,139 cycles. Derived figures use 50,007,139 / median and
+the CPU's 441.398 s (§0.1, one run, other settings).
+
+| Setting | Scored runs | Median `stark_secs` | M c/s (derived) | × CPU | vs M-3 (18.5 s) | Blended with RISC Zero 2.72 |
+|---|---|---|---|---|---|---|
+| 24 GB tier (16 GiB, 2^27), 3 measurements in 1 process, load 7.9 → 3.2 (`e2e/bench24-a.log`) | 23.488, 23.554, 23.547 / 23.546, 23.491, 23.522 / 23.646, 23.590, 23.562 s | **23.547 s** (medians 23.547, 23.522, 23.590) | **2.124** | **18.7×** | 78.6 %, 5.05 s short | 2.40 M |
+| 36 GB budget (28.08 GiB), 2^27 full 24 GB-tier settings (E-W3-9(a) option 2), 1 measurement, load 6.7 → 5.8 (`e2e/bench36-2p27full.log`) | 22.579, 22.402, 22.425 s | **22.425 s** | **2.230** | **19.7×** | 82.5 %, 3.93 s short | 2.46 M |
+
+V8's figures stand (24 GB tier 23.62 s headline from four processes, 36 GB 2^27 22.51-22.55 s). The gate's
+24 GB-tier figure lies within V8's range of low-load medians. The 2^28 default at 36 GB was not rerun: V8
+had it SIGKILLed by memguard in 3 of 3 processes.
+
+| Quantity | 24 GB tier | 36 GB, 2^27 full settings |
+|---|---|---|
+| `ProverClient::builder().cuda().build()` | 1.029 s | 1.007 s |
+| First `setup` (warm OS shader cache) | 3.902 s | 3.917 s |
+| Warm-up zkop-mix(200) `stark_secs` | 2.928 s (first); 2.787 / 2.793 s (later warm-ups) | 2.960 s |
+| Idle gap before scored calls | 0.598-0.605 s | — |
+| GPU-resident peak | **12.86 GiB** | **13.74 GiB** |
+| Server `phys_footprint` | 14.49 GiB after every scored proof; lifetime max **15.23 GiB** | 15.31-15.37 GiB after the scored proofs; lifetime max **16.03 GiB** |
+| Host waits per scored proof | 26,508 (20.27-20.33 s blocked), readbacks 26,916, launches 106,513 | 26,486 (19.58 s blocked), launches 105,611 |
+| memguard | no action | no action |
+
+Cold start, the per-phase table and the 2^28 runs were not rerun; V8's sections above stand.
+
+### W3b.2 Groth16 through the server with the Metal shrink and wrap (V5's `metal_wrap.rs`)
+
+zkop-mix(200), 16 GiB budget (24 GB tier), 2 Groth16 proofs in one server, `gpu-run --huge`, load about 3
+(`e2e/g16-srv16-2.log`, samples `.mem`). Both verified with the node verifier; the 356-byte on-chain seal was
+accepted and an altered seal and altered public values were rejected; the test asserted after each proof
+that the server freed the Metal wrap prover's trace buffer.
+
+| Quantity | Run 0 | Run 1 |
+|---|---|---|
+| Server start + Setup | 4.590 s | — |
+| Compressed (client) | 2.944 s | 2.958 s |
+| Groth16 (client) | **27.266 s** | **26.570 s** |
+| Wrap time = Groth16 − compressed (derived) | 24.32 s | 23.61 s |
+| gnark helper phase (`gnark_all.py`) | 16.8 s | 17.0 s |
+| Release before gnark | GPU-resident 10.56 → 4.32 GiB in 852 µs | 10.45 → 4.21 GiB in 825 µs |
+| Server `phys_footprint` after the Groth16 | 5.20 GiB | 5.09 GiB |
+| Group peak (server + helper, sampled each second) | 18.20 GiB | 18.09 GiB |
+
+GPU-resident peak over the process 13.16 GiB; helper peak 13.00 GiB; memguard no action. These match V5's
+fix-round-4 runs at the same budget (26.46-28.50 s, 5.09-5.21 GiB, group peak 18.15-18.36 GiB).
+
+### W3b.3 T2′ on the merged tree (det = `T2P_DET=1`)
+
+| Run | Result | Time |
+|---|---|---|
+| core shard, det, fib / zkop, 2 runs each | 2/2 accepted, bytes equal to `cpu-det` | `prove` 0.33 s / 0.58 s (run 1) |
+| whole compressed proof, det, fib / zkop-mix(200), 2 runs each | 2/2 byte-equal to `compress-cpu-det`, repeat identical | 1.69 s / 2.73 s (run 1) |
+| chained shrink-wrap, det, fib / zkop, 2 runs each | **2/2 byte-equal to `shrinkwrap-cpu-det`**, repeat identical | 7.83 s / 7.83 s (run 1) |
+| wrap shard, det, zkop, 2 runs | 2/2 accepted, repeat identical | 7.43 s setup + prove |
+| chained shrink-wrap, race, zkop, 1 run | verifies | 7.76 s |
+| worker builder at 10.7 GiB (`compress-refuse`, zkop) | refused with the budget error, nothing allocated, no panic | — |
+| G-VAL (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`), chained shrink-wrap, det, fib, 1 run | accepted byte-equal; validation banner present; no validation message, fault word or pointer report | 11.76 s |
+
+### W3b.4 Gate test status
+
+- `cargo test --release -p sp1-gpu-sys --no-fail-fast` under `gpu-run --light`: **341 passed, 1 failed, 50
+  ignored** (37 binaries). The failure is `free_live_blocks` again (a 1 GiB allocation over the 2 GiB light
+  budget); it passes under exclusive `gpu-run`. Strict ABI (`SP1_METAL_ABI_STRICT=1`): 333/333 symbols,
+  `metal_kernel_table` 11/11 (273 getters declared, 177 live, 149 ported). H3 scan **78 sites, 78 armed**.
+- `T3-status.md` rewritten from a full run at `c268e0b45` (3 `--only` groups, 6.0 + 2.6 + 2.6 min):
+  **614 rows, 506 pass, 0 fail, 22 unported, 86 ignored** (W3 gate: 600 / 498 / 0 / 22 / 80).
+- `make metal-gates` split per setting, `SP1_METALLIB` = the cargo-built library (`sp1-gpu-sys-a84473be45411a47`),
+  `IR_SCAN_JOBS=8`, all at `c268e0b45`: **verdict PASS**. `ir-O0` 310 s, `audit-O0` 63 s, `lib-O0` 53 s,
+  the other steps 1-20 s. The first `S=O0 STEPS="audit lib"` call ran before `STEPS=ir` and failed with
+  "no such file: …/ir/O0"; it passed when rerun after `ir` (PLAN "Errata after Wave 3b").
+- C1 preflight (`--allow-dirty`, only the gate's doc edits, `target-merge/` excluded): lockfile pass, audit
+  pass (291 files), `cargo check` cuda / hip / sycl pass (21-22 s each; sp1-sdk now in the check set). Linux
+  cross check of sp1-gpu-sys and sp1-recursion-gnark-ffi pass; `cargo +1.97.1 fmt --check` clean on the
+  touched crates. The Linux and Windows builds are still OWNER-BLOCKED (E-W1b-1).

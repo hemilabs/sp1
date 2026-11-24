@@ -1363,3 +1363,158 @@ keeping both sections.
     branches kept; P1-BUILD and P1-PROF need `--force` (E-W1b-14).
   - `deps/sp1-wt-V5` is unmerged. It holds a 34 GB `target/`, which can be deleted to free disk if needed
     (rebuildable) but is useful for V5's fix round 3. Keep that worktree until V5 merges.
+
+## Errata after Wave 3b (2026-11-24)
+
+The W3→W4 gate was re-run on 2026-11-24 (16:56–17:38 UTC; 09:56–10:38 local) on `zkminer/metal` at
+`c268e0b45`, the V8 merge, after the W3b continuation. The gate's commit after it changes docs only. The
+first gate run ("Errata after Wave 3", at `90504778c`) is unchanged; this section supersedes its verdict.
+PLAN §6 still states no W3→W4 gate, so the same bullets were used. **Verdict: PASSED.** Every bullet passes
+on the merged tree. The owner decisions below are carried, and none of them blocks the start of W4. The
+plan body above is unchanged. Gate logs: `scratch/sp1/W3/GATE-3b/` (`env.sh` holds the setup, `GATE.log`
+the index). Per-item merge logs: `scratch/sp1/W3/merge-<ID>.log`. Numbers: `BASELINES-SP1.md` "W3b gate".
+PARITY rows: `PARITY.md` §1b (V5, V7, SEC1, V8) and §2 "Added at the W3b gate".
+
+**Merged (11 of 11).** The 7 of the first run, plus:
+- V5 `05dee0086` (fix rounds 4–6 after the first gate);
+- SEC1 `651af424b`;
+- V7 `47d2051a4`;
+- V8 `c268e0b45`.
+
+Each merge passed its four merge gates. No kernel, `kernels/table.rs` or `EXPECTED` change (273 getters
+declared, 177 live). No merge conflict. **Unmerged: none.**
+
+**Gate bullets** (release, `CARGO_TARGET_DIR=target-merge`, memguard running)
+
+| Bullet | Verdict | Evidence |
+|---|---|---|
+| `sp1-gpu-server-metal` builds and runs on macOS | **PASS** | release server rebuilt at `c268e0b45` (`logs/build-server.log`). 3 server processes at this gate, all started, ran Setup and proved (`e2e/`) |
+| `zkop-mix` compressed proof (core, compress, shrink, wrap on Metal) verifies, byte-equal in det mode | **PASS** | Through the server, worker protocol: 9 + 3 scored zkop-mix(3202) compressed proofs and 4 warm-ups, all verified. T2′ det: core shard 2/2 per fixture byte-equal to `cpu-det`; whole compressed proof 2/2 byte-equal to `compress-cpu-det` (zkop, fib); **chained shrink-wrap 2/2 byte-equal to `shrinkwrap-cpu-det` (zkop, fib)**; wrap shard 2/2 (zkop); repeats identical; race shrink-wrap verifies (`t2p/`). The det shrink-wrap fixture is zkop-mix(200), not 3202 |
+| A Groth16 proof verifies | **PASS** | V5's `metal_wrap.rs` (Metal core, compress, shrink and wrap; gnark CPU helper), zkop-mix(200), 16 GiB: 2/2 Groth16 proofs verify with the node verifier, 356-byte seal accepted, altered seal and public values rejected, Metal wrap asserted each run; 27.27 / 26.57 s client (`e2e/g16-srv16-2.log`) |
+| V3 sizing table published | **PASS, correction still open** | `BASELINES` "W3 V3", `metal_tier.rs`. E-W3-2 stands and V8 confirmed it at the real 28.08 GiB budget (2^28 default SIGKILLed 3/3). Owner decision (a) |
+| V7 and SEC1 have no open blocker or major finding | **PASS** | V7: "No blocker and no major finding". SEC1: two majors (S1 lock-file hard links, S2 socket peer), **both fixed** with tests on the merged tree. Only minors remain open (E-W3b-5) |
+| No open P0 | **PASS** | No nondeterminism beyond the grind: every det run above byte-equal, repeats identical. **Tests:**<br>– `sp1-gpu-sys` under `--light`: 341 pass, 1 fail, 50 ignored. The fail is `free_live_blocks` again, over the light budget; it passes exclusive.<br>– Strict ABI 333/333; H3 scan **78/78** sites armed (V5's G-REG finding is fixed).<br>– `make metal-gates` split per setting with `SP1_METALLIB`: verdict PASS at `c268e0b45` (E-W3b-8 on the step order).<br>– `T3-status.md` rewritten from a full run: 614 rows, 506 pass, 0 fail, 22 unported, 86 ignored.<br>**G-VAL:** chained shrink-wrap fib (det) under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 SP1_METAL_DEBUG=1`: accepted byte-equal, with no validation message, fault word or pointer report (`gval/`). **G-BUD:** the worker builder refuses cleanly at 10.7 GiB |
+| (extra) non-Metal behaviour | **PASS (Mac preflight only)** | `c1-preflight.sh --allow-dirty` (only the gate's doc edits; `target-merge/` excluded): lockfile pass, audit pass (291 files), `cargo check` cuda/hip/sycl pass, sp1-sdk now in the set (`c1-preflight/summary.txt`). Linux cross check of sp1-gpu-sys and gnark-ffi pass. Linux and Windows builds are still OWNER-BLOCKED |
+
+**What changes for W4, W5 and W6**
+- **E-W3b-1. Headline E2E figures** (BASELINES "W3b gate"; the worker's `stark_secs` protocol through
+  V8's test, not the zk-miner worker itself; load 3–14, not a quiet machine):
+  - **24 GB tier (16 GiB, 2^27):** `stark_secs` median **23.547 s** (the 3 measurements' medians 23.522,
+    23.547, 23.590; 9 scored runs 23.488–23.646 s). That is **2.124 M c/s**, **18.7×** the CPU's
+    441.4 s, **78.6 % of M-3** (5.05 s short). V8's headline was 23.62 s.
+  - **36 GB budget (28.08 GiB) with the 2^27 full 24 GB-tier settings:** **22.425 s** (22.40–22.58),
+    **2.230 M c/s**, 19.7×, 82.5 % of M-3. V8: 22.51–22.55 s.
+  - Memory: GPU-resident peak **12.86 GiB** / **13.74 GiB**; server `phys_footprint` lifetime max
+    **15.23 GiB** / **16.03 GiB** (flat at 14.49 GiB between proofs at the 24 GB tier; the first gate's
+    16.90 GiB creep is gone with V5's `MallocLargeCache=0`). memguard took no action.
+  - Start: client build 1.0 s, first setup 3.9 s, warm-up zkop-mix(200) 2.93–2.96 s, warm shader cache.
+    V8's cold-PSO figures (first setup 28.5–31.5 s) were not rerun.
+  - Blended Mac score by the PLAN §8 rule (derived): 2.40 M zkOP/s at the 24 GB tier, 2.46 M at 36 GB with
+    2^27, against 2.72 M for RISC Zero alone.
+- **E-W3b-2. Numbers that change W5.** Groth16 with the Metal wrap, zkop-mix(200), 16 GiB budget:
+  - 26.57–27.27 s client, of which compressed 2.94–2.96 s; wrap time (Groth16 − compressed) 23.6–24.3 s,
+    derived.
+  - The gnark helper phase is 16.8–17.0 s by V5's `gnark_all.py`. gnark is the larger part of the wrap
+    time, which is W5's case.
+  - The release before gnark takes GPU-resident 10.5 → 4.3 GiB in under 1 ms. Server footprint after each
+    Groth16 is 5.1–5.2 GiB; the group peak (server + helper) is 18.1–18.2 GiB (V5 at 24 GiB: 20.68 GiB).
+  - B5 must still not count on the release for `GOMEMLIMIT` (PARITY §2 W3 row, V6).
+- **E-W3b-3. Numbers that change W6.** The ranking of E-W3-3 stands (V8's per-phase table: core part
+  15.2 s, lift part 8.0 s of the 22-task chain). Host waits per scored proof are unchanged at 26,508,
+  73 % of them LogUp-GKR host rounds: I2c's device rounds are the measured lever for the count. Read V8's
+  `commit` figure (5.26 s over 50 waits) as the host waiting for commit's GPU work, not as round-trip
+  overhead (V8 review). The 2^27 settings ran about 1.1 s faster at the 28.08 GiB budget than at 16 GiB,
+  at this gate (22.43 vs 23.55 s) as in V8 (22.53 vs 23.62 s). That is still not an interleaved A/B, so
+  the cause (less pool eviction) is not established.
+- **E-W3b-4. W4 can start in full**, except ZS3 and what waits on it:
+  - Can start: ZS1, ZS2, ZS5, ZS8, KS1, ZS9 (as in E-W3-6), and now ZS12's and ZS10's V5/V8
+    dependencies are met. ZS6/ZS7 follow ZS5.
+  - Waiting: ZS3 waits for decision (a). ZS4, ZS11 and ZS12 need ZS3. ZS10 needs every ZS item.
+  - ZS3 sizing inputs: 24 GB tier 12.86 GiB GPU-resident, 15.23 GiB footprint, Groth16 group peak 18.2 GiB
+    at 16 GiB; 36 GB with 2^27 13.74 / 16.03 GiB; V5's 24 GiB Groth16 group peak 20.68 GiB.
+- **E-W3b-5. Review findings carried, not blocking.** PARITY §2 "Added at the W3b gate" has the
+  parity-relevant ones. The rest, by hand-off:
+  - **SEC1 → H1a/H1c, ZS9/ZS2, ZS8.**
+    - `cudaHostUnregister` after a device failure returns success while blits may still write the
+      caller's pages.
+    - Quarantined bytes are counted as released, so `resident_bytes` reads low.
+    - A server that keeps running after a sticky error holds every block it frees (S6 → ZS9/ZS2:
+      restart or exit).
+    - One planted slot file disables the whole final-wrap queue (ZS8).
+    - The S1 write-up understates the pre-fix impact: the old `fchmod(0o666)` also made the victim file
+      world-writable. The fix covers it.
+  - **V5 → V8/ZS12, PAR8, C1.**
+    - Cache-off's cost at the 40 GiB+ tiers is extrapolated from the 16 GiB A/B, not measured.
+    - `start-probes.log` shows the previous round's commit stamp (the server was built before the commit).
+    - Plain clippy on sp1-gpu-server fails on upstream's `clippy::uninit_vec` in
+      `plonk/src/prover.rs:3102` (upstream `9a0de7462`, not V5's change). Item gates ran clippy with
+      `-A clippy::uninit_vec`, and notes must say so.
+    - The server binary does not link with `SP1_GPU_BACKEND=none` on macOS, as upstream.
+  - **V7 → owner (e), test hygiene.**
+    - M1: four upstream-crate changes are gated macOS only, not macOS + Metal. The `/private/tmp` queue
+      dir is new to E-W3-9 (e).
+    - The idle-trace-buffer unit test fails if another test in the binary calls the process-global
+      `release()`.
+    - V7's file table leaves out several in-range files (all gated, read by the reviewer).
+    - The zerocheck cross check is not recorded.
+    - The 4.66 GiB G-MEM figure is not the 5.88 GiB plateau.
+  - **V8 → ZS4/ZS10, W6.**
+    - The 23.62 s headline is a selected low-load subset; this gate's 23.55 s from one process supports it.
+    - The warm-up's idle gap includes the GPU Setup, so it does not show that H1f's wake-up is paid there.
+    - The 2^28 GPU-resident peak rose about 3 GiB over the first gate (persistent shrink/wrap keys). No
+      2^28 run was made with `SP1_SHRINK_PERSISTENT_PK=0 SP1_WRAP_PERSISTENT_PK=0`; that run bears on (a).
+    - Cold start and per-phase were measured at the 24 GB tier only.
+    - The test scores zkop-mix alone, not after the worker's canary, warm-up spec and Groth16 suite.
+    - It aborts (double panic in `SessionKey::drop`) instead of failing when a proof fails.
+    - The client's footprint is not measured.
+  - **Gate:** `free_live_blocks` keeps failing in the light suite run. It belongs to the exclusive class
+    (E-W2-7) but is not marked as such, so every gate has to rerun it by hand.
+
+**New blockers**
+- **E-W3b-6.** None from W3. Still open:
+  - E-W3-2, the 32-48 GB tier at 2^28 (ZS3/ZS12, decision (a));
+  - C1 is OWNER-BLOCKED (E-W1b-1). It must be green before anything is pushed or shipped;
+  - P1-M14 is pending (E-W2-12).
+
+  No P0.
+
+**Owner decisions needed**
+- **E-W3b-7.**
+  - **(a) Tier on 36 GB Macs (E-W3-9 a), now with V8's evidence.** At this Mac's 28.08 GiB budget the 2^28
+    default never completed the scoring input under memguard (3/3 killed). The 2^27 full 24 GB-tier
+    settings completed in 6 of 6 processes (V8 5, this gate 1) at 22.4–22.6 s in the low-load processes and a 15.8–16.1 GiB footprint.
+    2^28 is faster (17.6–17.7 s, above M-3) only when it survives, at a 25.5–26.2 GiB footprint, and no
+    2^28 run without the persistent shrink/wrap keys exists. The evidence favours option 2 (2^27 on 32-48 GB
+    budgets) for ZS3, with a 2^28 retry without the persistent keys as a W6 item.
+  - **(b) The T2′ fixture root (E-W3-9 d).** V5 is merged now, and its shrink and wrap goldens in
+    `~/zkminer/fixtures/sp1/t2p` were matched byte for byte at this gate (on a copy). Accepting them is the
+    remaining step.
+  - **(c) Whether M-3 is still the bar (E-W3-9 f):** 2.12–2.23 M c/s today; blended 2.40–2.46 M zkOP/s
+    against 2.72 for RISC Zero alone.
+  - **(d) PAR8:** cache-off (`MallocLargeCache=0`) is the default on every Metal tier at +50 ms per
+    compressed proof at 16 GiB; its cost at 40 GiB+ is not measured.
+  - **(e) Carried from E-W3-9 (e),** plus V7's M1 queue directory: the H1f/E-W2-6 classification, the I2c
+    and I4b defaults, the unsigned E-W1b-11 items, the ungated W2 fork changes, V2's macOS host-memory
+    change for CPU-only processes, and the four macOS-only (not macOS + Metal) upstream-crate changes.
+  - **(f) Upstream report of SEC1's S2** (the socket-peer issue also exists on Linux): the owner's call.
+  - **(g) C1's Linux and Windows builds** (OWNER-BLOCKED) before any push.
+
+**Process and environment**
+- **E-W3b-8. Gate commands on this Mac.**
+  - `make metal-gates-setting S=O0` split: run `STEPS=ir` **before** `STEPS="audit lib"`, because audit and
+    lib read `ir/<setting>`. In the other order audit fails with "no such file: …/ir/O0". A rerun's PASS
+    then replaces the FAIL in `status/`, so the final summary does not show the first failure (the T1b
+    status-file gap of E-W3-7).
+  - zsh does not word-split `set -- $c` either (E-W3-10). Gate wrappers are bash:
+    `GATE-3b/tools/{bench,g16,t2p,gates,e2e}.sh`.
+  - c1-preflight still needs `/target-merge/` in `info/exclude` for the run. The gate added it and
+    restored the file.
+- **E-W3b-9. Disk and worktrees.**
+  - 54 GiB free on `/System/Volumes/Data` before the commit.
+  - `target-merge` holds 100 GB: `debug/` 41 GB, `release/` 26 GB, `sp1-native-bins/` 8.4 GB,
+    `c1-{cuda,hip,sycl}/` 7.4 GB each, `x86_64-unknown-linux-gnu/` 1.9 GB.
+  - 48 item worktrees `deps/sp1-wt-*`. All are merged into `zkminer/metal`, and none has a `target/`. They
+    can be removed with `git worktree remove` (branches kept). P1-BUILD and P1-PROF need `--force`
+    (E-W1b-14). V5's worktree is no longer needed for a fix round.
+  - Stale reviewer target dirs in scratch: `scratch/sp1/W1/F3/review-spec-r1/target` (2.5 GB), plus two
+    of 0.5 MB under `W1/X5` and `W1/K1`.

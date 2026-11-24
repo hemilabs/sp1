@@ -481,6 +481,42 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 
 No rows (tooling only, no CUDA feature involved).
 
+### V5 (`notes/V5.md`, W3b, merged at `05dee0086`)
+
+Rows from the note's two "PARITY.md rows to add" tables (round 1 and fix round 2), as last updated in fix
+round 6.
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Shrink shard proving | CUDA shard prover, recursion components, shrink verifier | the same `CudaShardProver` on Metal, recursion chips traced on the host (G0); byte-equal to the CPU prover in det mode, verifies in first-wins mode | V5 (this item); GPU recursion tracegen PAR1 |
+| Wrap STARK (BN254: Poseidon2-BN254 Merkle, MultiField32 challenger) | CUDA shard prover, wrap components | the same `CudaShardProver<SP1OuterGlobalContext, CudaProverWrapComponents>` on Metal (X2/X4 trees, X5/I4b MultiField32 rounds, X2 MultiField32 grind); byte-equal to the CPU prover in det mode, shrink-wrap chained and per shard; server Groth16 verifies; replaces the hybrid's CPU wrap STARK | V5 (this item); Groth16 on Metal W5 |
+| T2′ on the shrink and wrap machines (`shrink-*`, `wrap-*`, `shrinkwrap-*` in `t2p.sh`; MultiField32 recording challenger) | none | CPU-vs-Metal transcript diff of the shrink and wrap shards and of the chained shrink-wrap proof, macOS only | none (test tooling) |
+| Host allocator's large-block cache in the server | mimalloc plus the Linux large-block cache, `release_free_memory` after every proof | system allocator with `MallocLargeCache=0` on every Metal tier (the server re-execs itself with it unless set; fix round 6); flat server footprint between Groth16 proofs (5.1 GiB at 16 GiB, 6.84–6.85 GiB at 24 GiB over 6 proofs) instead of growth every proof, **at +50 ms (+1.8–1.9 %) per compressed proof** (review A/B, 16 GiB budget; the cost at the 40 GiB+ tiers is extrapolated, not measured). With the cache kept at 24 GiB the server grew 9.52 → 10.31 GiB over 4 proofs and memguard killed it in proof 5 | PAR8 (cost recorded; `MallocLargeCache=1` brings the cache back) |
+| Release before shrink-wrap (§2.2.5) | none (separate VRAM) | idle trace buffers and the allocator's cached blocks freed at the start of each shrink-wrap task (`device_caches::release_before_shrink_wrap`), on every tier, 4–7 ms; with several proofs in flight on one server it also frees the other proofs' idle buffers and cached blocks, which they re-allocate (cost not measured) | V5 (this item); PAR8 |
+
+### V7 (`notes/V7.md`, W3b, merged at `47d2051a4`)
+
+No rows (review item; its only code is a `#[cfg(test)]` module in V5's macOS-only
+`idle_trace_buffers.rs`). Its finding M1 (four upstream-crate changes gated macOS-only, not macOS + Metal)
+is in §2 "Added at the W3b gate".
+
+### SEC1 (`notes/SEC1.md`, W3b, merged at `651af424b`)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Socket peer (SEC1) | any peer the socket mode allows; client connects to whatever listens at `/tmp/<name>-<id>.sock` | macOS arm64: both ends require the peer's uid to be this user (`getpeereid`), socket 0600, bind refuses another user's file at the path | none (stricter; Linux unchanged upstream) |
+| Final-wrap slot lock files (SEC1) | any regular file at the slot path (Linux `protected_hardlinks` covers hard links) | macOS: a slot file must be a regular file with one name, else the queue is unusable and the wrap runs unqueued | none (stricter) |
+| Release after a device failure (SEC1) | `cudaFree` after a sticky error returns the error; the context is unusable | buffers due for release are kept allocated and resident for the rest of the process (`alloc::quarantined_bytes`) | none |
+| Quarantined server binary (SEC1) | n/a (Linux) | the client names the quarantine and the `xattr -d` command; nothing strips it | none |
+
+### V8 (`notes/V8.md`, W3b, merged at `c268e0b45`)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Host waits per scored zkop-mix(3202) proof | not counted | 26.5 K at 2^27 (73 % of them LogUp-GKR host rounds, 19,341), 13.5 K at 2^28; about 20 s blocked per 23.6 s proof (summed over threads) | I2c default flip (E-W2-10 a) / W6 O-items |
+| 32-48 GB tier at 2^28 on a 36 GB Mac | n/a (CUDA has separate VRAM) | scoring input SIGKILLed by memguard at 28.08 GiB, 3 of 3 processes; at 24 GiB, 2 of 3; the completed run is 17.7 s | owner decision E-W3-9(a); ZS3/ZS12 |
+| Cold PSOs without archive | n/a | first `setup` 28.5-31.5 s with `MTL_SHADER_CACHE_SIZE=0`, against 4.0 s warm; the worker's warm-up proof absorbs the rest | O8 (archives) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
@@ -560,6 +596,18 @@ now.
 | `check_device_dense_fits` and its call (V3) | none | gated `cfg(target_os = "macos")` only, not macOS + Metal (follows `check_host_traces_fit`); a no-op on valid inputs | none; listed for C1 | V3 review |
 | Server `capabilities()`, `device_id()` and the `serve()` Metal branch (V0) | unchanged | runtime check `sys::BACKEND == "metal"`, not a cfg gate (the H3 Metal-arm pattern; CUDA's behaviour and text unchanged); compiled on Linux/Windows, not cross-checked here (ring needs a C cross compiler) | none; C1 compiles it | V0 review |
 | GPU wake-up cost after idle (H1f) | n/a | scales with the bytes the first submission after idle makes resident: in residency-set mode (the M5 default) every set member, cached pool blocks included (6 GiB held: 43.8-46.3 ms in set mode, 3.8-5.1 ms in heap mode). Trimming cached blocks before a long idle is a lever | W6 allocator item / V8 (record the idle gap before cold/warm-start numbers) | H1f review |
+
+### Added at the W3b gate (2026-11-24), from the V5, SEC1, V7 and V8 merge reviews and the gate runs
+
+| Feature | CUDA | Metal (merged tree) | Parity item | Found in |
+|---|---|---|---|---|
+| `cudaHostUnregister` after a device failure (SEC1 S3) | returns the sticky error | returns success and quarantines the no-copy `MTLBuffer`, but the pages belong to the caller, who frees them; blits other streams already encoded can still write into them (review test: 65,536 words written after unregister returned). Not on the Metal production path (callers: `groth16`, a `compile_error!` on macOS, and `plonk`'s `pcie_bench` example) | H1a/H1c follow-up (return the sticky error when work may still run) | SEC1 reviews |
+| Allocator accounting of quarantined bytes (SEC1 S3) | n/a | `release_moved` counts quarantined bytes as released: `MemStats.resident_bytes` (the G-MEM "GPU-resident" figure) reads 0 while they are held, and in the simulation-only `SP1_METAL_BUDGET_SCOPE=allocator` the quarantine grows past the budget (1,536 MiB at a 512 MiB limit). The default device scope stops at the budget. A server that keeps running after a sticky error holds every block it frees from then on | ZS9/ZS2 (restart or exit after a sticky error, S6); H1a follow-up (a quarantine term in `resident()`) | SEC1 reviews |
+| Final-wrap queue with one planted slot file (SEC1 S1) | n/a | one hard link at any slot path makes the whole queue unusable: every wrap runs without a slot limit (availability and memory lever for another local user, same class as the recorded queue-dir DoS) | ZS8 (`SP1_GROTH16_QUEUE_DIR` private) | SEC1 review |
+| Upstream-crate changes gated macOS only, not macOS + Metal (V7 M1) | unchanged on Linux/Windows | `host_memory::available`, the `/private/tmp` default Groth16 queue dir, `cpu_helper::self_exe`, sp1-cuda's arm64 `start_server`: active in CPU-only macOS builds too | owner decision (E-W3-9 e; the queue dir is new to that list) | V7 review |
+| `idle_trace_buffers::release()` in tests | n/a | process-global: a test calling it frees every registered pool's idle buffers in that test binary, and the unit test fails if another test calls it concurrently | none (test hygiene; one caller today) | V7 review |
+| Worker-protocol coverage of V8's benchmark | n/a | V8 scores zkop-mix alone; the real worker scores it after the canary, the fibonacci warm-up spec and the benchmark suite (one Groth16 wrap), holding their keys. Footprint with those keys, scoring after a Groth16 and the client's own footprint are not measured | ZS4 / ZS10 (measure in the worker) | V8 review |
+| 36 GB Mac with the 2^27 full 24 GB-tier settings (W3b gate) | n/a | zkop-mix(3202) `stark_secs` median 22.425 s (22.40-22.58 s), GPU-resident 13.74 GiB, `phys_footprint` lifetime max 16.03 GiB, no memguard action (load 6.7 → 5.8) | owner decision E-W3-9(a) | W3b gate |
 
 ## 3. Getter status (generated)
 
