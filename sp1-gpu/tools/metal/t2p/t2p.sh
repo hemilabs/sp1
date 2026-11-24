@@ -2,7 +2,7 @@
 # T2′ (docs/metal-port/PLAN.md section 6): the recording-challenger transcript harness,
 # sp1-gpu/crates/shard_prover/tests/metal_transcript.rs, run under gpu-run.
 #
-# usage: t2p.sh <capture|cpu|metal|commit|refuse|lift-cpu|lift-metal|compress-cpu|compress-metal|compress-refuse|compare|unit> [fixture]   fixture: fib (default) or zkop
+# usage: t2p.sh <capture|cpu|metal|commit|refuse|lift-cpu|lift-metal|compress-cpu|compress-metal|compress-refuse|shrink-cpu|shrink-metal|wrap-cpu|wrap-metal|shrinkwrap-cpu|shrinkwrap-metal|compare|unit> [fixture]   fixture: fib (default) or zkop
 #
 #   capture  execute the fixture guest, pick the shard, write $T2P_FIXTURE_ROOT/<fixture>/manifest.json
 #   cpu      CPU prover, T2P_REPEAT runs (default 2), replay guards, positive controls, golden
@@ -19,6 +19,17 @@
 #                   components, T2P_REPEAT runs (default 1), golden <fixture>/compress-cpu-<mode>/
 #   compress-metal  V4: the same with the Metal worker (the server's builder), against that golden
 #   compress-refuse V4 G-BUD: the Metal worker builder under T2P_BUDGET (default 10.7 GiB) must refuse
+#   shrink-cpu      V5: the shrink program's shard, fed <fixture>/compress-cpu-det/proof.bin, with the CPU
+#                   shrink prover, T2P_REPEAT runs (default 2), replay guards, positive controls, golden
+#                   <fixture>/shrink-cpu-<mode>/
+#   shrink-metal    V5: the same shrink shard with the Metal shrink prover, against that golden
+#   wrap-cpu        V5: the wrap program's shard (BN254, MultiField32 challenger), fed
+#                   <fixture>/shrink-cpu-det/proof.bin, with the CPU wrap prover, T2P_REPEAT runs
+#                   (default 1), golden <fixture>/wrap-cpu-<mode>/ (needs ~25 GiB of host memory)
+#   wrap-metal      V5: the same wrap shard with the Metal wrap prover, against that golden
+#   shrinkwrap-cpu  V5: SP1LocalNode::shrink_wrap of the compressed golden with the CPU components,
+#                   T2P_REPEAT runs (default 1), golden <fixture>/shrinkwrap-cpu-<mode>/
+#   shrinkwrap-metal V5: the same with the Metal worker (the server's builder), against that golden
 #   compare  T2P_A vs T2P_B (two transcript.txt files)
 #   unit     the harness's own unit tests
 #
@@ -30,7 +41,7 @@
 # through gpu-run: capture, metal, commit and refuse as heavy (exclusive), cpu as --huge (CPU-path proving needs
 # host memory), unit and compare as --light. Never run two of these at once.
 set -euo pipefail
-cmd="${1:?usage: t2p.sh <capture|cpu|metal|commit|refuse|lift-cpu|lift-metal|compress-cpu|compress-metal|compress-refuse|compare|unit> [fixture]}"
+cmd="${1:?usage: t2p.sh <capture|cpu|metal|commit|refuse|lift-cpu|lift-metal|compress-cpu|compress-metal|compress-refuse|shrink-cpu|shrink-metal|wrap-cpu|wrap-metal|shrinkwrap-cpu|shrinkwrap-metal|compare|unit> [fixture]}"
 fixture="${2:-fib}"
 repo="$(cd "$(dirname "$0")/../../../.." && pwd)"
 # shellcheck disable=SC1091
@@ -74,6 +85,12 @@ case "$cmd" in
   compress-cpu)    class=(--huge); test=t2p_compress_cpu ;;
   compress-metal)  class=(); test=t2p_compress_metal ;;
   compress-refuse) class=(); test=t2p_compress_metal_refuses ;;
+  shrink-cpu)      class=(--huge); test=t2p_shrink_cpu ;;
+  shrink-metal)    class=(); test=t2p_shrink_metal ;;
+  wrap-cpu)        class=(--huge); test=t2p_wrap_cpu ;;
+  wrap-metal)      class=(); test=t2p_wrap_metal ;;
+  shrinkwrap-cpu)  class=(--huge); test=t2p_shrinkwrap_cpu ;;
+  shrinkwrap-metal) class=(); test=t2p_shrinkwrap_metal ;;
   compare) class=(--light); test=t2p_compare ;;
   unit)    class=(--light); test="" ;;
   *) echo "unknown command $cmd" >&2; exit 2 ;;

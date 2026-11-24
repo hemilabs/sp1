@@ -75,7 +75,6 @@ use sp1_hypercube::{
 use sp1_primitives::{fri_params::core_fri_config, SP1GlobalContext};
 
 type PlainGC = SP1GlobalContext;
-type PlainChallenger = <PlainGC as IopCtx>::Challenger;
 type CoreSC<GC> = SP1SC<GC, RiscvAir<Felt>>;
 type CoreProof<GC> = ShardProof<GC, PcsProof<GC, CoreSC<GC>>>;
 
@@ -190,29 +189,93 @@ impl Log {
     }
 }
 
-/// The prover's `DuplexChallenger`, with every operation logged. Every trait method is built
-/// from the inner challenger's base-field `observe` and `sample`, exactly as Plonky3's
-/// `DuplexChallenger` composes them, so the inner challenger goes through the same states as a
-/// plain one (`recording_challenger_is_transparent`).
-pub struct RecordingChallenger {
-    inner: PlainChallenger,
+/// A transcript context the harness can record (V5: the KoalaBear duplex context of core,
+/// compress and shrink, and the BN254 MultiField32 context of wrap): how its challenger observes a
+/// digest, in base-field elements, how a positive control changes one, and the challenger's state
+/// for guard 2 of [`record_transcript_with`].
+pub trait Recordable:
+    IopCtx<
+    F = Felt,
+    EF = Ext,
+    Challenger: GrindingChallenger<Witness = Felt> + Serialize + DeserializeOwned,
+>
+{
+    /// The base-field elements the challenger observes for `digest`, in order.
+    fn digest_felts(digest: &Self::Digest) -> Vec<Felt>;
+    /// `digest` with element `i` (where it has several) increased by one.
+    fn bump_digest(digest: &mut Self::Digest, i: usize);
+    /// The challenger's whole state (sponge, pending inputs, ready outputs).
+    fn state(challenger: &Self::Challenger) -> String;
+}
+
+impl Recordable for PlainGC {
+    fn digest_felts(digest: &Self::Digest) -> Vec<Felt> {
+        digest.to_vec()
+    }
+
+    fn bump_digest(digest: &mut Self::Digest, i: usize) {
+        digest[i] += Felt::one();
+    }
+
+    fn state(c: &Self::Challenger) -> String {
+        format!("{:?} {:?} {:?}", c.sponge_state, c.input_buffer, c.output_buffer)
+    }
+}
+
+/// The wrap context (`SP1OuterGlobalContext`): BN254 digests, MultiField32 challenger.
+pub type OuterGC = sp1_primitives::SP1OuterGlobalContext;
+type OuterDigest = slop_symmetric::Hash<Felt, slop_bn254::Bn254Fr, 1>;
+/// `MultiField32Challenger::num_f_elms` for KoalaBear in BN254: the base-field elements one BN254
+/// element of a digest is observed as (`CanObserve<Hash<..>>`, `split_32`).
+const OUTER_F_ELMS_PER_DIGEST_ELEMENT: usize = 4;
+
+impl Recordable for OuterGC {
+    fn digest_felts(digest: &Self::Digest) -> Vec<Felt> {
+        digest
+            .into_iter()
+            .flat_map(|pf| slop_algebra::split_32::<_, Felt>(pf, OUTER_F_ELMS_PER_DIGEST_ELEMENT))
+            .collect()
+    }
+
+    fn bump_digest(digest: &mut Self::Digest, _i: usize) {
+        let mut a: [_; 1] = (*digest).into();
+        a[0] += AbstractField::one();
+        *digest = a.into();
+    }
+
+    fn state(c: &Self::Challenger) -> String {
+        format!("{:?} {:?} {:?}", c.sponge_state, c.input_buffer, c.output_buffer)
+    }
+}
+
+/// The prover's challenger (`DuplexChallenger`, or the wrap's `MultiField32Challenger`), with
+/// every operation logged. Every trait method is built from the inner challenger's base-field
+/// `observe` and `sample`, exactly as Plonky3's challengers compose them (both sample an extension
+/// element as `D` base samples, `sample_bits` as one base sample masked, and observe a digest as
+/// its base-field elements), so the inner challenger goes through the same states as a plain one
+/// (`recording_challenger_is_transparent`, `recording_outer_challenger_is_transparent`).
+pub struct RecordingChallengerOf<P: Recordable> {
+    inner: P::Challenger,
     log: Option<Log>,
     id: u32,
 }
 
-impl RecordingChallenger {
+/// The recording challenger of the KoalaBear duplex context.
+pub type RecordingChallenger = RecordingChallengerOf<PlainGC>;
+
+impl<P: Recordable> RecordingChallengerOf<P> {
     /// A challenger that records into `log`.
     pub fn recording(log: &Log) -> Self {
         let id = log.new_id();
-        Self { inner: PlainGC::default_challenger(), log: Some(log.clone()), id }
+        Self { inner: P::default_challenger(), log: Some(log.clone()), id }
     }
 
     /// A challenger that records nothing (`RecordingGC::default_challenger`).
-    pub fn unrecorded(inner: PlainChallenger) -> Self {
+    pub fn unrecorded(inner: P::Challenger) -> Self {
         Self { inner, log: None, id: 0 }
     }
 
-    pub fn inner(&self) -> &PlainChallenger {
+    pub fn inner(&self) -> &P::Challenger {
         &self.inner
     }
 
@@ -229,7 +292,7 @@ impl RecordingChallenger {
     }
 }
 
-impl Clone for RecordingChallenger {
+impl<P: Recordable> Clone for RecordingChallengerOf<P> {
     fn clone(&self) -> Self {
         let id = match &self.log {
             Some(log) => {
@@ -245,26 +308,27 @@ impl Clone for RecordingChallenger {
 
 /// Serialized as the inner challenger; deserialized unrecorded. (`IopCtx` types are serializable;
 /// the verifier never serializes a challenger.)
-impl Serialize for RecordingChallenger {
+impl<P: Recordable> Serialize for RecordingChallengerOf<P> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.inner.serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for RecordingChallenger {
+impl<'de, P: Recordable> Deserialize<'de> for RecordingChallengerOf<P> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        PlainChallenger::deserialize(deserializer).map(Self::unrecorded)
+        P::Challenger::deserialize(deserializer).map(Self::unrecorded)
     }
 }
 
-impl CanObserve<Felt> for RecordingChallenger {
+impl<P: Recordable> CanObserve<Felt> for RecordingChallengerOf<P> {
     fn observe(&mut self, value: Felt) {
         self.record(Op::Observe(value.as_canonical_u32()));
         self.inner.observe(value);
     }
 }
 
-impl<const N: usize> CanObserve<[Felt; N]> for RecordingChallenger {
+/// Also the KoalaBear context's digest (`[Felt; 8]`).
+impl<P: Recordable, const N: usize> CanObserve<[Felt; N]> for RecordingChallengerOf<P> {
     fn observe(&mut self, values: [Felt; N]) {
         for value in values {
             self.observe(value);
@@ -272,15 +336,26 @@ impl<const N: usize> CanObserve<[Felt; N]> for RecordingChallenger {
     }
 }
 
-impl<EF: ExtensionField<Felt>> CanSample<EF> for RecordingChallenger {
+/// The wrap context's digest: its BN254 element observed as the base-field elements
+/// `MultiField32Challenger` splits it into.
+impl CanObserve<OuterDigest> for RecordingChallengerOf<OuterGC> {
+    fn observe(&mut self, digest: OuterDigest) {
+        for value in OuterGC::digest_felts(&digest) {
+            self.observe(value);
+        }
+    }
+}
+
+impl<P: Recordable, EF: ExtensionField<Felt>> CanSample<EF> for RecordingChallengerOf<P> {
     fn sample(&mut self) -> EF {
         EF::from_base_fn(|_| self.sample_base())
     }
 }
 
-impl CanSampleBits<usize> for RecordingChallenger {
+impl<P: Recordable> CanSampleBits<usize> for RecordingChallengerOf<P> {
     fn sample_bits(&mut self, bits: usize) -> usize {
-        // As `DuplexChallenger::sample_bits`: one base-field sample, masked.
+        // As `DuplexChallenger::sample_bits` and `MultiField32Challenger::sample_bits`: one
+        // base-field sample, masked.
         let f: Felt = self.inner.sample();
         let value = (f.as_canonical_u64() as usize) & ((1 << bits) - 1);
         self.record(Op::SampleBits {
@@ -292,9 +367,9 @@ impl CanSampleBits<usize> for RecordingChallenger {
     }
 }
 
-impl FieldChallenger<Felt> for RecordingChallenger {}
+impl<P: Recordable> FieldChallenger<Felt> for RecordingChallengerOf<P> {}
 
-impl GrindingChallenger for RecordingChallenger {
+impl<P: Recordable> GrindingChallenger for RecordingChallengerOf<P> {
     type Witness = Felt;
 
     fn grind(&mut self, bits: usize) -> Felt {
@@ -310,24 +385,48 @@ impl GrindingChallenger for RecordingChallenger {
     }
 }
 
-/// `SP1GlobalContext` with the recording challenger.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct RecordingGC;
+/// A context `P` with the recording challenger.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct RecordingGCOf<P>(std::marker::PhantomData<P>);
 
-impl IopCtx for RecordingGC {
-    type F = <PlainGC as IopCtx>::F;
-    type EF = <PlainGC as IopCtx>::EF;
-    type Digest = <PlainGC as IopCtx>::Digest;
-    type Challenger = RecordingChallenger;
-    type Hasher = <PlainGC as IopCtx>::Hasher;
-    type Compressor = <PlainGC as IopCtx>::Compressor;
+// By hand: derives would bound `P` itself, not only `PhantomData<P>`.
+impl<P> Clone for RecordingGCOf<P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P> Copy for RecordingGCOf<P> {}
+
+impl<P> Default for RecordingGCOf<P> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+/// `SP1GlobalContext` with the recording challenger.
+pub type RecordingGC = RecordingGCOf<PlainGC>;
+/// The wrap context (`SP1OuterGlobalContext`) with the recording challenger (V5).
+pub type RecordingOuterGC = RecordingGCOf<OuterGC>;
+
+impl<P: Recordable> IopCtx for RecordingGCOf<P>
+where
+    RecordingChallengerOf<P>: CanObserve<P::Digest>,
+{
+    type F = Felt;
+    type EF = Ext;
+    type Digest = P::Digest;
+    type Challenger = RecordingChallengerOf<P>;
+    type Hasher = P::Hasher;
+    type Compressor = P::Compressor;
 
     fn default_hasher_and_compressor() -> (Self::Hasher, Self::Compressor) {
-        PlainGC::default_hasher_and_compressor()
+        P::default_hasher_and_compressor()
     }
 
     fn default_challenger() -> Self::Challenger {
-        RecordingChallenger::unrecorded(PlainGC::default_challenger())
+        RecordingChallengerOf::unrecorded(P::default_challenger())
     }
 }
 
@@ -621,21 +720,25 @@ pub fn record_transcript(
 /// [`record_transcript`] for a shard of any machine `A` (V4: the recursion machine), given its
 /// shard verifier for the recording and for the plain context (the same parameters). The proof
 /// type does not depend on the machine.
-pub fn record_transcript_with<A>(
-    verifier: &ShardVerifier<RecordingGC, SP1SC<RecordingGC, A>>,
-    plain_verifier: &ShardVerifier<PlainGC, SP1SC<PlainGC, A>>,
-    vk: &MachineVerifyingKey<PlainGC>,
-    proof: &CoreProof<PlainGC>,
+///
+/// Generic over the context `P` too (V5: the wrap machine's BN254 context, [`OuterGC`]).
+pub fn record_transcript_with<P, A>(
+    verifier: &ShardVerifier<RecordingGCOf<P>, SP1SC<RecordingGCOf<P>, A>>,
+    plain_verifier: &ShardVerifier<P, SP1SC<P, A>>,
+    vk: &MachineVerifyingKey<P>,
+    proof: &CoreProof<P>,
 ) -> Transcript
 where
+    P: Recordable,
+    RecordingChallengerOf<P>: CanObserve<P::Digest>,
     A: ZerocheckAir<Felt, Ext>,
 {
-    let rvk: MachineVerifyingKey<RecordingGC> = retype(vk);
-    let rproof: CoreProof<RecordingGC> = retype(proof);
+    let rvk: MachineVerifyingKey<RecordingGCOf<P>> = retype(vk);
+    let rproof: CoreProof<RecordingGCOf<P>> = retype(proof);
 
     // The full `verify_shard` call.
     let full_log = Log::default();
-    let mut full_challenger = RecordingChallenger::recording(&full_log);
+    let mut full_challenger = RecordingChallengerOf::<P>::recording(&full_log);
     full_log.set_stage("vk");
     rvk.observe_into(&mut full_challenger);
     full_log.set_stage("shard");
@@ -646,9 +749,9 @@ where
     // The staged replay. A panic inside it is caught only so that a proof `verify_shard` rejects
     // still gets a report; on an accepted proof it fails guard 1 below.
     let log = Log::default();
-    let mut challenger = RecordingChallenger::recording(&log);
+    let mut challenger = RecordingChallengerOf::<P>::recording(&log);
     let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        staged_verify(verifier, &rvk, &rproof, &mut challenger, &log)
+        staged_verify::<P, A>(verifier, &rvk, &rproof, &mut challenger, &log)
     }))
     .map_err(|payload| panic_text(payload.as_ref()));
     let staged_events = log.events();
@@ -658,14 +761,12 @@ where
 
     // Guard 2: the recording challenger is transparent. The plain verifier ends in the same
     // challenger state and gives the same verdict.
-    let mut plain = PlainGC::default_challenger();
+    let mut plain = P::default_challenger();
     vk.observe_into(&mut plain);
     let plain_result = plain_verifier.verify_shard(vk, proof, &mut plain);
     assert_eq!(plain_result.is_ok(), full.is_ok());
     if full.is_ok() {
-        assert_eq!(plain.sponge_state, full_challenger.inner().sponge_state);
-        assert_eq!(plain.input_buffer, full_challenger.inner().input_buffer);
-        assert_eq!(plain.output_buffer, full_challenger.inner().output_buffer);
+        assert_eq!(P::state(&plain), P::state(full_challenger.inner()));
     }
 
     transcript
@@ -750,17 +851,18 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 /// `ShardVerifier::verify_shard`, one public step at a time so that every recorded operation
 /// carries its stage. The shape checks are left out: `record_transcript` runs the full call first
 /// and uses this replay only for the stage labels of the operations both recorded.
-fn staged_verify<A>(
-    verifier: &ShardVerifier<RecordingGC, SP1SC<RecordingGC, A>>,
-    vk: &MachineVerifyingKey<RecordingGC>,
-    proof: &CoreProof<RecordingGC>,
-    challenger: &mut RecordingChallenger,
+fn staged_verify<P, A>(
+    verifier: &ShardVerifier<RecordingGCOf<P>, SP1SC<RecordingGCOf<P>, A>>,
+    vk: &MachineVerifyingKey<RecordingGCOf<P>>,
+    proof: &CoreProof<RecordingGCOf<P>>,
+    challenger: &mut RecordingChallengerOf<P>,
     log: &Log,
 ) -> Result<(), String>
 where
+    P: Recordable,
+    RecordingChallengerOf<P>: CanObserve<P::Digest>,
     A: ZerocheckAir<Felt, Ext>,
 {
-    type GC = RecordingGC;
     let max_log_row_count = verifier.jagged_pcs_verifier.max_log_row_count;
 
     log.set_stage("vk");
@@ -769,19 +871,20 @@ where
     // As `verify_shard`: public values, main commitment, chip count, then per chip its height
     // and name.
     log.set_stage("header");
-    VariableLengthChallenger::<Felt, [Felt; 8]>::observe_constant_length_extension_slice::<Felt>(
+    VariableLengthChallenger::<Felt, P::Digest>::observe_constant_length_extension_slice::<Felt>(
         challenger,
         &proof.public_values,
     );
     challenger.observe(proof.main_commitment);
     let names = proof.opened_values.chips.keys().cloned().collect::<BTreeSet<_>>();
-    challenger.observe(Felt::from_canonical_usize(names.len()));
+    // (`CanObserve::<Felt>` spelled out: the challenger also observes the generic digest.)
+    CanObserve::<Felt>::observe(challenger, Felt::from_canonical_usize(names.len()));
     for (name, chip_values) in proof.opened_values.chips.iter() {
         let acc = chip_values.degree.iter().fold(Felt::zero(), |acc, &x| x + Felt::two() * acc);
-        challenger.observe(acc);
-        challenger.observe(Felt::from_canonical_usize(name.len()));
+        CanObserve::<Felt>::observe(challenger, acc);
+        CanObserve::<Felt>::observe(challenger, Felt::from_canonical_usize(name.len()));
         for byte in name.as_bytes() {
-            challenger.observe(Felt::from_canonical_u8(*byte));
+            CanObserve::<Felt>::observe(challenger, Felt::from_canonical_u8(*byte));
         }
     }
     let shard_chips = verifier
@@ -799,7 +902,7 @@ where
         .collect::<BTreeMap<_, _>>();
 
     log.set_stage("logup_gkr");
-    LogUpGkrVerifier::<GC, SP1SC<GC, A>>::verify_logup_gkr(
+    LogUpGkrVerifier::<RecordingGCOf<P>, SP1SC<RecordingGCOf<P>, A>>::verify_logup_gkr(
         &shard_chips,
         &degrees,
         max_log_row_count,
@@ -1397,24 +1500,24 @@ fn phase_summary(infos: &[&MetalRunInfo], prove_secs: &[f64]) -> String {
 
 /// A positive control: a proof with one field changed, the stage the harness must name, and, for
 /// a shape change, the kind of divergence.
-struct Control {
+struct Control<P: Recordable> {
     what: &'static str,
     stage: &'static str,
     kind: Option<DivergenceKind>,
-    proof: CoreProof<PlainGC>,
+    proof: CoreProof<P>,
 }
 
 /// Proofs with one value or one shape changed in a known stage. The harness must report the
 /// first divergence in that stage. The shape changes are the failures a wrong Metal tracegen or
 /// jagged commit would produce (W2): `verify_shard` rejects them in a shape check, where the
 /// staged replay (which has no shape checks) would go on or panic.
-fn mutated_proofs(proof: &CoreProof<PlainGC>) -> Vec<Control> {
+fn mutated_proofs<P: Recordable>(proof: &CoreProof<P>) -> Vec<Control<P>> {
     let bump = |x: &mut Ext| *x += Ext::one();
     let mut out = Vec::new();
     let mut push = |what, stage, kind, proof| out.push(Control { what, stage, kind, proof });
 
     let mut p = proof.clone();
-    p.main_commitment[3] += Felt::one();
+    P::bump_digest(&mut p.main_commitment, 3);
     push("main_commitment[3]", "header", None, p);
 
     let rounds = proof.logup_gkr_proof.round_proofs.len();
@@ -1443,7 +1546,7 @@ fn mutated_proofs(proof: &CoreProof<PlainGC>) -> Vec<Control> {
 
     // A FRI commit-phase commitment: observed by the basefold verifier.
     let mut p = proof.clone();
-    p.evaluation_proof.pcs_proof.basefold_proof.fri_commitments[0][0] += Felt::one();
+    P::bump_digest(&mut p.evaluation_proof.pcs_proof.basefold_proof.fri_commitments[0], 0);
     push("basefold fri_commitments[0]", "pcs", Some(DivergenceKind::Mismatch), p);
 
     // A FRI query opening: checked after the query indices are sampled, the last challenger
@@ -1498,7 +1601,7 @@ fn mutated_proofs(proof: &CoreProof<PlainGC>) -> Vec<Control> {
     // The jagged PCS's original main commitment: never observed, bound to the observed main
     // commitment and the table sizes by a hash, so it stops at the same check as the row count.
     let mut p = proof.clone();
-    p.evaluation_proof.merkle_tree_commitments.rounds[1][0] += Felt::one();
+    P::bump_digest(&mut p.evaluation_proof.merkle_tree_commitments.rounds[1], 0);
     push(
         "shape: jagged merkle_tree_commitments[1] (hash-bound to the table sizes)",
         "pcs",
@@ -1532,11 +1635,11 @@ fn positive_controls(
 /// [`positive_controls`] with the transcript recorder of any machine (V4: the recursion
 /// machine's, [`record_transcript_with`]). `kinds` replaces the pinned divergence kind of the
 /// named controls where that machine's verifier stops elsewhere (still in the same stage).
-fn positive_controls_with(
-    record: &dyn Fn(&MachineVerifyingKey<PlainGC>, &CoreProof<PlainGC>) -> Transcript,
+fn positive_controls_with<P: Recordable>(
+    record: &dyn Fn(&MachineVerifyingKey<P>, &CoreProof<P>) -> Transcript,
     kinds: &[(&str, DivergenceKind)],
-    vk: &MachineVerifyingKey<PlainGC>,
-    proof: &CoreProof<PlainGC>,
+    vk: &MachineVerifyingKey<P>,
+    proof: &CoreProof<P>,
     base: &Transcript,
 ) -> String {
     let mut report = String::new();
@@ -3360,4 +3463,971 @@ async fn t2p_compress_metal_refuses() {
     assert_eq!(e.budget, budget);
     assert!(e.budget < e.min_budget);
     assert_eq!(free_after, free_before, "the refusal allocated device memory");
+}
+
+// ------------------------------------------------------------------------------------------------
+// V5: shrink and wrap on Metal (the wrap machine on BN254: Poseidon2-BN254 Merkle trees, X2/X4,
+// and the MultiField32 challenger, X5).
+// ------------------------------------------------------------------------------------------------
+//
+// Three fixtures per core fixture (`fib`, `zkop`), all outside the earlier goldens, and all built
+// from the V4 compressed golden `compress-cpu-det/proof.bin` (so the CPU and the Metal provers
+// prove the same records in either grind mode):
+// - the **shrink shard**: the shrink program as `ShrinkProver::new` builds it (the reduce shape's
+//   dummy input of arity 1, vk verification on), fed the compressed golden as
+//   `ShrinkProver::prove` feeds it, executed by the recursion executor; proven with
+//   `setup_and_prove_shard` by the CPU shrink prover (`cpu_worker_builder_with_machine`'s) and by
+//   the Metal one (`try_cuda_worker_builder_with_machine`'s: `new_cuda_prover_with_buffers` with
+//   the shrink verifier). Goldens `<fixture>/shrink-cpu-<mode>/`.
+// - the **wrap shard**: the wrap program as `WrapProver::new` builds it (the shrink shape from the
+//   shrink program's preprocessed heights, vk verification on), fed the CPU deterministic-grind
+//   shrink golden `shrink-cpu-det/proof.bin` as `WrapProver::prove` feeds it; proven on the
+//   BN254 context by the CPU wrap prover (`CpuWrapProverBuilder`'s) and the Metal one
+//   (`CudaProverWrapComponents`). Its transcript is recorded with the MultiField32 recording
+//   challenger ([`RecordingOuterGC`]). Goldens `<fixture>/wrap-cpu-<mode>/`.
+// - the **shrink-wrap proof** (the wrap seal Groth16/PLONK take): `SP1LocalNode::shrink_wrap` of
+//   the compressed golden, through a local node with the CPU components and through one with the
+//   Metal worker (the server's builder). Its transcript is the replay of the wrap shard proof.
+//   Goldens `<fixture>/shrinkwrap-cpu-<mode>/`.
+
+type ShrinkAirF = sp1_prover::ShrinkAir<Felt>;
+type WrapAirF = sp1_prover::WrapAir<Felt>;
+type OuterProof = CoreProof<OuterGC>;
+
+/// The shrink shard verifier (`sp1_prover`'s `RecursionProver::shrink_verifier` parameters), for
+/// any context.
+fn shrink_shard_verifier<GC>() -> ShardVerifier<GC, SP1SC<GC, ShrinkAirF>>
+where
+    GC: IopCtx<F = Felt, EF = Ext>,
+{
+    use sp1_prover::SP1ProverComponents;
+    let plain = sp1_prover::CpuSP1ProverComponents::shrink_verifier();
+    ShardVerifier::from_basefold_parameters(
+        *plain.fri_config(),
+        plain.log_stacking_height(),
+        plain.max_log_row_count(),
+        ShrinkAirF::shrink_machine(),
+    )
+}
+
+/// The wrap shard verifier (`sp1_prover`'s `WrapProver::wrap_verifier` parameters), for the
+/// BN254 context and its recording twin.
+fn wrap_shard_verifier<GC>() -> ShardVerifier<GC, SP1SC<GC, WrapAirF>>
+where
+    GC: IopCtx<F = Felt, EF = Ext>,
+{
+    use sp1_prover::SP1ProverComponents;
+    let plain = sp1_prover::CpuSP1ProverComponents::wrap_verifier();
+    ShardVerifier::from_basefold_parameters(
+        *plain.fri_config(),
+        plain.log_stacking_height(),
+        plain.max_log_row_count(),
+        WrapAirF::wrap_machine(),
+    )
+}
+
+/// [`record_transcript`] for a shrink-machine shard proof.
+fn record_shrink_transcript(
+    vk: &MachineVerifyingKey<PlainGC>,
+    proof: &CoreProof<PlainGC>,
+) -> Transcript {
+    record_transcript_with(
+        &shrink_shard_verifier::<RecordingGC>(),
+        &shrink_shard_verifier::<PlainGC>(),
+        vk,
+        proof,
+    )
+}
+
+/// [`record_transcript`] for a wrap-machine shard proof, on the BN254 context (MultiField32
+/// recording challenger).
+fn record_wrap_transcript(vk: &MachineVerifyingKey<OuterGC>, proof: &OuterProof) -> Transcript {
+    record_transcript_with(
+        &wrap_shard_verifier::<RecordingOuterGC>(),
+        &wrap_shard_verifier::<OuterGC>(),
+        vk,
+        proof,
+    )
+}
+
+/// A recursion-machine shard fixture (shrink or wrap): its program, its record, and a summary
+/// that every run checks against `<fixture>/<name>-manifest.json`.
+struct RecShard {
+    name: &'static str,
+    program: Arc<RecProgram>,
+    record: RecRecord,
+    summary: serde_json::Value,
+}
+
+/// The recursion vk map as the default prover config builds it (vk verification on).
+fn recursion_vks() -> sp1_prover::recursion::RecursionVks {
+    sp1_prover::recursion::RecursionVks::new(None, sp1_prover::shapes::DEFAULT_ARITY, true)
+}
+
+/// The compressed golden of V4 (`compress-cpu-det/proof.bin`: the proof and its public values).
+fn compressed_golden(
+) -> (sp1_hypercube::SP1RecursionProof<SP1GlobalContext, sp1_hypercube::SP1PcsProofInner>, PathBuf)
+{
+    let path = fixture_dir().join("compress-cpu-det/proof.bin");
+    let bytes = fs::read(&path).unwrap_or_else(|e| {
+        panic!("{}: {e} (run T2P_DET=1 t2p.sh compress-cpu first)", path.display())
+    });
+    let (proof, _public_values): (sp1_prover::worker::SP1Proof, Vec<u8>) =
+        serde_json::from_slice(&bytes).unwrap();
+    let sp1_prover::worker::SP1Proof::Compressed(rp) = proof else {
+        panic!("{}: not a compressed proof", path.display())
+    };
+    (*rp, path)
+}
+
+/// The witness `ShrinkProver::prove` and `WrapProver::prove` write: one proof, complete, with the
+/// Merkle proof of its vk in the recursion vk map.
+fn root_witness(
+    vks: &sp1_prover::recursion::RecursionVks,
+    vk: MachineVerifyingKey<PlainGC>,
+    proof: CoreProof<PlainGC>,
+    vk_merkle_proof: sp1_hypercube::MerkleProof<SP1GlobalContext>,
+) -> sp1_recursion_circuit::machine::SP1CompressWithVKeyWitnessValues<sp1_hypercube::SP1PcsProofInner>
+{
+    use sp1_hypercube::HashableKey;
+    let values = vec![vk.hash_koalabear()];
+    sp1_recursion_circuit::machine::SP1CompressWithVKeyWitnessValues {
+        compress_val: sp1_recursion_circuit::machine::SP1ShapedWitnessValues {
+            vks_and_proofs: vec![(vk, proof)],
+            is_complete: true,
+        },
+        merkle_val: sp1_recursion_circuit::machine::SP1MerkleProofWitnessValues {
+            root: vks.root(),
+            values,
+            vk_merkle_proofs: vec![vk_merkle_proof],
+        },
+    }
+}
+
+/// Runs a recursion program on its witness stream and summarises the record.
+fn execute_rec_shard<A: MachineAir<Felt, Record = RecRecord>>(
+    name: &'static str,
+    program: Arc<RecProgram>,
+    stream: Vec<sp1_recursion_executor::Block<Felt>>,
+    machine_chips: &[sp1_hypercube::Chip<Felt, A>],
+    input: (&str, &Path),
+    build_secs: f64,
+) -> RecShard {
+    let t = Instant::now();
+    let mut runtime = sp1_recursion_executor::Executor::<Felt, Ext, _>::new(
+        program.clone(),
+        sp1_hypercube::inner_perm(),
+    );
+    runtime.witness_stream = stream.into();
+    runtime.run().unwrap_or_else(|e| panic!("the {name} program failed: {e}"));
+    let record = runtime.record;
+    let exec_secs = t.elapsed().as_secs_f64();
+    let heights = machine_chips
+        .iter()
+        .filter_map(|c| c.num_rows(&record).map(|n| (c.name().to_string(), n)))
+        .collect::<BTreeMap<_, _>>();
+    let area: usize = machine_chips
+        .iter()
+        .filter_map(|c| heights.get(c.name()).map(|&h| h * (c.width() + c.preprocessed_width())))
+        .sum();
+    let public_values = record.public_values.as_array().map(|f| f.as_canonical_u32()).to_vec();
+    let summary = serde_json::json!({
+        "input": input.0,
+        "input_sha256": sha256_hex(input.1),
+        "program_instructions": program.inner.iter().count(),
+        "chip_heights": heights,
+        "trace_area_main_plus_preprocessed": area,
+        "public_values_fnv": fnv_json(&public_values),
+    });
+    eprintln!(
+        "t2p: {name} shard of {}: program built in {build_secs:.2} s, executed in {exec_secs:.2} s, \
+         trace area {area}",
+        fixture_name()
+    );
+    RecShard { name, program, record, summary }
+}
+
+/// The shrink shard of the fixture (see above).
+fn shrink_shard() -> RecShard {
+    use sp1_prover::SP1ProverComponents;
+    use sp1_recursion_circuit::witness::Witnessable;
+    let (rp, input_path) = compressed_golden();
+    let vks = recursion_vks();
+    let t = Instant::now();
+    // As `ShrinkProver::new`.
+    let verifier = sp1_prover::CpuSP1ProverComponents::compress_verifier();
+    let reduce_shape = sp1_prover::shapes::SP1RecursionProofShape::retrieve_or_compute_reduce_shape(
+        RiscvAir::machine(),
+        sp1_prover::shapes::DEFAULT_ARITY,
+    );
+    let dummy = reduce_shape.dummy_input(
+        1,
+        vks.height(),
+        verifier.shard_verifier().machine().chips().iter().cloned().collect::<BTreeSet<_>>(),
+        verifier.max_log_row_count(),
+        *verifier.fri_config(),
+        verifier.log_stacking_height() as usize,
+    );
+    let program = Arc::new(sp1_prover::recursion::shrink_program_from_input(
+        &sp1_prover::recursion::recursive_verifier(verifier.shard_verifier()),
+        true,
+        &dummy,
+    ));
+    let build_secs = t.elapsed().as_secs_f64();
+    // As `ShrinkProver::prove`.
+    let sp1_hypercube::SP1RecursionProof { vk, proof, vk_merkle_proof } = rp;
+    let witness = root_witness(&vks, vk, proof, vk_merkle_proof);
+    let mut stream = Vec::new();
+    Witnessable::<sp1_recursion_compiler::config::InnerConfig>::write(&witness, &mut stream);
+    execute_rec_shard(
+        "shrink",
+        program,
+        stream,
+        ShrinkAirF::shrink_machine().chips(),
+        ("compress-cpu-det/proof.bin", &input_path),
+        build_secs,
+    )
+}
+
+/// The wrap program, as `sp1_prover`'s `wrap_program_from_input` builds it (that function is
+/// crate-private; this is its body).
+fn wrap_program(
+    input: &sp1_recursion_circuit::machine::SP1CompressWithVKeyWitnessValues<
+        sp1_hypercube::SP1PcsProofInner,
+    >,
+) -> RecProgram {
+    use sp1_prover::SP1ProverComponents;
+    use sp1_recursion_circuit::{witness::Witnessable, WrapConfig};
+    use sp1_recursion_compiler::{
+        circuit::AsmCompiler,
+        ir::{Builder, DslIrProgram},
+    };
+    let verifier = sp1_prover::CpuSP1ProverComponents::shrink_verifier();
+    let recursive = sp1_prover::recursion::recursive_verifier::<SP1GlobalContext, _, WrapConfig>(
+        verifier.shard_verifier(),
+    );
+    let mut builder = Builder::<WrapConfig>::default();
+    let input = Witnessable::<WrapConfig>::read(input, &mut builder);
+    sp1_recursion_circuit::machine::SP1CompressRootVerifierWithVKey::<WrapConfig, _>::verify(
+        &mut builder,
+        &recursive,
+        input,
+        true,
+        sp1_recursion_circuit::machine::PublicValuesOutputDigest::Root,
+    );
+    let block = builder.into_root_block();
+    // SAFETY: as in `wrap_program_from_input`: the circuit is well-formed and uses no
+    // synchronization primitives.
+    let dsl = unsafe { DslIrProgram::new_unchecked(block) };
+    AsmCompiler::default().compile(dsl)
+}
+
+/// The wrap shard of the fixture (see above). `shrink_heights` are the shrink program's
+/// preprocessed table heights (`WrapProver::new` takes them from the shrink proving key).
+fn wrap_shard(shrink_heights: BTreeMap<String, usize>) -> RecShard {
+    use sp1_prover::SP1ProverComponents;
+    use sp1_recursion_circuit::{witness::Witnessable, WrapConfig};
+    let input_path = fixture_dir().join("shrink-cpu-det/proof.bin");
+    let input = fs::read(&input_path).unwrap_or_else(|e| {
+        panic!("{}: {e} (run T2P_DET=1 t2p.sh shrink-cpu first)", input_path.display())
+    });
+    let (vk, proof): (MachineVerifyingKey<PlainGC>, CoreProof<PlainGC>) =
+        serde_json::from_slice(&input).unwrap();
+    let vks = recursion_vks();
+    let t = Instant::now();
+    // As `WrapProver::new`.
+    let verifier = sp1_prover::CpuSP1ProverComponents::shrink_verifier();
+    let shape = sp1_prover::shapes::SP1RecursionProofShape {
+        shape: sp1_recursion_executor::shape::RecursionShape::new(shrink_heights),
+    };
+    let dummy = shape.dummy_input(
+        1,
+        vks.height(),
+        verifier.shard_verifier().machine().chips().iter().cloned().collect::<BTreeSet<_>>(),
+        verifier.max_log_row_count(),
+        *verifier.fri_config(),
+        verifier.log_stacking_height() as usize,
+    );
+    let program = Arc::new(wrap_program(&dummy));
+    let build_secs = t.elapsed().as_secs_f64();
+    // As `WrapProver::prove`: the shrink proof with the Merkle proof of the shrink vk.
+    let vk_merkle_proof = vks.open(&vk).expect("the shrink vk is not in the vk map").1;
+    let witness = root_witness(&vks, vk, proof, vk_merkle_proof);
+    let mut stream = Vec::new();
+    Witnessable::<WrapConfig>::write(&witness, &mut stream);
+    execute_rec_shard(
+        "wrap",
+        program,
+        stream,
+        WrapAirF::wrap_machine().chips(),
+        ("shrink-cpu-det/proof.bin", &input_path),
+        build_secs,
+    )
+}
+
+/// The shrink program's preprocessed table heights: a CPU setup of the shrink shard's program, as
+/// `ShrinkProver::new` reads them from its proving key.
+async fn shrink_heights(program: Arc<RecProgram>) -> BTreeMap<String, usize> {
+    use sp1_hypercube::prover::{AirProver, ProverSemaphore};
+    type Prover = CpuShardProver<PlainGC, SP1InnerPcs, SP1InnerPcsProver, ShrinkAirF>;
+    let prover = Prover::new(shrink_shard_verifier::<PlainGC>());
+    let (pk, _vk) = prover.setup(program, ProverSemaphore::new(1)).await;
+    <Prover as AirProver<PlainGC, SP1SC<PlainGC, ShrinkAirF>>>::preprocessed_table_heights(
+        pk.pk.clone(),
+    )
+    .await
+}
+
+/// One shard proof of a recursion-machine fixture, and (Metal) what the prover recorded.
+struct ShardRun<P: Recordable> {
+    vk: MachineVerifyingKey<P>,
+    proof: CoreProof<P>,
+    secs: f64,
+    info: Option<MetalRunInfo>,
+}
+
+impl<P: Recordable> ShardRun<P> {
+    fn bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(&self.vk, &self.proof)).unwrap()
+    }
+}
+
+/// A proof of [`prove_rec_shard`]: verifying key, shard proof, seconds, and (Metal) the run's
+/// phases and memory.
+type RawShardRun<GC, Pf> = (MachineVerifyingKey<GC>, ShardProof<GC, Pf>, f64, Option<MetalRunInfo>);
+
+/// `runs` proofs of `shard` with `setup_and_prove_shard`, as the shrink and wrap provers prove
+/// without a kept proving key.
+async fn prove_rec_shard<GC, SC, Pr>(
+    prover: &Pr,
+    shard: &RecShard,
+    runs: usize,
+    label: &str,
+    metal: bool,
+) -> Vec<RawShardRun<GC, PcsProof<GC, SC>>>
+where
+    GC: IopCtx<F = Felt>,
+    SC: sp1_hypercube::ShardContext<GC>,
+    SC::Air: MachineAir<Felt, Program = RecProgram, Record = RecRecord>,
+    Pr: sp1_hypercube::prover::AirProver<GC, SC>,
+{
+    use sp1_hypercube::prover::ProverSemaphore;
+    let mut out = Vec::new();
+    for i in 0..runs {
+        let t = Instant::now();
+        let (vk, proof, _permit) = prover
+            .setup_and_prove_shard(
+                shard.program.clone(),
+                shard.record.clone(),
+                None,
+                ProverSemaphore::new(1),
+            )
+            .await;
+        let secs = t.elapsed().as_secs_f64();
+        eprintln!("t2p: {label} {} run {i}: setup and prove {secs:.2} s", shard.name);
+        let info = metal.then(|| MetalRunInfo {
+            phases: sp1_gpu_shard_prover::metal_phases::last_shard_phases(),
+            mem: memory_line(&format!("after {label} {} run {i}", shard.name)),
+            pinned: sp1_gpu_jagged_tracegen::pinned_trace_buffer_high_water(),
+        });
+        out.push((vk, proof, secs, info));
+    }
+    out
+}
+
+fn shard_runs<P: Recordable>(
+    runs: Vec<RawShardRun<P, PcsProof<P, CoreSC<P>>>>,
+) -> Vec<ShardRun<P>> {
+    runs.into_iter().map(|(vk, proof, secs, info)| ShardRun { vk, proof, secs, info }).collect()
+}
+
+/// A shard fixture's summary, written next to its CPU golden (`<name>-manifest.json`) and checked
+/// by every later run.
+fn check_rec_summary(shard: &RecShard, report: &mut String) {
+    let path = fixture_dir().join(format!("{}-manifest.json", shard.name));
+    if path.exists() {
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored,
+            shard.summary,
+            "the {} shard differs from the one of {}",
+            shard.name,
+            path.display()
+        );
+        writeln!(report, "{} shard equal to {}", shard.name, path.display()).unwrap();
+    } else {
+        write_text(&path, &serde_json::to_string_pretty(&shard.summary).unwrap());
+        writeln!(report, "{} shard summary written: {}", shard.name, path.display()).unwrap();
+    }
+    writeln!(report, "{} shard: {}", shard.name, shard.summary).unwrap();
+}
+
+/// The machine-specific part of a shard fixture's checks.
+struct RecCheck<P: Recordable> {
+    name: &'static str,
+    record: fn(&MachineVerifyingKey<P>, &CoreProof<P>) -> Transcript,
+    control_kinds: &'static [(&'static str, DivergenceKind)],
+}
+
+const SHRINK_CHECK: RecCheck<PlainGC> = RecCheck {
+    name: "shrink",
+    record: record_shrink_transcript,
+    control_kinds: &RECURSION_CONTROL_KINDS,
+};
+
+const WRAP_CHECK: RecCheck<OuterGC> = RecCheck {
+    name: "wrap",
+    record: record_wrap_transcript,
+    control_kinds: &RECURSION_CONTROL_KINDS,
+};
+
+/// The CPU runs of a shard fixture: each run verifies, the runs agree (byte-equal in the
+/// deterministic-grind mode), the positive controls name their stages, and run 0 is (or equals)
+/// the stored golden `<fixture>/<name>-cpu-<mode>/`.
+fn rec_cpu_check<P: Recordable>(check: &RecCheck<P>, runs: &[ShardRun<P>], mut report: String) {
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = fixture_dir().join(format!("{}-cpu-{mode}", check.name));
+    let mut transcripts = Vec::new();
+    let mut bytes = Vec::new();
+    for (i, run) in runs.iter().enumerate() {
+        let t = Instant::now();
+        let transcript = (check.record)(&run.vk, &run.proof);
+        writeln!(
+            report,
+            "run {i}: setup and prove {:.2} s, replay {:.2} s, {} events, {} grind checks, stages {:?}, verdict {}",
+            run.secs,
+            t.elapsed().as_secs_f64(),
+            transcript.events.len(),
+            transcript.grind_count(),
+            transcript.stage_counts(),
+            transcript.error.as_deref().unwrap_or("ok"),
+        )
+        .unwrap();
+        assert!(
+            transcript.error.is_none(),
+            "the CPU {} proof does not verify: {report}",
+            check.name
+        );
+        bytes.push(run.bytes());
+        transcripts.push(transcript);
+    }
+    compare_repeats(&format!("cpu {}", check.name), &transcripts, &bytes, &mut report);
+    writeln!(report, "public values: {} in the proof", runs[0].proof.public_values.len()).unwrap();
+    report += &positive_controls_with(
+        &check.record,
+        check.control_kinds,
+        &runs[0].vk,
+        &runs[0].proof,
+        &transcripts[0],
+    );
+    cpu_golden(&out_dir, &transcripts[0], &bytes[0], det, &mut report);
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+}
+
+/// The Metal runs of a shard fixture against the CPU golden: each verifies and equals it (in the
+/// deterministic-grind mode byte for byte; otherwise up to a grinding witness), and the runs
+/// agree with each other.
+fn rec_metal_check<P: Recordable>(check: &RecCheck<P>, runs: &[ShardRun<P>], mut report: String) {
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let golden_dir = fixture_dir().join(format!("{}-cpu-{mode}", check.name));
+    let golden_path = golden_dir.join("transcript.txt");
+    let golden = Transcript::from_text(&fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+        panic!("{}: {e} (run t2p.sh {}-cpu first)", golden_path.display(), check.name)
+    }));
+    let out_dir = fixture_dir().join(format!("{}-metal-{mode}", check.name));
+    let mut transcripts = Vec::new();
+    let mut bytes = Vec::new();
+    for (i, run) in runs.iter().enumerate() {
+        if let Some(info) = &run.info {
+            report += &phase_report(i, info);
+            writeln!(report, "run {i} pinned trace buffer (process high water): {:?}", info.pinned)
+                .unwrap();
+        }
+        let transcript = (check.record)(&run.vk, &run.proof);
+        write_text(&out_dir.join(format!("transcript-{i}.txt")), &transcript.to_text());
+        writeln!(report, "run {i}: setup and prove {:.2} s", run.secs).unwrap();
+        report += &divergence_report("cpu", &golden, "metal", &transcript);
+        bytes.push(run.bytes());
+        transcripts.push(transcript);
+    }
+    let infos = runs.iter().filter_map(|r| r.info.as_ref()).collect::<Vec<_>>();
+    if infos.len() == runs.len() {
+        report += &phase_summary(&infos, &runs.iter().map(|r| r.secs).collect::<Vec<_>>());
+    }
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    for (i, t) in transcripts.iter().enumerate() {
+        writeln!(
+            report,
+            "metal {} run {i}: {}",
+            check.name,
+            metal_run_problem(det, &golden, t).as_deref().unwrap_or("accepted")
+        )
+        .unwrap();
+    }
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+    for (i, t) in transcripts.iter().enumerate() {
+        if let Some(problem) = metal_run_problem(det, &golden, t) {
+            panic!(
+                "Metal {} run {i}: {problem}\n{report}{}",
+                check.name,
+                divergence_report("cpu", &golden, "metal", t)
+            );
+        }
+        if det {
+            let cpu_bytes = fs::read(golden_dir.join("proof.bin")).unwrap();
+            assert!(
+                bytes[i] == cpu_bytes,
+                "Metal {} run {i}: proof bytes differ from the CPU golden\n{report}",
+                check.name
+            );
+        }
+    }
+    let before = report.len();
+    compare_repeats(&format!("metal {}", check.name), &transcripts, &bytes, &mut report);
+    eprintln!("{}", &report[before..]);
+}
+
+fn rec_report_header(what: &str, runs: usize) -> String {
+    let mode = if deterministic_grind() { "det" } else { "race" };
+    format!(
+        "# T2' (V5) {what}, fixture {}, {runs} run(s), mode {mode}\n{}",
+        fixture_name(),
+        env_echo()
+    )
+}
+
+/// The wrap vk of a run against the node's (the shrink-wrap golden's, when it exists): the wrap
+/// program here is a copy of `sp1_prover`'s crate-private builder, so an equal vk shows it is the
+/// same program.
+fn check_wrap_vk(vk: &MachineVerifyingKey<OuterGC>, report: &mut String) {
+    let path = fixture_dir().join("shrinkwrap-cpu-det/proof.bin");
+    match fs::read(&path) {
+        Ok(b) => {
+            let node: sp1_hypercube::SP1WrapProof<OuterGC, sp1_hypercube::SP1PcsProofOuter> =
+                serde_json::from_slice(&b).unwrap();
+            assert!(node.vk == *vk, "the wrap vk differs from the node's ({})", path.display());
+            writeln!(report, "wrap vk equals the node's ({})", path.display()).unwrap();
+        }
+        Err(_) => writeln!(report, "wrap vk not compared (no {})", path.display()).unwrap(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "V5 CPU shrink shard runs; run via sp1-gpu/tools/metal/t2p/t2p.sh shrink-cpu"]
+async fn t2p_shrink_cpu() {
+    let runs = repeat_count(2);
+    let mut report = rec_report_header("CPU shrink-shard run", runs);
+    let shard = shrink_shard();
+    check_rec_summary(&shard, &mut report);
+    let prover = CpuShardProver::<PlainGC, SP1InnerPcs, SP1InnerPcsProver, ShrinkAirF>::new(
+        shrink_shard_verifier::<PlainGC>(),
+    );
+    let runs = shard_runs(
+        prove_rec_shard::<PlainGC, SP1SC<PlainGC, ShrinkAirF>, _>(
+            &prover, &shard, runs, "cpu", false,
+        )
+        .await,
+    );
+    rec_cpu_check(&SHRINK_CHECK, &runs, report);
+}
+
+#[tokio::test]
+#[ignore = "V5 Metal shrink shard runs; run via sp1-gpu/tools/metal/t2p/t2p.sh shrink-metal"]
+async fn t2p_shrink_metal() {
+    let runs = repeat_count(1);
+    let mut report = rec_report_header("Metal shrink-shard run", runs);
+    let shard = Arc::new(shrink_shard());
+    check_rec_summary(&shard, &mut report);
+    sp1_gpu_prover::check_gpu_sizing()
+        .unwrap_or_else(|e| panic!("the Metal prover refused this budget: {e}"));
+    let s = shard.clone();
+    let runs = sp1_gpu_cudart::run_in_place(move |scope| async move {
+        use sp1_prover::SP1ProverComponents;
+        // As `try_cuda_worker_builder_with_machine` builds the shrink prover.
+        let opts = sp1_gpu_prover::local_gpu_opts();
+        let verifier = sp1_gpu_prover::SP1CudaProverComponents::shrink_verifier();
+        let prover = sp1_gpu_prover::new_cuda_prover_with_buffers::<
+            SP1GlobalContext,
+            sp1_gpu_prover::CudaProverRecursionComponents,
+        >(
+            &verifier,
+            sp1_gpu_prover::SHRINK_TRACE_ALLOCATION,
+            sp1_gpu_prover::trace_buffer_count(),
+            sp1_gpu_prover::lazy_shrink_wrap_buffers(),
+            opts.recompute_gkr_trace,
+            opts.drop_ldes,
+            scope,
+        )
+        .await;
+        eprintln!("t2p: {}", memory_line("shrink prover built").trim_end());
+        prove_rec_shard::<PlainGC, SP1SC<PlainGC, ShrinkAirF>, _>(&prover, &s, runs, "metal", true)
+            .await
+    })
+    .await
+    .await
+    .unwrap();
+    rec_metal_check(&SHRINK_CHECK, &shard_runs(runs), report);
+}
+
+/// The wrap shard (its input is the shrink golden, its shape the shrink program's).
+async fn wrap_fixture(report: &mut String) -> RecShard {
+    let shrink = shrink_shard();
+    check_rec_summary(&shrink, report);
+    let heights = shrink_heights(shrink.program.clone()).await;
+    drop(shrink);
+    writeln!(report, "shrink preprocessed heights: {heights:?}").unwrap();
+    let shard = wrap_shard(heights);
+    check_rec_summary(&shard, report);
+    shard
+}
+
+#[tokio::test]
+#[ignore = "V5 CPU wrap shard runs; run via sp1-gpu/tools/metal/t2p/t2p.sh wrap-cpu"]
+async fn t2p_wrap_cpu() {
+    let runs = repeat_count(1);
+    let mut report = rec_report_header("CPU wrap-shard run", runs);
+    let shard = wrap_fixture(&mut report).await;
+    let prover = CpuShardProver::<
+        OuterGC,
+        sp1_hypercube::SP1OuterPcs,
+        sp1_hypercube::prover::SP1OuterPcsProver,
+        WrapAirF,
+    >::new(wrap_shard_verifier::<OuterGC>());
+    let runs = shard_runs(
+        prove_rec_shard::<OuterGC, SP1SC<OuterGC, WrapAirF>, _>(
+            &prover, &shard, runs, "cpu", false,
+        )
+        .await,
+    );
+    drop(prover);
+    check_wrap_vk(&runs[0].vk, &mut report);
+    rec_cpu_check(&WRAP_CHECK, &runs, report);
+}
+
+#[tokio::test]
+#[ignore = "V5 Metal wrap shard runs; run via sp1-gpu/tools/metal/t2p/t2p.sh wrap-metal"]
+async fn t2p_wrap_metal() {
+    let runs = repeat_count(1);
+    let mut report = rec_report_header("Metal wrap-shard run", runs);
+    let shard = Arc::new(wrap_fixture(&mut report).await);
+    sp1_gpu_prover::check_gpu_sizing()
+        .unwrap_or_else(|e| panic!("the Metal prover refused this budget: {e}"));
+    let s = shard.clone();
+    let runs = sp1_gpu_cudart::run_in_place(move |scope| async move {
+        use sp1_prover::SP1ProverComponents;
+        // As `try_cuda_worker_builder_with_machine` builds the wrap prover.
+        let opts = sp1_gpu_prover::local_gpu_opts();
+        let verifier = sp1_gpu_prover::SP1CudaProverComponents::wrap_verifier();
+        let prover = sp1_gpu_prover::new_cuda_prover_with_buffers::<
+            OuterGC,
+            sp1_gpu_prover::CudaProverWrapComponents,
+        >(
+            &verifier,
+            sp1_gpu_prover::WRAP_TRACE_ALLOCATION,
+            sp1_gpu_prover::trace_buffer_count(),
+            sp1_gpu_prover::lazy_shrink_wrap_buffers(),
+            opts.recompute_gkr_trace,
+            opts.drop_ldes,
+            scope,
+        )
+        .await;
+        eprintln!("t2p: {}", memory_line("wrap prover built").trim_end());
+        prove_rec_shard::<OuterGC, SP1SC<OuterGC, WrapAirF>, _>(&prover, &s, runs, "metal", true)
+            .await
+    })
+    .await
+    .await
+    .unwrap();
+    let runs = shard_runs(runs);
+    check_wrap_vk(&runs[0].vk, &mut report);
+    rec_metal_check(&WRAP_CHECK, &runs, report);
+}
+
+/// One shrink-wrap proof through a local node.
+struct WrapRun {
+    proof: sp1_hypercube::SP1WrapProof<OuterGC, sp1_hypercube::SP1PcsProofOuter>,
+    secs: f64,
+    mem: String,
+}
+
+impl WrapRun {
+    fn bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.proof).unwrap()
+    }
+
+    fn transcript(&self) -> Transcript {
+        record_wrap_transcript(&self.proof.vk, &self.proof.proof)
+    }
+}
+
+async fn shrink_wrap_runs(
+    node: &sp1_prover::worker::SP1LocalNode,
+    runs: usize,
+    label: &str,
+) -> Vec<WrapRun> {
+    let (rp, _) = compressed_golden();
+    let input = sp1_prover::worker::SP1Proof::Compressed(Box::new(rp));
+    let mut out = Vec::new();
+    for i in 0..runs {
+        let t = Instant::now();
+        let proof = node
+            .shrink_wrap(&input)
+            .await
+            .unwrap_or_else(|e| panic!("{label} shrink-wrap proof {i}: {e:#}"));
+        let secs = t.elapsed().as_secs_f64();
+        let mem = memory_line(&format!("after {label} shrink-wrap run {i}"));
+        eprintln!("t2p: {label} shrink-wrap run {i}: {secs:.2} s");
+        out.push(WrapRun { proof, secs, mem });
+    }
+    out
+}
+
+fn shrink_wrap_report(label: &str, runs: &[WrapRun], transcripts: &[Transcript]) -> String {
+    let mut s = String::new();
+    for (i, (r, t)) in runs.iter().zip(transcripts).enumerate() {
+        writeln!(
+            s,
+            "{label} run {i}: {:.2} s, {} events, {} grind checks, stages {:?}, replay verdict {}",
+            r.secs,
+            t.events.len(),
+            t.grind_count(),
+            t.stage_counts(),
+            t.error.as_deref().unwrap_or("ok"),
+        )
+        .unwrap();
+        s += &r.mem;
+    }
+    let secs = runs.iter().skip(1).map(|r| r.secs).collect::<Vec<_>>();
+    if !secs.is_empty() {
+        let (min, med, max) = min_median_max(&secs);
+        writeln!(
+            s,
+            "{label} shrink-wrap time, runs 1..: min {min:.2} / median {med:.2} / max {max:.2} s"
+        )
+        .unwrap();
+    }
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "V5 CPU shrink-wrap proof; run via sp1-gpu/tools/metal/t2p/t2p.sh shrinkwrap-cpu"]
+async fn t2p_shrinkwrap_cpu() {
+    let runs = repeat_count(1);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = fixture_dir().join(format!("shrinkwrap-cpu-{mode}"));
+    let mut report = rec_report_header("CPU shrink-wrap proof", runs);
+    // As V4's CPU node: one core worker and one recursion prover worker unless set.
+    let builder = sp1_prover::worker::cpu_worker_builder_with_machine(RiscvAir::machine())
+        .with_core_opts(compress_opts(false))
+        .with_config(|c| {
+            if std::env::var_os("SP1_WORKER_NUM_CORE_WORKERS").is_none() {
+                c.prover_config.core_prover_config.num_core_workers = 1;
+            }
+            if std::env::var_os("SP1_WORKER_NUM_RECURSION_PROVER_WORKERS").is_none() {
+                c.prover_config.recursion_prover_config.num_recursion_prover_workers = 1;
+            }
+        });
+    let node = sp1_prover::worker::SP1LocalNodeBuilder::from_worker_client_builder(builder)
+        .build()
+        .await
+        .expect("CPU node");
+    let proofs = shrink_wrap_runs(&node, runs, "cpu").await;
+    let transcripts = proofs.iter().map(WrapRun::transcript).collect::<Vec<_>>();
+    let bytes = proofs.iter().map(WrapRun::bytes).collect::<Vec<_>>();
+    report += &shrink_wrap_report("cpu", &proofs, &transcripts);
+    compare_repeats("cpu shrink-wrap", &transcripts, &bytes, &mut report);
+    cpu_golden(&out_dir, &transcripts[0], &bytes[0], det, &mut report);
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "V5 Metal shrink-wrap proof; run via sp1-gpu/tools/metal/t2p/t2p.sh shrinkwrap-metal"]
+async fn t2p_shrinkwrap_metal() {
+    let runs = repeat_count(1);
+    let det = deterministic_grind();
+    let mode = if det { "det" } else { "race" };
+    let out_dir = fixture_dir().join(format!("shrinkwrap-metal-{mode}"));
+    let mut report = rec_report_header("Metal shrink-wrap proof", runs);
+    // In the deterministic-grind mode the CPU golden must exist; in race mode it is optional (the
+    // shrink proof's first grind already differs, so only the verdict is compared).
+    let golden_dir = fixture_dir().join(format!("shrinkwrap-cpu-{mode}"));
+    let golden = fs::read_to_string(golden_dir.join("transcript.txt"))
+        .ok()
+        .map(|text| Transcript::from_text(&text));
+    assert!(
+        !det || golden.is_some(),
+        "no CPU golden in {} (run shrinkwrap-cpu)",
+        golden_dir.display()
+    );
+    let proofs = sp1_gpu_cudart::run_in_place(move |scope| async move {
+        let builder =
+            sp1_gpu_prover::try_cuda_worker_builder_with_machine(scope, RiscvAir::machine())
+                .await
+                .unwrap_or_else(|e| panic!("the Metal worker refused this budget: {e}"));
+        let node = sp1_prover::worker::SP1LocalNodeBuilder::from_worker_client_builder(builder)
+            .build()
+            .await
+            .expect("Metal node");
+        eprintln!("t2p: {}", memory_line("Metal node built").trim_end());
+        shrink_wrap_runs(&node, runs, "metal").await
+    })
+    .await
+    .await
+    .unwrap();
+    let transcripts = proofs.iter().map(WrapRun::transcript).collect::<Vec<_>>();
+    let bytes = proofs.iter().map(WrapRun::bytes).collect::<Vec<_>>();
+    report += &shrink_wrap_report("metal", &proofs, &transcripts);
+    for (i, t) in transcripts.iter().enumerate() {
+        write_text(&out_dir.join(format!("transcript-{i}.txt")), &t.to_text());
+        if let Some(golden) = &golden {
+            report += &divergence_report("cpu", golden, "metal", t);
+        }
+    }
+    writeln!(report, "peak RSS {:.2} GiB", gib(peak_rss_bytes())).unwrap();
+    let cpu_bytes = det.then(|| fs::read(golden_dir.join("proof.bin")).unwrap());
+    let mut problems = Vec::new();
+    for (i, t) in transcripts.iter().enumerate() {
+        let problem = if let Some(e) = &t.error {
+            Some(format!("the wrap shard verifier rejects it: {e}"))
+        } else if let (Some(golden), Some(cpu_bytes)) = (&golden, &cpu_bytes) {
+            metal_run_problem(true, golden, t).or_else(|| {
+                (bytes[i] != *cpu_bytes)
+                    .then(|| "proof bytes differ from the CPU golden".to_string())
+            })
+        } else {
+            None
+        };
+        writeln!(report, "metal shrink-wrap run {i}: {}", problem.as_deref().unwrap_or("accepted"))
+            .unwrap();
+        if let Some(p) = problem {
+            problems.push(format!("run {i}: {p}"));
+        }
+    }
+    write_text(&out_dir.join(format!("report-{}.txt", std::process::id())), &report);
+    eprintln!("{report}");
+    assert!(problems.is_empty(), "{problems:?}\n{report}");
+    if det {
+        let before = report.len();
+        compare_repeats("metal shrink-wrap", &transcripts, &bytes, &mut report);
+        eprintln!("{}", &report[before..]);
+    }
+}
+
+/// The MultiField32 recording challenger (V5) is transparent: random programs over the whole API,
+/// BN254 digests included, give the plain challenger's outputs and its final state; its grind
+/// returns a witness the plain challenger accepts and records the grind marker, the witness and
+/// the bits sample.
+#[test]
+fn recording_outer_challenger_is_transparent() {
+    let mut seed: u64 = 0x0b_254f_5eed;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let log = Log::default();
+    for case in 0..200 {
+        let mut plain = OuterGC::default_challenger();
+        let mut rec = RecordingChallengerOf::<OuterGC>::recording(&log);
+        for _ in 0..(next() % 60) {
+            match next() % 8 {
+                0 => {
+                    let v = Felt::from_canonical_u32((next() % 0x7f00_0001) as u32);
+                    plain.observe(v);
+                    rec.observe(v);
+                }
+                1 => {
+                    // A digest: one BN254 element, observed as four base-field elements.
+                    let d: OuterDigest = [slop_bn254::Bn254Fr::from_canonical_u64(next())].into();
+                    plain.observe(d);
+                    rec.observe(d);
+                }
+                2 => {
+                    let e = Ext::from_canonical_u32((next() % 1000) as u32);
+                    plain.observe_ext_element(e);
+                    rec.observe_ext_element(e);
+                }
+                3 => {
+                    let a: Felt = plain.sample();
+                    let b: Felt = rec.sample();
+                    assert_eq!(a, b, "case {case}");
+                }
+                4 => {
+                    let a: Ext = plain.sample_ext_element();
+                    let b: Ext = rec.sample_ext_element();
+                    assert_eq!(a, b, "case {case}");
+                }
+                5 => {
+                    let bits = (next() % 31) as usize;
+                    assert_eq!(plain.sample_bits(bits), rec.sample_bits(bits), "case {case}");
+                }
+                6 => {
+                    let bits = (next() % 4) as usize;
+                    let w = Felt::from_canonical_u32((next() % 64) as u32);
+                    assert_eq!(plain.check_witness(bits, w), rec.check_witness(bits, w));
+                }
+                _ => {
+                    let data: Vec<Felt> =
+                        (0..(next() % 20)).map(Felt::from_canonical_u64).collect();
+                    VariableLengthChallenger::<Felt, OuterDigest>::observe_variable_length_slice(
+                        &mut plain, &data,
+                    );
+                    VariableLengthChallenger::<Felt, OuterDigest>::observe_variable_length_slice(
+                        &mut rec, &data,
+                    );
+                }
+            }
+        }
+        assert_eq!(OuterGC::state(&plain), OuterGC::state(rec.inner()), "case {case}");
+    }
+    assert!(!log.events().is_empty());
+
+    let log = Log::default();
+    let mut rec = RecordingChallengerOf::<OuterGC>::recording(&log);
+    let mut plain = OuterGC::default_challenger();
+    for i in 0..5u32 {
+        rec.observe(Felt::from_canonical_u32(i));
+        plain.observe(Felt::from_canonical_u32(i));
+    }
+    let w = rec.grind(8);
+    assert!(plain.check_witness(8, w));
+    assert_eq!(OuterGC::state(&plain), OuterGC::state(rec.inner()));
+    let events = log.events();
+    let n = events.len();
+    assert_eq!(events[n - 3].op, Op::Grind { bits: 8 });
+    assert_eq!(events[n - 2].op, Op::Observe(w.as_canonical_u32()));
+    assert!(matches!(events[n - 1].op, Op::SampleBits { bits: 8, value: 0, .. }));
+}
+
+/// A positive control for the transparency test above: a recorder that observed a digest's four
+/// base-field elements in the wrong order ends in another state.
+#[test]
+fn outer_digest_felts_order_matters() {
+    let d: OuterDigest = [slop_bn254::Bn254Fr::from_canonical_u64(0x1234_5678_9abc_def0)].into();
+    let felts = OuterGC::digest_felts(&d);
+    assert_eq!(felts.len(), OUTER_F_ELMS_PER_DIGEST_ELEMENT);
+    let mut plain = OuterGC::default_challenger();
+    plain.observe(d);
+    let mut reversed = OuterGC::default_challenger();
+    for f in felts.iter().rev() {
+        reversed.observe(*f);
+    }
+    let mut same = OuterGC::default_challenger();
+    for f in &felts {
+        same.observe(*f);
+    }
+    assert_eq!(OuterGC::state(&plain), OuterGC::state(&same));
+    let a: Felt = plain.sample();
+    let b: Felt = reversed.sample();
+    assert_ne!(a, b);
 }
