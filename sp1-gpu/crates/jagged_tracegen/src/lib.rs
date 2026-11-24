@@ -1784,6 +1784,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     prefetcher: Option<&TracePrefetcher>,
 ) -> MainTraces<A> {
     // Start generating traces on host.
+    tracegen_profile_stage("tracegen_host");
     let (host_phase_tracegen, host_phase_shape_info, _) =
         host_main_tracegen(machine, buffer.as_ptr() as usize, buffer.capacity(), 0, record.clone())
             .await;
@@ -1842,6 +1843,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
     // - Generating traces on the device.
+    tracegen_profile_stage("tracegen_device");
     let (traces, public_values, lookup_counts) = device_main_tracegen(
         device_airs,
         host_traces,
@@ -1855,6 +1857,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &traces);
 
+    tracegen_profile_stage("tracegen_jagged");
     copy_main_jagged_traces(
         traces,
         &mut trace_buffer,
@@ -1897,6 +1900,16 @@ pub async fn main_tracegen_permit<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>
     .await
 }
 
+/// Names the `SP1_METAL_PROFILE` stage (docs/metal-port/PLAN.md V5): the host, device and jagged
+/// parts of a shard's tracegen, so that its host waits are counted per part. A no-op off macOS
+/// and on macOS builds of the other backends.
+fn tracegen_profile_stage(name: &str) {
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage(name);
+    #[cfg(not(target_os = "macos"))]
+    let _ = name;
+}
+
 /// Does tracegen for both preprocessed and main.
 ///
 /// TODO: output a `MainTraceData` (from shard_prover/types.rs)
@@ -1914,6 +1927,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     prover_permits: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
+    tracegen_profile_stage("tracegen_host");
     let (prep_host_phase_tracegen, start_idx) = host_preprocessed_tracegen(
         machine,
         buffer.as_ptr() as usize,
@@ -1949,6 +1963,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
     // - Generating traces on the device.
+    tracegen_profile_stage("tracegen_device");
 
     let (preprocessed_traces, (main_traces, public_values, lookup_counts)) = join!(
         device_preprocessed_tracegen(program, prep_host_phase_tracegen, backend),
@@ -1965,6 +1980,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &main_traces);
 
+    tracegen_profile_stage("tracegen_jagged");
     let mut jagged_mle = allocate_and_initialize_traces(
         preprocessed_traces,
         max_trace_size,
@@ -2107,6 +2123,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     // on the device into the shard's traces instead of generating (and uploading) them again.
     // The traces are the same.
     drop(program);
+    tracegen_profile_stage("tracegen_host");
     let (
         main_host_phase_tracegen,
         HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set, .. },
@@ -2117,6 +2134,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     let permit =
         prover_permits.acquire().instrument(tracing::debug_span!("acquire")).await.unwrap();
 
+    tracegen_profile_stage("tracegen_device");
     let (main_traces, public_values, lookup_counts) = device_main_tracegen(
         main_host_phase_tracegen.device_airs,
         main_host_phase_tracegen.host_traces,
@@ -2130,6 +2148,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &main_traces);
 
+    tracegen_profile_stage("tracegen_jagged");
     let mut jagged_mle =
         copy_preprocessed_into(preprocessed, max_trace_size, MAX_COLS_PER_TRACE, backend);
 

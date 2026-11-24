@@ -151,6 +151,11 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
             Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
         };
         let prep_cache = PrepCache::new(backend.clone());
+        // Metal (docs/metal-port/PLAN.md V5): the idle buffers are freed before gnark proves.
+        #[cfg(target_os = "macos")]
+        if sp1_gpu_cudart::sys::BACKEND == "metal" {
+            crate::idle_trace_buffers::register(Arc::downgrade(&trace_buffers));
+        }
         Self {
             inner: Arc::new(CudaShardProverInner {
                 trace_buffers,
@@ -363,6 +368,9 @@ where
         .instrument(tracing::debug_span!("generate all traces", cached = cached.is_some()))
         .await;
 
+        // Metal: the setup (the preprocessed commit) is its own phase, apart from tracegen (V5).
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("setup");
         let (pk, vk) = if let Some(entry) = &cached {
             (
                 CudaShardProverData::from_shared(entry.shared.clone(), vec![trace_data]),

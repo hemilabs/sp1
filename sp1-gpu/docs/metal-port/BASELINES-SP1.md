@@ -766,3 +766,17 @@ same for fib and zkop (both shrink and wrap shards have the same shape for both)
 | Wrap shard, Metal phases (median, 19 runs, zkop) | — | tracegen **2016 ms** (host, G0), commit **2768 ms**, logup_gkr 113, zerocheck 31, jagged_sumcheck 19, jagged_eval 59, basefold **2409 ms** | peak GPU-resident **5.71 GiB**; `phys_footprint` 7.0–7.4 GiB; pinned wrap buffer **95.3 %** (81,331,856 of 85,376,340), device dense 95.8 % |
 | Shrink + wrap through `SP1LocalNode::shrink_wrap` (in-process, from the compressed golden) | 89.3–93.5 s det | **7.72–7.74 s** det, 7.53–8.06 s race (runs 1–19 / 1–9) | Metal process (whole worker) `phys_footprint` ≤ 14.3 GiB; CPU peak RSS 20.2 GiB |
 | Groth16 through `sp1-gpu-server-metal`, zkop-mix(200), client time (non-hybrid: Metal core, compress, shrink, wrap; gnark CPU) | hybrid (V2) 113.1 s cold / STARK part 84.7 s | **26.7–27.8 s** (wrap time = Groth16 − compressed = 23.3–24.9 s, derived); gnark "Generating proof" 14.2–14.5 s | server `metal-mem`: GPU-resident peak **15.70 GiB** at the 16 GiB budget, **13.61 GiB** at 14 GiB (the pool adapts); `phys_footprint` lifetime max 20.0 / 19.0 GiB |
+
+#### W3 V5 fix round 1 (2026-11-24, same machine, load average 8–16; logs `scratch/sp1/W3/V5/r1/logs/`)
+
+The wrap shard's former "tracegen 2016 ms" was tracegen plus the setup (the wrap program's
+preprocessed BN254 commit), which fix round 1 marks as its own phase. Host waits from
+`SP1_METAL_PROFILE=1 T2P_DET=1 T2P_REPEAT=3 t2p.sh wrap-metal fib`, divided by 3.
+
+| What | Metal | Notes |
+|---|---|---|
+| Wrap shard phases (median, 3–5 runs, fib and zkop) | tracegen **158 ms**, setup **1858 ms**, commit 2769, logup_gkr 113, zerocheck 31, jagged_sumcheck 19, jagged_eval 59, basefold 2415; prove_shard 7.43 s | setup and commit each wait once for the GPU (1870 / 2776 ms a shard: BN254 Poseidon2 Merkle trees); tracegen waits once (`tracegen_jagged`, 8 ms) |
+| Wrap shard host waits / launches / blits (per shard) | **475** waits (7.28 s blocked, all copy readbacks), 1953 launches, 121 blits (405 MB) | by stage: logup_gkr_sumcheck 333 waits / 86 ms (host rounds, E-W2-10a), basefold_query 48 / 291 ms, basefold_commit_phase 46 / 2085 ms, zerocheck 22 / 31 ms, jagged_sumcheck 15 / 19 ms, setup 1 / 1870 ms, commit 1 / 2776 ms |
+| Groth16 through the server, zkop-mix(200), 16 GiB budget, 6 proofs (3 processes × 2) | **26.4–27.5 s** client; compressed 2.92–2.95 s | the server now also frees the provers' idle pinned trace buffers before gnark (1494 MiB) |
+| Server GPU-resident after the release before gnark | **4.21–4.32 GiB** (was 5.78) | live device 4306–4426 MiB, of which 5 × (544 + 256 + 68) MiB are the five recursion compose/deferred keys; pinned 0 |
+| Gnark phase, process group `phys_footprint` (server + gnark CPU helper, sampled each second) | **20.66–21.83 GiB** (was 22.18 here, 22.96 in the review) | server 7.7–7.9 GiB during gnark (was 9.1–9.2), helper 13.0–13.95 GiB; a 24 GB Mac has 22.35 GiB |

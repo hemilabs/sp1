@@ -25,8 +25,11 @@
 #   shrink-metal    V5: the same shrink shard with the Metal shrink prover, against that golden
 #   wrap-cpu        V5: the wrap program's shard (BN254, MultiField32 challenger), fed
 #                   <fixture>/shrink-cpu-det/proof.bin, with the CPU wrap prover, T2P_REPEAT runs
-#                   (default 1), golden <fixture>/wrap-cpu-<mode>/ (needs ~25 GiB of host memory)
-#   wrap-metal      V5: the same wrap shard with the Metal wrap prover, against that golden
+#                   (default 1), golden <fixture>/wrap-cpu-<mode>/ (needs ~25 GiB of host memory);
+#                   needs <fixture>/shrinkwrap-cpu-det/proof.bin (the node's wrap vk, compared), so run
+#                   shrinkwrap-cpu first
+#   wrap-metal      V5: the same wrap shard with the Metal wrap prover, against that golden (and the
+#                   node's wrap vk, as wrap-cpu)
 #   shrinkwrap-cpu  V5: SP1LocalNode::shrink_wrap of the compressed golden with the CPU components,
 #                   T2P_REPEAT runs (default 1), golden <fixture>/shrinkwrap-cpu-<mode>/
 #   shrinkwrap-metal V5: the same with the Metal worker (the server's builder), against that golden

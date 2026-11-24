@@ -170,6 +170,39 @@ pub fn metal_alloc_resident_bytes() -> Option<(u64, u64)> {
     None
 }
 
+/// What the Metal allocator's GPU-resident bytes are made of, as one line: live device bytes (and
+/// their largest size classes), cached, pinned host, registered host and releasing bytes; `None`
+/// on macOS builds of the other backends. For the G-MEM breakdown of what stays resident while
+/// gnark proves (docs/metal-port/PLAN.md V5).
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_alloc_breakdown() -> Option<String> {
+    let s = metal::alloc::stats();
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let sizes = metal::alloc::live_block_sizes();
+    let largest = sizes
+        .iter()
+        .take(8)
+        .map(|(size, n)| format!("{n} x {:.1}", mib(*size)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "live device {:.0} MiB in {} blocks (largest MiB: {largest}), cached {:.0} MiB, pinned host \
+         {:.0} MiB, registered {:.0} MiB, releasing {:.0} MiB",
+        mib(s.live_device_bytes),
+        s.live_device_blocks,
+        mib(s.cached_bytes),
+        mib(s.host_bytes),
+        mib(s.registered_bytes),
+        mib(s.releasing_bytes),
+    ))
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_alloc_breakdown() -> Option<String> {
+    None
+}
+
 pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;

@@ -202,13 +202,18 @@ pub trait Recordable:
 {
     /// The base-field elements the challenger observes for `digest`, in order.
     fn digest_felts(digest: &Self::Digest) -> Vec<Felt>;
-    /// `digest` with element `i` (where it has several) increased by one.
+    /// `digest` with element `i` increased by one; a one-element digest (BN254) always has its
+    /// element 0 increased.
     fn bump_digest(digest: &mut Self::Digest, i: usize);
+    /// The positive control's label for `bump_digest(main_commitment, 3)`: the element it changes.
+    const MAIN_COMMITMENT_CONTROL: &'static str;
     /// The challenger's whole state (sponge, pending inputs, ready outputs).
     fn state(challenger: &Self::Challenger) -> String;
 }
 
 impl Recordable for PlainGC {
+    const MAIN_COMMITMENT_CONTROL: &'static str = "main_commitment[3]";
+
     fn digest_felts(digest: &Self::Digest) -> Vec<Felt> {
         digest.to_vec()
     }
@@ -230,6 +235,8 @@ type OuterDigest = slop_symmetric::Hash<Felt, slop_bn254::Bn254Fr, 1>;
 const OUTER_F_ELMS_PER_DIGEST_ELEMENT: usize = 4;
 
 impl Recordable for OuterGC {
+    const MAIN_COMMITMENT_CONTROL: &'static str = "main_commitment[0] (its one BN254 element)";
+
     fn digest_felts(digest: &Self::Digest) -> Vec<Felt> {
         digest
             .into_iter()
@@ -683,9 +690,8 @@ pub fn divergence_report(a_name: &str, a: &Transcript, b_name: &str, b: &Transcr
     let start = d.index.saturating_sub(4);
     writeln!(s, "  context (equal in both):").unwrap();
     let runs = transcript_runs(&a.events);
-    for i in start..d.index {
-        let e = &a.events[i];
-        writeln!(s, "    {i}\t{}\trun {}\t{}", e.stage, runs[i], e.op.text()).unwrap();
+    for (i, (e, run)) in a.events.iter().zip(&runs).enumerate().take(d.index).skip(start) {
+        writeln!(s, "    {i}\t{}\trun {}\t{}", e.stage, run, e.op.text()).unwrap();
     }
     s
 }
@@ -1518,7 +1524,7 @@ fn mutated_proofs<P: Recordable>(proof: &CoreProof<P>) -> Vec<Control<P>> {
 
     let mut p = proof.clone();
     P::bump_digest(&mut p.main_commitment, 3);
-    push("main_commitment[3]", "header", None, p);
+    push(P::MAIN_COMMITMENT_CONTROL, "header", None, p);
 
     let rounds = proof.logup_gkr_proof.round_proofs.len();
     for k in [0, rounds / 2] {
@@ -4002,7 +4008,7 @@ fn rec_report_header(what: &str, runs: usize) -> String {
     )
 }
 
-/// The wrap vk of a run against the node's (the shrink-wrap golden's, when it exists): the wrap
+/// The wrap vk of a run against the node's (the shrink-wrap golden's, required): the wrap
 /// program here is a copy of `sp1_prover`'s crate-private builder, so an equal vk shows it is the
 /// same program.
 fn check_wrap_vk(vk: &MachineVerifyingKey<OuterGC>, report: &mut String) {
@@ -4014,7 +4020,13 @@ fn check_wrap_vk(vk: &MachineVerifyingKey<OuterGC>, report: &mut String) {
             assert!(node.vk == *vk, "the wrap vk differs from the node's ({})", path.display());
             writeln!(report, "wrap vk equals the node's ({})", path.display()).unwrap();
         }
-        Err(_) => writeln!(report, "wrap vk not compared (no {})", path.display()).unwrap(),
+        // Required: the wrap program here is a copy of sp1-prover's crate-private builder, and
+        // only the node's vk shows that the copy builds the same program (V5 review).
+        Err(e) => panic!(
+            "no node wrap vk to compare with ({}: {e}); run `T2P_DET=1 t2p.sh shrinkwrap-cpu \
+             <fixture>` first",
+            path.display()
+        ),
     }
 }
 
