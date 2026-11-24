@@ -287,7 +287,7 @@ mod tests {
                 }
             }
             let out_bytes = (batch_size * (d << log_blowup) * 4) as f64;
-            println!(
+            eprintln!(
                 "coset dft best: {:.2} ms, {:.1} GB/s of output",
                 best * 1e3,
                 out_bytes / best / 1e9

@@ -361,6 +361,11 @@ where
         GC::Challenger: DeviceGrindingChallenger<Witness = GC::F>,
     {
         let scope = mles.dense().dense.backend().clone();
+        // The Metal backend's SP1_METAL_PROFILE stages of the PCS opening (docs/metal-port I5,
+        // E-W1b-6): codeword encode, batch grind and batching here, then the commit phase and the
+        // query phase below.
+        #[cfg(target_os = "macos")]
+        sp1_gpu_cudart::sys::metal_profile_stage("basefold_batch");
         // Sub-phase markers: attribute basefold_prove's per-shard peak (5090
         // 100K = +6.75 GiB delta) across {codeword_encode, batch,
         // commit_phase, query}. See sp1_gpu_cudart::vram_snapshot_mib doc.
@@ -457,6 +462,8 @@ where
 
         challenger.observe(Felt::from_canonical_usize(eval_point.dimension()));
         sp1_gpu_cudart::vram_reset_peak();
+        #[cfg(target_os = "macos")]
+        sp1_gpu_cudart::sys::metal_profile_stage("basefold_commit_phase");
         for _ in 0..eval_point.dimension() {
             // Compute claims for `g(X_0, X_1, ..., X_{d-1}, 0)` and `g(X_0, X_1, ..., X_{d-1}, 1)`.
             let last_coord = eval_point.remove_last_coordinate();
@@ -498,6 +505,8 @@ where
         );
         sp1_gpu_cudart::vram_reset_peak();
 
+        #[cfg(target_os = "macos")]
+        sp1_gpu_cudart::sys::metal_profile_stage("basefold_query");
         let final_poly = self.final_poly(current_codeword);
         challenger.observe_ext_element(final_poly);
 

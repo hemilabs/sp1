@@ -100,7 +100,18 @@ impl<F: DeviceCopy + Field> DevicePoint<F> {
             eq.assume_init();
             let block_dim = 256;
             let grid_dim = ((1 << dimension) as u32).div_ceil(block_dim);
-            let args = args!(eq.as_mut_ptr(), self.as_ptr(), dimension);
+            // Metal arm (docs/metal-port/PLAN.md H3; I5, G-VAL): a point of dimension 0 (the
+            // zerocheck's and the FRI commit phase's last rounds) is a zero-capacity `Buffer` whose
+            // address is a small dangling `NonNull`, which the `SP1_METAL_DEBUG` residency check
+            // reports as unresolved. The kernel reads no point coordinate for dimension 0, so on
+            // Metal it gets null, which the check accepts (as I4b's `point_ptr`). CUDA, HIP and
+            // SYCL pass the buffer's address as before.
+            let point_ptr = if crate::sys::BACKEND == "metal" && dimension == 0 {
+                std::ptr::null()
+            } else {
+                self.as_ptr()
+            };
+            let args = args!(eq.as_mut_ptr(), point_ptr, dimension);
             self.backend()
                 .launch_kernel(
                     <TaskScope as PartialLagrangeKernel<F>>::partial_lagrange_kernel(),
