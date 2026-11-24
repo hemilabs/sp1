@@ -12,11 +12,12 @@
 //!   `SP1_GROTH16_QUEUE_DIR` or `SP1_GROTH16_CPU_HELPER` is set. Elsewhere, as for a library user
 //!   of the SDK, final wraps run unqueued, as upstream SP1's do.
 //! - A slot is a lock file, `.sp1_groth16_slot<i>.lock` under `SP1_GROTH16_QUEUE_DIR` (default
-//!   `/run/lock` where this user can write to it, else `/dev/shm`, else the temp dir). Holding a
-//!   slot means holding an exclusive lock on its file (`flock`; `LockFileEx` on Windows), which
-//!   the system releases once every process holding the descriptor has exited, however they exit.
-//!   On Unix, helpers spawned through `subprocess` inherit the descriptor, so a slot outlives a
-//!   parent that dies before its helper; on Windows it does not.
+//!   `/run/lock` where this user can write to it, else `/dev/shm`, else the temp dir; on macOS
+//!   `/private/tmp`, else the temp dir, see [`default_dir`]). Holding a slot means holding an
+//!   exclusive lock on its file (`flock`; `LockFileEx` on Windows), which the system releases once
+//!   every process holding the descriptor has exited, however they exit. On Unix, helpers spawned
+//!   through `subprocess` inherit the descriptor, so a slot outlives a parent that dies before its
+//!   helper; on Windows it does not.
 //! - `SP1_GROTH16_SLOTS` sets the number of slots; 0 disables the limit. The default is one slot
 //!   per 48 GiB of host RAM, at least one. Every process on the host must agree on it: a process
 //!   allowed two slots can take slot 1 while a process allowed one holds slot 0.

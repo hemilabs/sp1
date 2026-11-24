@@ -11,9 +11,11 @@ use std::path::Path;
 ///
 /// On macOS, where there is no `/proc` and no cgroup, it is what [`set_unified_memory_query`]
 /// registered (the Metal prover registers one; docs/metal-port/PLAN.md E-W0-10), and without one
-/// the host's free, inactive, purgeable and speculative memory from the Mach VM statistics
+/// the host's free (speculative included) and inactive memory from the Mach VM statistics
 /// (docs/metal-port/PLAN.md V2, S10): the figure for processes without a Metal prover, such as
-/// the Groth16 CPU helper.
+/// the Groth16 CPU helper and CPU-only provers. Before V2 it was unknown there; sp1-prover's
+/// `release_recycled_event_buffers_if_short` (below 64 GiB) and `default_record_turns` now read
+/// the Mach figure on such a Mac (PARITY.md, V2 rows).
 pub fn available() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {

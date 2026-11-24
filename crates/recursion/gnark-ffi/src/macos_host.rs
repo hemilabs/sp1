@@ -5,9 +5,17 @@
 //! `/run/lock`; the callers say what they do instead.
 //!
 //! Raw system calls, declared here, so the module needs no crate beyond `std`.
+//!
+//! Only [`available`] is used without the `native` feature (by `host_memory`); the rest serve the
+//! native-only final-wrap modules (`groth16_queue`, `gpu_cache`, `cpu_helper`) and is built with
+//! them.
 
-use std::ffi::{c_char, c_int, c_void, CStr, OsString};
+#[cfg(feature = "native")]
+use std::ffi::OsString;
+use std::ffi::{c_char, c_int, c_void, CStr};
+#[cfg(feature = "native")]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(feature = "native")]
 use std::path::PathBuf;
 
 extern "C" {
@@ -20,12 +28,17 @@ extern "C" {
     ) -> c_int;
     fn mach_host_self() -> u32;
     fn host_statistics64(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+    fn mach_port_deallocate(task: u32, name: u32) -> c_int;
+    /// What `mach_task_self()` (a macro in `<mach/mach_init.h>`) reads.
+    static mach_task_self_: u32;
+    #[cfg(feature = "native")]
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
 }
 
 /// `HOST_VM_INFO64` (`<mach/host_info.h>`).
 const HOST_VM_INFO64: c_int = 4;
 /// `PROC_PIDPATHINFO_MAXSIZE` (`<sys/proc_info.h>`).
+#[cfg(feature = "native")]
 const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
 /// The leading fields of `vm_statistics64` (`<mach/vm_statistics.h>`), which every revision of the
@@ -74,6 +87,7 @@ fn sysctl_u64(name: &CStr) -> Option<u64> {
 }
 
 /// A string sysctl, or `None` if the call fails.
+#[cfg(feature = "native")]
 fn sysctl_string(name: &CStr) -> Option<String> {
     let mut buf = [0u8; 256];
     let mut len = buf.len();
@@ -90,40 +104,58 @@ fn sysctl_string(name: &CStr) -> Option<String> {
 }
 
 /// Host RAM in bytes (`hw.memsize`), for what reads `MemTotal` on Linux.
+#[cfg(any(feature = "native", test))]
 pub(crate) fn memsize() -> Option<u64> {
     sysctl_u64(c"hw.memsize").filter(|&bytes| bytes > 0)
 }
 
-/// Memory the host can still give a process, in bytes, for what reads `MemAvailable` on Linux:
-/// free, inactive, purgeable and speculative pages (`host_statistics64(HOST_VM_INFO64)`), which
-/// the kernel hands out before it compresses or swaps anything, times the page size
-/// (`hw.pagesize`). Like `MemAvailable`, it counts clean page cache as available.
-pub(crate) fn available() -> Option<u64> {
-    let page_size = sysctl_u64(c"hw.pagesize").filter(|&size| size > 0)?;
+/// The host's VM statistics (`host_statistics64(HOST_VM_INFO64)`), or `None` if the call fails or
+/// writes fewer words than [`VM_STATS_FIELDS_WORDS`].
+fn vm_statistics() -> Option<VmStatistics64> {
     // SAFETY: all-zero is a valid `VmStatistics64` (plain integers).
     let mut stats: VmStatistics64 = unsafe { std::mem::zeroed() };
     let mut count = (std::mem::size_of::<VmStatistics64>() / 4) as u32;
-    // SAFETY: `stats` is valid for `count` 32-bit words of writes; the host port is this task's.
+    // SAFETY: takes nothing; returns a send right to the host port, which this task now holds.
+    let host = unsafe { mach_host_self() };
+    // SAFETY: `stats` is valid for `count` 32-bit words of writes; `host` is the host port.
     let rc = unsafe {
         host_statistics64(
-            mach_host_self(),
+            host,
             HOST_VM_INFO64,
             (&mut stats as *mut VmStatistics64).cast(),
             &mut count,
         )
     };
-    if rc != 0 || count < VM_STATS_FIELDS_WORDS {
-        return None;
-    }
-    let pages = u64::from(stats.free_count)
-        + u64::from(stats.inactive_count)
-        + u64::from(stats.purgeable_count)
-        + u64::from(stats.speculative_count);
-    Some(pages * page_size)
+    // `mach_host_self` added a user reference to the send right; give it back, so that repeated
+    // calls do not accumulate them.
+    // SAFETY: `host` is a send right this task holds; `mach_task_self_` is this task's port.
+    unsafe { mach_port_deallocate(mach_task_self_, host) };
+    (rc == 0 && count >= VM_STATS_FIELDS_WORDS).then_some(stats)
+}
+
+/// The pages [`available`] counts: the free queue, whose `free_count` already includes the
+/// speculative pages (`vm_stat` prints `free_count - speculative_count` as "Pages free" and the
+/// speculative ones on a line of their own), and the inactive queue. Purgeable pages are not
+/// added: they sit in the active and inactive queues already, so adding `purgeable_count` would
+/// count the inactive ones twice and the active ones (which the kernel takes only under pressure)
+/// as free.
+fn available_pages(stats: &VmStatistics64) -> u64 {
+    u64::from(stats.free_count) + u64::from(stats.inactive_count)
+}
+
+/// Memory the host can still give a process, in bytes, for what reads `MemAvailable` on Linux:
+/// free (speculative included) and inactive pages, which the kernel hands out before it
+/// compresses or swaps anything, times the page size (`hw.pagesize`): `vm_stat`'s "Pages free" +
+/// "Pages speculative" + "Pages inactive". Like `MemAvailable`, it counts clean page cache as
+/// available.
+pub(crate) fn available() -> Option<u64> {
+    let page_size = sysctl_u64(c"hw.pagesize").filter(|&size| size > 0)?;
+    Some(available_pages(&vm_statistics()?) * page_size)
 }
 
 /// This boot's session UUID (`kern.bootsessionuuid`), for what reads the boot id on Linux: the
 /// same for every process until the next boot.
+#[cfg(feature = "native")]
 pub(crate) fn boot_session_id() -> Option<String> {
     sysctl_string(c"kern.bootsessionuuid").filter(|id| !id.is_empty())
 }
@@ -132,6 +164,7 @@ pub(crate) fn boot_session_id() -> Option<String> {
 /// `/proc/self/exe` on Linux: the file the kernel mapped, with symbolic links resolved, rather
 /// than the path the process was started by. `None` if the call fails (for example, when the file
 /// has been deleted since).
+#[cfg(feature = "native")]
 pub(crate) fn executable_path() -> Option<PathBuf> {
     let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: `buf` is valid for `buf.len()` bytes of writes.
@@ -163,7 +196,49 @@ mod tests {
         assert!(available > 0 && available < total, "{available} of {total}");
     }
 
+    /// The figure is `vm_stat`'s "Pages free" + "Pages speculative" + "Pages inactive" (the
+    /// formula `gpu-run` and `memguard` use without purgeable, which these queues already hold):
+    /// within the range of two `vm_stat` readings taken around it, give or take 64 MiB of churn.
+    /// Pages move between queues all the time on a busy host, so a few tries are allowed; a
+    /// figure that counts the speculative pages twice (hundreds of MiB above) fails every one.
+    #[test]
+    fn available_matches_vm_stat() {
+        fn vm_stat() -> u64 {
+            let out = std::process::Command::new("/usr/bin/vm_stat").output().expect("vm_stat");
+            let text = String::from_utf8(out.stdout).unwrap();
+            let page_size: u64 = text
+                .split("page size of ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .expect("page size");
+            let pages = |label: &str| -> u64 {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(label))
+                    .map(|rest| rest.trim().trim_end_matches('.').parse().unwrap())
+                    .unwrap_or_else(|| panic!("{label} in {text}"))
+            };
+            (pages("Pages free:") + pages("Pages speculative:") + pages("Pages inactive:"))
+                * page_size
+        }
+        const SLACK: u64 = 64 << 20;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let before = vm_stat();
+            let available = available().unwrap();
+            let after = vm_stat();
+            let (lo, hi) = (before.min(after), before.max(after));
+            if available + SLACK >= lo && available <= hi + SLACK {
+                eprintln!("available {available} vm_stat {before}..{after}");
+                return;
+            }
+            seen.push((available, before, after));
+        }
+        panic!("available never within the vm_stat readings: {seen:?}");
+    }
+
     /// A UUID, and the same on every call.
+    #[cfg(feature = "native")]
     #[test]
     fn boot_session_id_is_a_stable_uuid() {
         let id = boot_session_id().expect("kern.bootsessionuuid");
@@ -172,6 +247,7 @@ mod tests {
     }
 
     /// The running test binary, by the kernel's account, is the one `current_exe` names.
+    #[cfg(feature = "native")]
     #[test]
     fn executable_path_is_this_binary() {
         let path = executable_path().expect("proc_pidpath");

@@ -47,6 +47,15 @@ pub fn metal_hybrid_requested() -> bool {
     hybrid_requested_by(std::env::var(METAL_HYBRID_ENV).ok().as_deref(), is_metal())
 }
 
+/// The hybrid's first check: anything but the Metal build is refused before anything is built.
+fn refuse_unless_metal(metal: bool) -> Result<(), HybridError> {
+    if metal {
+        Ok(())
+    } else {
+        Err(HybridError::NotMetal)
+    }
+}
+
 fn hybrid_requested_by(value: Option<&str>, metal: bool) -> bool {
     metal && matches!(value.map(str::trim), Some("1" | "true"))
 }
@@ -97,9 +106,7 @@ pub async fn try_metal_hybrid_worker_builder_with_machine(
     scope: TaskScope,
     machine: Machine<SP1Field, RiscvAir<SP1Field>>,
 ) -> Result<SP1WorkerBuilder<SP1MetalHybridProverComponents>, HybridError> {
-    if !is_metal() {
-        return Err(HybridError::NotMetal);
-    }
+    refuse_unless_metal(is_metal())?;
     check_gpu_sizing()?;
     let tier = metal_sizing()?;
     register_metal_host_memory();
@@ -148,6 +155,19 @@ pub async fn try_metal_hybrid_worker_builder_with_machine(
          shrink and wrap, gnark CPU Groth16; tier {}",
         tier.name
     );
+    // As `try_cuda_worker_builder_with_machine` does: the experimental build may skip vk
+    // verification (always with `mprotect`, else on `WITHOUT_VK_VERIFICATION`).
+    #[cfg(feature = "experimental")]
+    {
+        if cfg!(feature = "mprotect") {
+            return Ok(builder.without_vk_verification());
+        }
+        if let Ok(setting) = std::env::var("WITHOUT_VK_VERIFICATION") {
+            if setting == "1" || setting == "true" {
+                return Ok(builder.without_vk_verification());
+            }
+        }
+    }
     Ok(builder)
 }
 
@@ -244,9 +264,13 @@ mod tests {
         assert_eq!(H::dependencies_in_trace(), M::dependencies_in_trace());
     }
 
+    /// The builder's first check refuses any build that is not Metal, with an error that names
+    /// the variable, and lets the Metal build through to the sizing check.
     #[test]
     fn a_hybrid_on_another_backend_is_refused() {
-        let msg = HybridError::NotMetal.to_string();
+        assert_eq!(refuse_unless_metal(false), Err(HybridError::NotMetal));
+        assert_eq!(refuse_unless_metal(true), Ok(()));
+        let msg = refuse_unless_metal(false).unwrap_err().to_string();
         assert!(msg.contains(METAL_HYBRID_ENV), "{msg}");
     }
 }

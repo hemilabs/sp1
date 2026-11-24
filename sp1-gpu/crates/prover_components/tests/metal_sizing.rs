@@ -299,16 +299,29 @@ fn child_startup_buffers() {
     drop((core, recursion, shrink, wrap, shrink_setup));
 }
 
-/// gnark-ffi's `host_memory::available()` is unknown on macOS until the Metal prover registers its
-/// query, then the working-set budget's figure: the budget's free bytes, less what this process
-/// allocates or touches.
+/// gnark-ffi's `host_memory::available()` is the host's Mach VM figure on macOS until the Metal
+/// prover registers its query (V2, S10: free and inactive pages, below the host's RAM), then the
+/// working-set budget's figure: the budget's free bytes, less what this process allocates or
+/// touches.
 #[test]
 fn child_host_memory() {
     if !is_child() {
         return;
     }
     use sp1_recursion_gnark_ffi::host_memory;
-    assert_eq!(host_memory::available(), None, "unknown on macOS before the registration");
+    let memsize: u64 = String::from_utf8(
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .expect("sysctl")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    let mach = host_memory::available().expect("the Mach figure before the registration");
+    assert!(mach > 0 && mach < memsize, "{mach} of {memsize}");
     sp1_gpu_prover::register_metal_host_memory();
     let (free, total) = sp1_gpu_cudart::cuda_memory_info().unwrap();
     let a0 = host_memory::available().expect("registered");
@@ -326,7 +339,7 @@ fn child_host_memory() {
     let a2 = host_memory::available().unwrap();
     assert!(a2 <= (total as u64).saturating_sub(GIB / 2), "{a2} {total}");
     eprintln!(
-        "host memory available: {a0} bytes ({:.2} GiB) of a {total}-byte budget; {a1} with a \
+        "host memory available: Mach figure {mach} bytes before the registration; {a0} bytes ({:.2} GiB) of a {total}-byte budget; {a1} with a \
          512 MiB buffer; {a2} with 512 MiB of heap touched besides; CPU helper heap limit below 18 \
          GiB: {}",
         a0 as f64 / GIB as f64,

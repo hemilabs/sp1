@@ -125,7 +125,8 @@ pub fn check_gpu_sizing() -> Result<(), MetalSizingError> {
 }
 
 /// Metal: the memory this process can still use, as gnark-ffi's `host_memory::available()` reports
-/// it once [`register_metal_host_memory`] has run (E-W0-10; it is `None` on macOS otherwise). A
+/// it once [`register_metal_host_memory`] has run (E-W0-10; before that, and in macOS processes
+/// without the Metal prover, it is the host's Mach VM figure, docs/metal-port/PLAN.md V2 S10). A
 /// Mac's GPU and host share one pool, so it is taken from the working-set budget: the smaller of
 /// - the budget's free bytes (`cuda_mem_get_info`: the budget less the GPU allocator's bytes in use
 ///   and the host reserve), and
