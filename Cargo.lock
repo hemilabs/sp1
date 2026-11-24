@@ -7360,6 +7360,7 @@ dependencies = [
  "sp1-primitives 6.8.1",
  "sp1-prover",
  "sp1-prover-types",
+ "sp1-verifier",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

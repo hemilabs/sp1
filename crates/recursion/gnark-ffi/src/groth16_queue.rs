@@ -12,11 +12,12 @@
 //!   `SP1_GROTH16_QUEUE_DIR` or `SP1_GROTH16_CPU_HELPER` is set. Elsewhere, as for a library user
 //!   of the SDK, final wraps run unqueued, as upstream SP1's do.
 //! - A slot is a lock file, `.sp1_groth16_slot<i>.lock` under `SP1_GROTH16_QUEUE_DIR` (default
-//!   `/run/lock` where this user can write to it, else `/dev/shm`, else the temp dir). Holding a
-//!   slot means holding an exclusive lock on its file (`flock`; `LockFileEx` on Windows), which
-//!   the system releases once every process holding the descriptor has exited, however they exit.
-//!   On Unix, helpers spawned through `subprocess` inherit the descriptor, so a slot outlives a
-//!   parent that dies before its helper; on Windows it does not.
+//!   `/run/lock` where this user can write to it, else `/dev/shm`, else the temp dir; on macOS
+//!   `/private/tmp`, else the temp dir, see [`default_dir`]). Holding a slot means holding an
+//!   exclusive lock on its file (`flock`; `LockFileEx` on Windows), which the system releases once
+//!   every process holding the descriptor has exited, however they exit. On Unix, helpers spawned
+//!   through `subprocess` inherit the descriptor, so a slot outlives a parent that dies before its
+//!   helper; on Windows it does not.
 //! - `SP1_GROTH16_SLOTS` sets the number of slots; 0 disables the limit. The default is one slot
 //!   per 48 GiB of host RAM, at least one. Every process on the host must agree on it: a process
 //!   allowed two slots can take slot 1 while a process allowed one holds slot 0.
@@ -155,8 +156,14 @@ impl QueueConfig {
 }
 
 /// `/run/lock` where this user may create files in it, else `/dev/shm` or the temp dir; see the
-/// module docs.
+/// module docs. On macOS, which has neither `/run/lock` nor `/dev/shm` and whose temp dir is the
+/// user's own, `/private/tmp`, the directory every user of the host shares (the slot files are
+/// created mode 0666), so that the queue spans the host there too (docs/metal-port/PLAN.md V2,
+/// S10).
 fn default_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let run_lock = Path::new("/private/tmp");
+    #[cfg(not(target_os = "macos"))]
     let run_lock = Path::new("/run/lock");
     if writable_dir(run_lock) {
         run_lock.to_path_buf()
@@ -185,8 +192,16 @@ fn default_slots(mem_total: Option<u64>) -> usize {
     mem_total.map_or(1, |total| usize::try_from(total / BYTES_PER_DEFAULT_SLOT).unwrap_or(1).max(1))
 }
 
+/// `MemTotal` from `/proc/meminfo`, in bytes. Host RAM, the same for every process on the host,
+/// which the slot count must be. On macOS `hw.memsize` (docs/metal-port/PLAN.md V2, S10).
+#[cfg(target_os = "macos")]
+fn mem_total() -> Option<u64> {
+    crate::macos_host::memsize()
+}
+
 /// `MemTotal` from `/proc/meminfo`, in bytes (on Windows, the physical memory the system reports).
 /// Host RAM, the same for every process on the host, which the slot count must be.
+#[cfg(not(target_os = "macos"))]
 fn mem_total() -> Option<u64> {
     #[cfg(windows)]
     if let Some(total) = crate::host_memory::total_physical_on_windows() {
@@ -659,6 +674,21 @@ pub(crate) mod tests {
 
         std::env::remove_var("SP1_GROTH16_SLOTS");
         std::env::remove_var("SP1_GROTH16_QUEUE_DIR");
+    }
+
+    /// macOS (docs/metal-port/PLAN.md V2, S10): host RAM from `hw.memsize`, and the host-wide
+    /// `/private/tmp` as the default directory, which every user can write to.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_queue_defaults_are_host_wide() {
+        let total = mem_total().expect("hw.memsize");
+        assert!(total >= 4 << 30, "{total}");
+        assert_eq!(
+            default_slots(Some(total)),
+            usize::try_from(total / BYTES_PER_DEFAULT_SLOT).unwrap().max(1)
+        );
+        assert!(writable_dir(Path::new("/private/tmp")));
+        assert_eq!(default_dir(), Path::new("/private/tmp"));
     }
 
     #[test]
