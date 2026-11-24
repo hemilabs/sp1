@@ -311,8 +311,17 @@ fn resolve(
 /// This binary. On Linux by `/proc/self/exe`, which is the build that is running even if the file
 /// has since been replaced (an upgrade), so a helper never comes from a different build than its
 /// prover; `ps` still shows the path it was started by.
+///
+/// On macOS by `proc_pidpath`, the file the kernel mapped for this process with symbolic links
+/// resolved (docs/metal-port/PLAN.md V2, S10); `ps` shows the path it was started by. macOS has no
+/// handle on a replaced file, so after an upgrade that replaced it this names the new file, as
+/// `current_exe` did. `current_exe` where the call fails.
 fn self_exe() -> (PathBuf, Option<OsString>) {
     let path = std::env::current_exe().ok();
+    #[cfg(target_os = "macos")]
+    if let Some(mapped) = crate::macos_host::executable_path() {
+        return (mapped, path.map(PathBuf::into_os_string));
+    }
     if cfg!(target_os = "linux") {
         (PathBuf::from("/proc/self/exe"), path.map(PathBuf::into_os_string))
     } else {
@@ -394,7 +403,14 @@ mod tests {
         for unset in [None, Some(OsString::new())] {
             let found = resolve(unset, true, some_installed).unwrap().unwrap();
             assert_eq!(found.leading_args, vec![OsString::from(CPU_HELPER_ARG)]);
+            #[cfg(not(target_os = "macos"))]
             assert_eq!(found.program, PathBuf::from("/proc/self/exe"));
+            // macOS (docs/metal-port/PLAN.md V2, S10): the file the kernel mapped.
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                found.program.canonicalize().unwrap(),
+                std::env::current_exe().unwrap().canonicalize().unwrap()
+            );
             assert_eq!(found.arg0, std::env::current_exe().ok().map(PathBuf::into_os_string));
         }
 

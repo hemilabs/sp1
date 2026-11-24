@@ -427,6 +427,19 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | `sys::metal_alloc_resident_bytes()` | — | allocator resident and peak resident bytes; `None` on macOS non-Metal builds, absent elsewhere | none |
 | `PinnedTraceBufferUse::device_dense` (jagged_tracegen) | — | largest end of the device dense buffer after the final padding, recorded in `generate_jagged_traces`; macOS only | V3 (E-W2-8 sizing and its own bound message) |
 
+### V2 (`notes/V2.md`, W3)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Hybrid components (`SP1MetalHybridProverComponents`, server `SP1_METAL_HYBRID=1`) | — (all four provers on the GPU) | **bring-up only, opt-in**: Metal core prover, CPU compress/shrink/wrap provers (`CpuSP1ProverComponents`'s types), one CPU STARK at a time, 1 recursion worker; without the variable the server is unchanged (all-Metal provers) | V4 (Metal compress), V5 (Metal wrap); the hybrid cannot score (E9) |
+| Groth16 prover on Metal (S11) | GPU helper above 16 GB, else gnark (HIP in-process with hooks) | gnark CPU prover in the self-hosted CPU helper (`groth16_gpu = false`, no GPU hooks) | W5 (B5 flips it) |
+| `groth16-cuda` / ICICLE (S9) | opt-in feature | `compile_error!` on macOS (`gnark-ffi/src/lib.rs`) | none (approved exception) |
+| `host_memory::available()` without a registered query (S10) | `/proc/meminfo` `MemAvailable` capped by cgroup v2 headroom | macOS: Mach VM statistics (free + inactive + purgeable + speculative pages); no cgroups on macOS. The Metal server still answers from its V1′ query | none |
+| Final-wrap queue directory and slot count (S10) | `/run/lock` (else `/dev/shm`, temp dir); slots from `MemTotal` | macOS: `/private/tmp` (host-wide; slot files 0666), slots from `hw.memsize` | none |
+| Per-proof directory host tag (S10) | boot id (`/proc/sys/kernel/random/boot_id`) | macOS: `kern.bootsessionuuid` | none |
+| CPU helper executable (S10) | `/proc/self/exe` (survives a replaced binary) | macOS: `proc_pidpath` (mapped file, symlinks resolved; a replaced binary names the new file, as `current_exe` did); `current_exe` if the call fails | none (no macOS equivalent of `/proc/self/exe`) |
+| `/dev/shm`, `oom_score_adj`, cgroup OOM counts (S10) | used | none on macOS: default root is the temp dir, `oom_score_adj` is a no-op, OOM counts are `None` (unchanged, now tested) | none |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

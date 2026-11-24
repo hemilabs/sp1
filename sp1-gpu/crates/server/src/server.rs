@@ -149,6 +149,24 @@ impl Server {
                     .prover
                     .get_or_try_init(|| async {
                         let machine = machine.into();
+                        // Metal arm (docs/metal-port/PLAN.md V2): with SP1_METAL_HYBRID=1 the
+                        // bring-up hybrid (Metal core, CPU compress/shrink/wrap, gnark CPU
+                        // Groth16). Never on CUDA, HIP and SYCL (`metal_hybrid_requested` is
+                        // false there), and not without the variable.
+                        #[cfg(target_os = "macos")]
+                        if sp1_gpu_prover::metal_hybrid_requested() {
+                            let builder =
+                                sp1_gpu_prover::try_metal_hybrid_worker_builder_with_machine(
+                                    task_scope, machine,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            return SP1LocalNodeBuilder::from_worker_client_builder(builder)
+                                .build()
+                                .await
+                                .map(Arc::new)
+                                .map_err(|e| e.to_string());
+                        }
                         // A GPU the prover cannot be sized for (on Metal, a working-set budget
                         // below the 24 GB tier: docs/metal-port/PLAN.md V1′) is refused with
                         // this error, not a panic. Never an error on CUDA, HIP and SYCL.

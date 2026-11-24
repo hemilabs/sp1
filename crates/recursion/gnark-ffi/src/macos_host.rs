@@ -1,0 +1,182 @@
+//! macOS answers to the Linux host queries of the final-wrap provers (sp1-gpu
+//! docs/metal-port/PLAN.md V2, S10): `/proc/meminfo` becomes `sysctl hw.memsize` and the Mach VM
+//! statistics, `/proc/sys/kernel/random/boot_id` becomes `sysctl kern.bootsessionuuid`, and
+//! `/proc/self/exe` becomes `proc_pidpath`. macOS has no cgroups, `oom_score_adj`, `/dev/shm` or
+//! `/run/lock`; the callers say what they do instead.
+//!
+//! Raw system calls, declared here, so the module needs no crate beyond `std`.
+
+use std::ffi::{c_char, c_int, c_void, CStr, OsString};
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
+
+extern "C" {
+    fn sysctlbyname(
+        name: *const c_char,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *mut c_void,
+        newlen: usize,
+    ) -> c_int;
+    fn mach_host_self() -> u32;
+    fn host_statistics64(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+    fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+}
+
+/// `HOST_VM_INFO64` (`<mach/host_info.h>`).
+const HOST_VM_INFO64: c_int = 4;
+/// `PROC_PIDPATHINFO_MAXSIZE` (`<sys/proc_info.h>`).
+const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+/// The leading fields of `vm_statistics64` (`<mach/vm_statistics.h>`), which every revision of the
+/// structure starts with, followed by room for the fields later revisions append: the kernel fills
+/// at most `count` 32-bit words and says how many it wrote.
+#[repr(C)]
+struct VmStatistics64 {
+    free_count: u32,
+    active_count: u32,
+    inactive_count: u32,
+    wire_count: u32,
+    zero_fill_count: u64,
+    reactivations: u64,
+    pageins: u64,
+    pageouts: u64,
+    faults: u64,
+    cow_faults: u64,
+    lookups: u64,
+    hits: u64,
+    purges: u64,
+    purgeable_count: u32,
+    speculative_count: u32,
+    rest: [u32; 192],
+}
+
+/// The words of [`VmStatistics64`] up to and including `speculative_count`: the kernel must have
+/// written at least these for the figures to mean anything (`HOST_VM_INFO64_REV0_COUNT` covers
+/// them).
+const VM_STATS_FIELDS_WORDS: u32 = (4 * 4 + 9 * 8 + 2 * 4) / 4;
+
+/// A `u64` sysctl, or `None` if the call fails or returns another size.
+fn sysctl_u64(name: &CStr) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `value` is valid for `len` bytes of writes; no new value is set.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&mut value as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>()).then_some(value)
+}
+
+/// A string sysctl, or `None` if the call fails.
+fn sysctl_string(name: &CStr) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let mut len = buf.len();
+    // SAFETY: `buf` is valid for `len` bytes of writes; no new value is set.
+    let rc = unsafe {
+        sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    let bytes = &buf[..len.min(buf.len())];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8(bytes[..end].to_vec()).ok()
+}
+
+/// Host RAM in bytes (`hw.memsize`), for what reads `MemTotal` on Linux.
+pub(crate) fn memsize() -> Option<u64> {
+    sysctl_u64(c"hw.memsize").filter(|&bytes| bytes > 0)
+}
+
+/// Memory the host can still give a process, in bytes, for what reads `MemAvailable` on Linux:
+/// free, inactive, purgeable and speculative pages (`host_statistics64(HOST_VM_INFO64)`), which
+/// the kernel hands out before it compresses or swaps anything, times the page size
+/// (`hw.pagesize`). Like `MemAvailable`, it counts clean page cache as available.
+pub(crate) fn available() -> Option<u64> {
+    let page_size = sysctl_u64(c"hw.pagesize").filter(|&size| size > 0)?;
+    // SAFETY: all-zero is a valid `VmStatistics64` (plain integers).
+    let mut stats: VmStatistics64 = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<VmStatistics64>() / 4) as u32;
+    // SAFETY: `stats` is valid for `count` 32-bit words of writes; the host port is this task's.
+    let rc = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            (&mut stats as *mut VmStatistics64).cast(),
+            &mut count,
+        )
+    };
+    if rc != 0 || count < VM_STATS_FIELDS_WORDS {
+        return None;
+    }
+    let pages = u64::from(stats.free_count)
+        + u64::from(stats.inactive_count)
+        + u64::from(stats.purgeable_count)
+        + u64::from(stats.speculative_count);
+    Some(pages * page_size)
+}
+
+/// This boot's session UUID (`kern.bootsessionuuid`), for what reads the boot id on Linux: the
+/// same for every process until the next boot.
+pub(crate) fn boot_session_id() -> Option<String> {
+    sysctl_string(c"kern.bootsessionuuid").filter(|id| !id.is_empty())
+}
+
+/// The path of the executable this process runs (`proc_pidpath`), for what reads
+/// `/proc/self/exe` on Linux: the file the kernel mapped, with symbolic links resolved, rather
+/// than the path the process was started by. `None` if the call fails (for example, when the file
+/// has been deleted since).
+pub(crate) fn executable_path() -> Option<PathBuf> {
+    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+    // SAFETY: `buf` is valid for `buf.len()` bytes of writes.
+    let len = unsafe {
+        proc_pidpath(std::process::id() as c_int, buf.as_mut_ptr().cast(), buf.len() as u32)
+    };
+    if len <= 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some(PathBuf::from(OsString::from_vec(buf)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_ram_is_known() {
+        let total = memsize().expect("hw.memsize");
+        assert!(total >= 4 << 30, "{total}");
+    }
+
+    /// The available figure is a real one: positive and below the host's RAM.
+    #[test]
+    fn available_memory_is_below_host_ram() {
+        let total = memsize().unwrap();
+        let available = available().expect("host_statistics64");
+        assert!(available > 0 && available < total, "{available} of {total}");
+    }
+
+    /// A UUID, and the same on every call.
+    #[test]
+    fn boot_session_id_is_a_stable_uuid() {
+        let id = boot_session_id().expect("kern.bootsessionuuid");
+        assert_eq!(id.chars().filter(char::is_ascii_hexdigit).count(), 32, "{id}");
+        assert_eq!(boot_session_id().as_deref(), Some(id.as_str()));
+    }
+
+    /// The running test binary, by the kernel's account, is the one `current_exe` names.
+    #[test]
+    fn executable_path_is_this_binary() {
+        let path = executable_path().expect("proc_pidpath");
+        assert!(path.is_absolute(), "{}", path.display());
+        let current = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(path.canonicalize().unwrap(), current);
+    }
+}
