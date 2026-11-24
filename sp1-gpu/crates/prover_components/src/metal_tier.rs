@@ -19,6 +19,8 @@
 //!   overwritten here, as on CUDA: it has no effect on the GPU path.
 //! - `trace_chunk_slots` is written to `SP1CoreOpts::trace_chunk_slots` unless `TRACE_CHUNK_SLOTS`
 //!   is set (then the executor's own reading of it stands).
+//! - `trace_buffers` is the count of each prover's pool (`SP1_METAL_TRACE_BUFFERS`, 1 to 4,
+//!   overrides it on Metal; V3).
 //! - The worker counts, buffer sizes, persistent keys and the normalize cache go to the worker
 //!   config in `cuda_worker_builder_with_machine`, each only when its `SP1_WORKER_*` /
 //!   `SP1_*_PERSISTENT_PK` variable is unset.
@@ -133,9 +135,16 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         // 2^28, CUDA's tier for 16 GB CUDA cards. E8 (estimated, not measured on Metal): a
         // 402M-element shard needs about 17.7 GiB on top of CUDA's ~10 GiB of start-up buffers,
         // which reaches memguard's 28 GiB kill line on a 36 GB Mac. 2^28 is the next power of
-        // two down. V3 measures the GPU-resident peak and refines it.
+        // two down. V3 measured it in the server (36 GB M5 Max, 24 GiB budget): a 2^28 shard of
+        // zkop-mix fills the dense buffer to 99.2 % and holds the GPU for 0.90-0.92 s; the
+        // server's GPU-resident peak is 18.2-18.8 GiB with one trace buffer (notes/V3.md).
         element_threshold: 1 << 28,
-        trace_buffers: 2,
+        // V3: one, not two. With one core worker the second buffer is never used while the first
+        // is in flight: zkop-mix(1000) (5 shards at 2^28) proved in 3.60-3.66 s with one and
+        // 3.62-3.84 s with two (interleaved, loaded machine), and two cost 1.45-1.55 GiB more
+        // GPU-resident and phys_footprint (the second pinned and device dense buffer) plus a
+        // second memguard pause. A second buffer pays with a second core worker (O7/PAR8).
+        trace_buffers: 1,
         lazy_shrink_wrap_buffers: true,
         drop_ldes: true,
         recompute_gkr: true,
@@ -232,6 +241,9 @@ pub fn metal_tier(budget: u64) -> Result<MetalTier, MetalSizingError> {
 /// That is above the 2^18 the estimate allows for it, so a shard's traces can exceed the
 /// threshold by up to about 1.5 M felts. One stacking unit (2^21) covers it.
 pub const METAL_CORE_TRACE_MARGIN: usize = 1 << 21;
+
+// The margin is one core stacking unit (2^21) at most, as `metal_core_trace_buffer_len` assumes.
+const _: () = assert!(METAL_CORE_TRACE_MARGIN <= 1 << 21);
 
 /// Felts of one core trace buffer on Metal (the pinned host buffer and the device dense buffer
 /// have this length; the column index has half): room for the worst core shard the executor cuts
@@ -336,6 +348,9 @@ mod tests {
         let turns: Vec<_> = METAL_TIERS.iter().map(|t| t.max_record_turns).collect();
         assert_eq!(turns, [2, 3, 3]);
         assert_eq!(METAL_TIERS[2].element_threshold, 285_212_672);
+        // V3: one trace buffer per prover up to the 32-48 GB tier (measured, see the tier).
+        let buffers: Vec<_> = METAL_TIERS.iter().map(|t| t.trace_buffers).collect();
+        assert_eq!(buffers, [1, 1, 2]);
     }
 
     #[test]
@@ -347,8 +362,6 @@ mod tests {
         // Up to 31 padding rows per chip (rows go to a multiple of 32, at least 16).
         let padding = 31 * widths;
         assert!(padding <= METAL_CORE_TRACE_MARGIN, "{padding} > {METAL_CORE_TRACE_MARGIN}");
-        // The margin is one stacking unit at most, as `metal_core_trace_buffer_len` assumes.
-        assert!(METAL_CORE_TRACE_MARGIN <= 1 << 21);
     }
 
     #[test]
@@ -394,5 +407,10 @@ mod tests {
         // buffer than CUDA's rule, which gave 3,238,002,688 bytes).
         let mid = TraceBufferSizes { core: metal_core_trace_buffer_len(1 << 28, 21), ..SIZES };
         assert_eq!(startup_trace_buffer_bytes(mid, 2, true), 3_254_779_904);
+        // With the tier's one buffer (V3): 1,627,389,952 bytes (1.52 GiB).
+        assert_eq!(
+            startup_trace_buffer_bytes(mid, METAL_TIERS[1].trace_buffers, true),
+            1_627_389_952
+        );
     }
 }
