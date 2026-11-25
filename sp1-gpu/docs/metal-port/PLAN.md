@@ -1599,3 +1599,111 @@ Per-item merge logs are in `scratch/sp1/W4/merge-<ID>.log`.
     - `target-merge/debug` (25 GB);
     - the 49 merged `deps/sp1-wt-*` worktrees.
   - Keep `zk-miner-wt-sp1-ZS3` (13 GB target) for its fix round.
+
+### W4b: gate re-run after the W4b continuation (2026-11-25)
+
+The W4→W5 gate was re-run on 2026-11-25, 06:29–07:15 local (13:29–14:15 UTC). It checked two trees:
+- zk-miner `sp1-metal-int` at `225f46a` (the ZS10 merge);
+- this fork at `1d1baac0b` (code as of the Z0 merge `bf7fa259a`).
+
+The workflow's bullets were used again. **Verdict: PASSED, with two open majors (F1, G1) that keep KS1
+OFF.** The plan body and E-W4-1..8 above are unchanged.
+
+The full report is the "W4b" section of zk-miner `docs/metal-port-notes/SP1-W4-GATE.md`. Logs are in
+`scratch/sp1/W4/GATE/W4b/`.
+
+- **E-W4b-1. Merged (14 of 14). Nothing is unmerged.**
+  - In zk-miner, merged since the first gate:
+    - ZS3 `e38fa6d` (the 2^27 figure raised to 20.25 GiB);
+    - ZS12 `1c8be2b`;
+    - ZS4 `acffce8`;
+    - ZS3d `84f285d`;
+    - ZS11 `b2a8316`;
+    - ZS10 `225f46a`.
+  - Merged before the first gate:
+    - in zk-miner: ZS1 `5b399a1`, ZS2 `b9f6276`, ZS5 `94303d6`, ZS6 `a1684a1`, ZS7 `70e25b4`, ZS8 `c4443ad`,
+      ZS9 `a6c34aa`, KS1 `18f90eb`;
+    - in this fork: Z0 `bf7fa259a`.
+  - The owner's tier-selection decision (2026-11-24) is implemented:
+    - start-time choice from available memory (ZS3);
+    - runtime adaptation between proofs, with hysteresis (ZS3d).
+- **E-W4b-2. Gate bullets, each verified on the merged trees at this gate.**
+  - **PASS:**
+    - discovery and server start;
+    - tier choice from available memory (real: 2^28 from 31.59 GiB available; simulated 16/18/24/32 GB
+      verdicts; forced 2^27 honoured; forced 2^28 below 24 GiB refused at the handshake);
+    - runtime adaptation (ZS3d's hog test with the gate's release worker:
+      `2^28 -> 2^27 -> 2^28 -> paused -> 2^27`, one transition per change, 4/4 proofs verified, the
+      paused Prove refused in 0.06 s);
+    - clean refusal below 24 GB (simulated 16 and 18 GB: the D2 text, exit 3, no server; real-worker
+      `sp1_metal_small_mac` 4/4);
+    - orphan reaping (real binaries: SIGKILLed worker, server orphaned with ppid 1, reaped by the next
+      worker);
+    - kit (full rebuild, `check-macos-kit.py` ok, `test-macos-kit-sp1.sh` 45/45, install from a
+      quarantined copy);
+    - Linux type-check (rc 0, same warnings as the ZS11 merge) and Windows type-check (rc 0), with the
+      CI skip lines kept;
+    - kill switch OFF by default (real benchmark and `sp1_metal_kill_switch` 1/1);
+    - no open P0.
+  - **PARTIAL:**
+    - the real `zkminer benchmark`: passes on an SP1-only install, fails on the full kit (G1);
+    - coexistence: `sp1_metal_coexistence_live` passes (B, C, A; D not exercised), but the benchmark
+      path does not coexist (G1).
+  - Unit suites: prover lib 384/0/1; SP1 worker 203/0/3.
+- **E-W4b-3. New finding G1 (major; blocks KS1, not W5).** With SP1 on, the full kit's
+  `zkminer benchmark` exits 1, 2 runs out of 2. What happens:
+  1. The prewarmed 2^28 SP1 server (9.2 GiB) stays up beside the RISC Zero benchmark (12.6–12.9 GiB) for
+     28–38 s. memguard SIGSTOPped the server once.
+  2. ZS3d pauses SP1: 2^28 plus RISC Zero plus the reserve is 37.57 GiB, more than 36.
+  3. The SP1 benchmark starts 2 s after RISC Zero's worker is recycled, while SP1 is still paused, and
+     fails ("paused for memory").
+
+  The benchmark path has no pause or coexistence handling; ZS11 covers `prove_on_slot` only. The RISC
+  Zero half scores 2.72 / 2.73 MzkOP/s, as in RC2. Suggested fix: a ZS4/ZS11 follow-up. Acceptance:
+  that command, rc 0, both rows, no overlap in the samples.
+- **E-W4b-4. Numbers** (measured at this gate; real `zkminer benchmark` from the installed kit, SP1 only,
+  one process, load 2.4–4).
+  - **Chosen by zk-miner: 2^28.** zkop-mix `stark_secs` 18.52 / 18.46 / 18.53 s, median **18.52 s =
+    2.700 M c/s, 2.70 MzkOP/s**. Groth16 wrap 22.15 s. sha256-chain 72.81 s (2.92 M c/s).
+  - **Forced 2^27:** median **22.57 s** (2.22 MzkOP/s), Groth16 wrap 21.44 s. That is +0.6 % against
+    W3b's 22.425 s (2^27 at 28.08 GiB) and under V8's 23.62 s at a 16 GiB budget, so it **matches V8**.
+  - Server + helper `phys_footprint` peak: 19.77 GiB at 2^28 (figure 21.75) and 19.15 GiB at 2^27
+    (figure 20.25). Group peaks 19.84 / 19.22 GiB. No swap growth.
+  - Adaptation restarts take 4.3–5.5 s (end 0.01 s, memory back 0.11–1.29 s, server up 0.3 s, prover and
+    key 3.9 s).
+  - Binaries: worker `eb3a0e7e…`, server `1b994e8e…` (`commit=1d1baac0b`, minos 26.0), kit `7af9df6d…`
+    (170,887,253 B).
+- **E-W4b-5. Still open from the items.**
+  - **F1** (ZS10, major): the SP1 measurement charge starves SP1 claims on a 36 GB Mac. Not re-run here.
+  - **D2's 24 GB tier:** auto declines a 24 GB Mac whose macOS wires more than 1.75 GiB; forced 2^27
+    starts. PENDING OWNER.
+  - The per-item minors listed in the merge results, for example the `--sp1-metal-memory` exit code
+    with the switch off (re-confirmed here).
+- **E-W4b-6. Owner hardware outstanding.**
+  - 16 and 18 GB Macs (handshake refusal, `install.sh` skips SP1).
+  - 24 GB M1–M4 and an M4 Pro (`--sp1-metal-memory` figures fed back into `sp1_metal_macs.rs`; forced
+    2^27 benchmark and smoke).
+  - A 32 GB Mac (`notes/Z0.md`).
+  - macOS 26.
+  - A clean second user, with the real `install.sh --with-sp1-groth16` download.
+  - ZS3d's critical-pressure case on a 24 GB Mac.
+  - A testnet miner with claims, after F1 and G1.
+  - Linux and Windows builds and runs (C1 OWNER-BLOCKED).
+  - Manual testing of `metal-3.1-v2`.
+- **E-W4b-7. Owner decisions needed.**
+  - **(a)** KS1 (D5): keep OFF until F1 and G1 are fixed and re-gated.
+  - **(b)** D2's 24 GB tier: accept forced 2^27 on such Macs, or take a figure from real 24 GB hardware.
+  - **(c)** F1's fix direction.
+  - **(d)** G1's fix direction.
+  - **(e)** Carried over: Z0's allocator-cache deviation from "smaller recursion pool". The forced
+    2^28 below 24 GiB is now guarded by zk-miner's handshake, so a server-side refusal is optional.
+  - **(f)** W5 (Metal Groth16) can start; it does not depend on F1 or G1.
+- **E-W4b-8. Disk.**
+  - 56 GiB free on `/System/Volumes/Data` after the gate.
+  - Deletable in zk-miner:
+    - all 14 merged item worktrees `zk-miner-wt-sp1-*` (no targets);
+    - `scratch/sp1/W4/ZS10` (4.4 GB) and `scratch/sp1/W4/ZS11` (2.0 GB).
+  - Deletable in this fork:
+    - the untracked `target-merge` (37 GB);
+    - the 49 merged `deps/sp1-wt-*` worktrees.
+  - Keep zk-miner's shared merge target (45 GB) for the fix rounds.
