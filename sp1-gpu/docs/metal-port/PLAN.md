@@ -1518,3 +1518,84 @@ declared, 177 live). No merge conflict. **Unmerged: none.**
     (E-W1b-14). V5's worktree is no longer needed for a fix round.
   - Stale reviewer target dirs in scratch: `scratch/sp1/W1/F3/review-spec-r1/target` (2.5 GB), plus two
     of 0.5 MB under `W1/X5` and `W1/K1`.
+
+## Errata after Wave 4 (2026-11-24)
+
+The W4→W5 gate ran on 2026-11-24, 20:00–20:20 local (03:00–03:20 UTC on 2026-11-25). It checked two trees:
+- zk-miner `sp1-metal-int` at `70e25b4`;
+- this fork at `bf7fa259a` (the Z0 merge).
+
+PLAN §6 states no W4→W5 gate, so the workflow's bullets were used. **Verdict: NOT PASSED.** The plan body
+above is unchanged.
+
+The full report is zk-miner `docs/metal-port-notes/SP1-W4-GATE.md`, with logs in `scratch/sp1/W4/GATE/`.
+Per-item merge logs are in `scratch/sp1/W4/merge-<ID>.log`.
+
+- **E-W4-1. Merged (9 of 14).**
+  - In zk-miner: ZS1 `5b399a1`, ZS8 `c4443ad`, ZS5 `94303d6`, KS1 `18f90eb`, ZS2 `b9f6276`, ZS6 `a1684a1`,
+    ZS9 `a6c34aa`, ZS7 `70e25b4`.
+  - In this fork: Z0 `bf7fa259a`, the 2^28 row with a 4 GiB allocator cache cap and no persistent
+    shrink/wrap keys, plus the `SP1_METAL_TIER_SETTINGS` override.
+- **E-W4-2. Unmerged (5 of 14).**
+  - **ZS3** (`sp1int/ZS3` @ `edd155a`) failed review after 3 rounds, with one major finding still open.
+    - The 2^27 server+helper admission figure is 19.50 GiB.
+    - At 2^27 and a 28.08 GiB budget, the reviewer measured 19.65, 19.84 and 20.01 GiB.
+    - The reserve shrinks to about 2.5 GiB at the boundary.
+    - Fix: at least 20.25 GiB, sized from the Groth16 phase.
+  - **ZS3d, ZS4 and ZS12** were skipped (they need ZS3). So were **ZS11** (needs ZS3 and ZS3d) and **ZS10**
+    (needs all ZS items). The owner's tier-selection decision of 2026-11-24 (zk-miner chooses 2^27 or 2^28
+    from available memory and adapts between proofs) is therefore not implemented yet.
+- **E-W4-3. Gate bullets.**
+  - **PASS:**
+    - discovery and server start;
+    - a real `zkminer benchmark` matching V8;
+    - the orphan reaper (unit test 55/0; the real-binary kill -9 case is from ZS9's review);
+    - the kit's SP1 test (44/44, with the real worker and a server built at this gate);
+    - Linux and Windows type-checks, with the CI skip lines kept;
+    - the kill switch defaults OFF;
+    - no open P0.
+  - **FAIL:**
+    - start-time tier choice from available memory (ZS3);
+    - runtime adaptation with the memory-hog test (ZS3d);
+    - coexistence with the RISC Zero Metal worker (ZS11).
+  - **PARTIAL:** the refusal below 24 GB. The server refuses cleanly at Setup ("below the SP1 Metal
+    prover's minimum of 14.00 GiB ... 24 GB or more is required", no panic). zk-miner does not decline at
+    the handshake (ZS3/ZS12).
+- **E-W4-4. Numbers** (measured at this gate; one process, load 3.9, memguard took no action).
+  - Real `zkminer benchmark`, SP1 on Metal. The server chose 2^27 "24 GB" from a 22.00 GiB budget (the
+    gpu-run SP1 ceiling, not zk-miner's choice).
+  - **zkop-mix(3202) `stark_secs` 23.65 / 23.67 / 23.68 s, median 23.67 s = 2.113 M c/s, 2.11 MzkOP/s.**
+    That is within 0.5 % of V8's 23.62 s headline (24 GB tier) and of W3b's 23.547 s.
+  - Groth16 wrap 24.76 s, measured on chacha-mix by difference.
+  - sha256-chain 91.70 s (2.32 M c/s), chacha-mix 16.08 s (2.13 M c/s).
+  - Device table memory 17.6 GB. Summed `ps` RSS peak 18.18 GiB (RSS, not `phys_footprint`).
+  - Release server built at `bf7fa259a` with Rust 1.97.1 (ZS7's pin). This is the first gate benchmark
+    with a 1.97.1 server, and it matches the 1.100.0 W3 figures.
+- **E-W4-5. Owner hardware outstanding.**
+  - 16 GB Macs, for the handshake refusal (ZS12).
+  - M1–M4 at 24 GB and an M4 Pro (measured `recommendedMaxWorkingSetSize`).
+  - A 32 GB Mac (Z0's owner steps).
+  - macOS 26.
+  - A clean second user for the kit install.
+  - The real Groth16 download through `install.sh --with-sp1-groth16`, and `macos-smoke.sh --sp1` with a
+    proof.
+  - Linux and Windows builds (C1 OWNER-BLOCKED).
+- **E-W4-6. Owner decisions needed.**
+  - **(a) KS1 ship decision (D5).** Keep it OFF at least until ZS3, ZS3d and ZS11 land.
+  - **(b) ZS3's 2^27 admission figure.** Take the reviewer's 20.25 GiB, or accept a reserve that shrinks
+    at the boundary.
+  - **(c) Z0's deviation from the wording "smaller recursion pool".** Z0 capped the allocator cache
+    instead; 1 worker measured the same memory as 2.
+  - **(d) A forced `2^28` below a 24 GiB budget.** The server accepts it today. Decide whether the server
+    should refuse it, or zk-miner's admission alone is the guard.
+- **E-W4-7. Next.** ZS3 fix round 4, then ZS3d, ZS4, ZS11, ZS12 and ZS10, then re-run this gate. W5 (Metal
+  Groth16) does not depend on ZS3 and could start in parallel, at the owner's call.
+- **E-W4-8. Disk.**
+  - 36 GiB free on `/System/Volumes/Data` after the gate.
+  - Deletable in zk-miner:
+    - the merged item worktrees `zk-miner-wt-sp1-{ZS1,ZS2,ZS5,ZS6,ZS7,ZS8,ZS9,KS1}`;
+    - `scratch/sp1/W4/ZS9/r1` (9.4 GB).
+  - Deletable in this fork:
+    - `target-merge/debug` (25 GB);
+    - the 49 merged `deps/sp1-wt-*` worktrees.
+  - Keep `zk-miner-wt-sp1-ZS3` (13 GB target) for its fix round.
