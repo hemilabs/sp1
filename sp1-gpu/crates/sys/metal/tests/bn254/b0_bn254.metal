@@ -6,7 +6,8 @@
 // production kernel includes these headers yet (B1-B3 will).
 //
 // Every kernel is elementwise: thread i reads element i of each input and writes element i of
-// each output. Buffers (mirrored by tests/metal_bn254.rs):
+// each output; `op` below is the function constant B0_OP (index 0), not a buffer. Buffers
+// (mirrored by tests/metal_bn254.rs):
 //
 // b0_{fp,fr}_op            0 out F[n]  1 a F[n]  2 b F[n]  3 constant B0Params
 //   op: 0 a+b  1 a-b  2 a*b  3 a.sqr()  4 a.neg()  5 a.dbl()  6 a.inv()  7 a.to_mont()
@@ -41,6 +42,10 @@
 #include "bn254/bn254_g12.h"
 
 using namespace bn254;
+
+// The op is a function constant, so each pipeline holds one op's code: cold pipeline creation
+// of a kernel holding every op (a runtime switch) took minutes for G2 (notes/B0.md, "Cold PSO").
+constant uint32_t B0_OP [[function_constant(0)]];
 
 struct B0Params {
     uint32_t count;
@@ -79,7 +84,7 @@ kernel void b0_mont_op(device F* out [[buffer(0)]], const device F* a [[buffer(1
     F x = a[gid];
     F y = b[gid];
     F r = F::zero();
-    switch (p.op) {
+    switch (B0_OP) {
     case 7:
         r = x.to_mont();
         break;
@@ -98,7 +103,7 @@ kernel void b0_mont_op(device F* out [[buffer(0)]], const device F* a [[buffer(1
         r.l[2] = x.is_zero() ? 1u : 0u;
         break;
     default:
-        r = field_common_op<F>(p.op, x, y);
+        r = field_common_op<F>(B0_OP, x, y);
         break;
     }
     out[gid] = r;
@@ -117,10 +122,10 @@ kernel void b0_fast_op(device F* out [[buffer(0)]], const device F* a [[buffer(1
         return;
     F x = a[gid];
     F y = b[gid];
-    if (p.op == 7)
+    if (B0_OP == 7)
         out[gid] = F::mul_loose(F::add_loose(x, y), F::add_loose(y, x));
     else
-        out[gid] = field_common_op<F>(p.op, x, y);
+        out[gid] = field_common_op<F>(B0_OP, x, y);
 }
 
 template [[host_name("b0_fpf_op")]] kernel void
@@ -144,7 +149,7 @@ kernel void b0_fr_f2_op(device uint* out [[buffer(0)]], const device uint* a [[b
     bn254_t x = bn254_t::load(a + 8 * gid);
     bn254_t y = bn254_t::load(b + 8 * gid);
     bn254_t r;
-    switch (p.op) {
+    switch (B0_OP) {
     case 0:
         r = x + y;
         break;
@@ -188,7 +193,7 @@ kernel void b0_fp2_op(device F2* out [[buffer(0)]], const device F2* a [[buffer(
                       uint gid [[thread_position_in_grid]]) {
     if (gid >= p.count)
         return;
-    out[gid] = field_common_op<F2>(p.op, a[gid], b[gid]);
+    out[gid] = field_common_op<F2>(B0_OP, a[gid], b[gid]);
 }
 
 template [[host_name("b0_fp2_op")]] kernel void
@@ -221,7 +226,7 @@ kernel void b0_curve_op(device Xyzz<F>* out [[buffer(0)]], device Affine<F>* out
     if (gid >= p.count)
         return;
     using P = Xyzz<F>;
-    switch (p.op) {
+    switch (B0_OP) {
     case 0:
         out[gid] = P(a[gid]).add_affine(b[gid]);
         break;
@@ -281,7 +286,7 @@ kernel void b0_g2_pair_op(device FpF* out [[buffer(0)]], const device FpF* a [[b
     // Xyzz<Fp2L> words: x.c0 x.c1 y.c0 y.c1 zz.c0 zz.c1 zzz.c0 zzz.c1; Affine: x.c0 x.c1 y.c0 y.c1.
     pair::Xyzz2 acc = {a[8 * j + c], a[8 * j + 2 + c], a[8 * j + 4 + c], a[8 * j + 6 + c]};
     pair::Aff q = {b[4 * j + c], b[4 * j + 2 + c]};
-    pair::Xyzz2 r = p.op == 3 ? pair::dbl_affine(q, odd) : pair::add_affine(acc, q, odd);
+    pair::Xyzz2 r = B0_OP == 3 ? pair::dbl_affine(q, odd) : pair::add_affine(acc, q, odd);
     if (gid / 2 < p.count) {
         out[8 * j + c] = r.x;
         out[8 * j + 2 + c] = r.y;

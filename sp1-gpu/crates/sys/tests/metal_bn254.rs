@@ -30,7 +30,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use build_metal::{MacosMin, MetalBuild, MetalToolchain};
-use metal::{ComputePipelineState, Device, Library, MTLResourceOptions, MTLSize};
+use metal::{
+    ComputePipelineState, Device, FunctionConstantValues, Library, MTLDataType, MTLResourceOptions,
+    MTLSize,
+};
 use sp1_gpu_groth16::fq2::Fq2;
 use sp1_gpu_groth16::g2::{G2Affine, G2Jacobian};
 use sp1_gpu_plonk::fields::{Fq, Fr};
@@ -118,13 +121,27 @@ fn dispatch(
         let pipeline = {
             let mut cache = gpu.pipelines.lock().unwrap();
             cache
-                .entry(kernel.to_string())
+                .entry(format!("{kernel}/{}", p.op))
                 .or_insert_with(|| {
+                    let values = FunctionConstantValues::new();
+                    values.set_constant_value_at_index(
+                        (&p.op as *const u32).cast(),
+                        MTLDataType::UInt,
+                        0,
+                    );
                     let function = gpu
                         .library
-                        .get_function(kernel, None)
+                        .get_function(kernel, Some(values))
                         .unwrap_or_else(|e| panic!("{kernel}: {e}"));
-                    gpu.device.new_compute_pipeline_state_with_function(&function).unwrap()
+                    let t = std::time::Instant::now();
+                    let pso =
+                        gpu.device.new_compute_pipeline_state_with_function(&function).unwrap();
+                    eprintln!(
+                        "B0 PSO {kernel} op {}: {:.1} ms",
+                        p.op,
+                        t.elapsed().as_secs_f64() * 1e3
+                    );
+                    pso
                 })
                 .clone()
         };
@@ -373,8 +390,12 @@ fn headers_leave_no_private_arrays_in_the_air() {
     let allocas: Vec<&str> = ir.lines().filter(|l| l.contains(" = alloca ")).collect();
     assert!(kernels >= 20, "{kernels} functions in the IR");
     assert!(allocas.is_empty(), "{} allocas, first {:?}", allocas.len(), allocas[0]);
-    // Only kernels are defined: every header function was inlined (BN254_FN).
-    let defined: Vec<&str> = ir.lines().filter(|l| l.starts_with("define ")).collect();
+    // Only kernels are defined: every header function was inlined (BN254_FN). The function
+    // constant's static initializer (section air.static_init) is the one other definition.
+    let defined: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && !l.contains("\"air.static_init\""))
+        .collect();
     assert!(defined.iter().all(|l| l.contains("@b0_")), "a helper is out of line: {defined:?}");
     // No 128-bit integers (PLAN 4.6).
     assert!(!ir.contains("i128"), "i128 in the IR");
