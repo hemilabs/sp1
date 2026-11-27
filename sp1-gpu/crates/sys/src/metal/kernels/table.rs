@@ -3,7 +3,7 @@
 //
 // 273 getters declared in sys/src, 177 reached by non-test code; 149 ported to
 // MSL, 51 live getters still unported.
-// Library kernels that are not getters: jagged_fold_metadata_mp_apply, jagged_fold_metadata_mp_scan, jagged_fold_metadata_mp_tiles, kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, logup_gkr_fix_and_sum_circuit_layer_device_round, logup_gkr_fix_and_sum_interactions_layer_device_round, logup_gkr_fix_and_sum_last_circuit_layer_device_round, sp1_h0_smoke, zerocheck_layout_probe.
+// Library kernels that are not getters: bn254_msm_buckets_g1, bn254_msm_buckets_g2, bn254_msm_buckets_perm_g1, bn254_msm_buckets_perm_g2, bn254_msm_clear, bn254_msm_hist_count, bn254_msm_len_clear, bn254_msm_len_count, bn254_msm_len_scan, bn254_msm_len_scatter, bn254_msm_scatter, bn254_msm_segment_reduce_g1, bn254_msm_segment_reduce_g2, bn254_msm_window_reduce_g1, bn254_msm_window_reduce_g2, bn254_msm_window_scan, jagged_fold_metadata_mp_apply, jagged_fold_metadata_mp_scan, jagged_fold_metadata_mp_tiles, kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, logup_gkr_fix_and_sum_circuit_layer_device_round, logup_gkr_fix_and_sum_interactions_layer_device_round, logup_gkr_fix_and_sum_last_circuit_layer_device_round, sp1_h0_smoke, zerocheck_layout_probe.
 
 use super::{ArgKind, KernelDesc, KernelStatus, KernelUsage};
 use crate::runtime::KernelPtr;
