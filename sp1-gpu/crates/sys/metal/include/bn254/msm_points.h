@@ -33,9 +33,17 @@
 //   always_inline (its G12 R17 finding: wrong G2 window sums with out-of-line point additions in
 //   these loops); SP1's bn254 headers are always_inline by default (B0).
 //
-// Every point addition is always_inline (BN254_FN / BN254_OUTLINE defaults): no loop here calls
-// a function, so the R17 call-in-loop shape does not occur in production builds.
+// Every function of the MSM point TUs is always_inline in EVERY build setting, risc0's rule for
+// its window TU (msm_window.metal, risc0 G12): the pragma below also covers the bn254 headers,
+// which this header includes first, so T1's compiler-inlining G-IR settings (auto-*:
+// `-DBN254_FN='inline ...'`) do not relax them here. No loop of these kernels calls a function,
+// so the R17 call-in-loop shape cannot occur. Measured reason (notes/B2.md): with the field
+// operations left to the compiler at -Oz (the auto-Oz variant, before this pragma), the G1
+// MSMs of the G-DET stress gave wrong results in 2 of 30 and 1 of 30 repetitions under
+// concurrent GPU load (the R17 defect; production O2 was 0 of 1,000).
 #pragma once
+
+#pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
 
 #include <metal_stdlib>
 
@@ -230,4 +238,4 @@ kernel void bn254_msm_window_reduce(constant MsmArgs& a [[buffer(0)]],
     reinterpret_cast<device Xyzz<F>*>(a.wsum)[w] = tg[0];
 }
 
-
+#pragma clang attribute pop

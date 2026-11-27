@@ -723,7 +723,12 @@ fn stress_msm() {
         ),
     ];
     let mut bad = 0;
+    // `SP1_B2_STRESS_ONLY=<case,...>` runs some cases only.
+    let only = std::env::var("SP1_B2_STRESS_ONLY").ok();
     for (name, c, n, kind, o) in cases {
+        if only.as_deref().is_some_and(|o| !o.split(',').any(|x| x == name)) {
+            continue;
+        }
         let pts = random_points(c, n, 21);
         let mut rng = Rng(0x5eed + n as u64);
         let vals =
