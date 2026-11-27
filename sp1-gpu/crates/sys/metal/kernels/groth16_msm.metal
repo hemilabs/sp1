@@ -17,11 +17,12 @@
 //
 // Copied from risc0's tuned Metal MSM at risc0 5ac79f1c9 (the code zk-miner main ships):
 // groth16-sys/kernels/metal/msm_sort.metal (the digit sort, items G6/G9/G12/G15) and
-// msm_reduce.metal (bucket pieces and segment reduction, items G6/G9/G12). Only the tuned
+// msm_reduce.metal / msm_window.metal (bucket pieces, segment and window reductions, items
+// G6/G9/G12; here include/bn254/msm_points.h and the groth16_msm_g*.metal TUs). Only the tuned
 // configuration is kept: the point kernels over bn254_fast.h's FpF (G1) and Fp2L (G2) (risc0's
 // `_g1w` / `_g2w`, item G9), Booth digits (G9), the length order (`_perm`, G12) and the
-// transposed scatter (G15); risc0's G6 `_g1` / `_g2` revert kernels are not ported. The window
-// reduction is in groth16_msm_window.metal. Changes for SP1 (none changes a result):
+// transposed scatter (G15); risc0's G6 `_g1` / `_g2` revert kernels are not ported. Changes for
+// SP1 (none changes a result):
 // - Kernel names carry the prefix `bn254_msm_`; `_g1` is FpF and `_g2` is Fp2L.
 // - One `constant MsmArgs& [[buffer(0)]]` per kernel (PLAN 3.3, msm_common.h).
 // - Montgomery input scalars (`MsmParams::mont`, gnark's fr.Element): bn254_msm_hist_count
@@ -52,11 +53,8 @@
 // bn254_msm_len_count     offset, hist -> lhist (piece lengths per bin). Grid: (nbuckets, nwins).
 // bn254_msm_len_scan      lhist -> lhist (exclusive starts, longest bin first). Grid: nwins.
 // bn254_msm_len_scatter   offset, hist, piece_off, lhist (cursors) -> perm. Grid: (nbuckets, nwins).
-// bn254_msm_buckets_{g1,g2}       points, sorted, offset, hist, piece_off, totals -> pieces,
-//                         piece_bucket (piece p of window w0 + wl at wl * max_pieces + p).
-//                         Grid: (max pieces at n, wcount).
-// bn254_msm_buckets_perm_{g1,g2}  the same, thread t sums piece perm[w][t] (G12).
-// bn254_msm_segment_reduce_{g1,g2} pieces, piece_bucket, totals -> partial. Grid: (max segs, wcount).
+// The point kernels (bucket pieces, segment and window reductions) are templates in
+// include/bn254/msm_points.h, instantiated in groth16_msm_g1.metal and groth16_msm_g2_*.metal.
 //
 // The orders inside a bucket (scatter) and inside a length bin (len_scatter) depend on atomics;
 // every piece is still summed by one thread in entry order of a fixed set and the bucket of
@@ -262,149 +260,3 @@ kernel void bn254_msm_len_scatter(constant MsmArgs& a [[buffer(0)]],
       pw[pos] = pc;
   }
 }
-
-// k * p for any 32-bit k, double-and-add from the top set bit (cheap for small k, unlike
-// Xyzz::mul_small, which always runs 32 rounds).
-template <class F> BN254_FN Xyzz<F> msm_mul_var(Xyzz<F> pt, uint32_t k) {
-  if (k == 0)
-    return Xyzz<F>::inf();
-  const int top = 31 - (int)clz(k);
-  Xyzz<F> acc = pt;
-  // @sp1-loop: double-and-add on one by-value Xyzz; dbl/add are always_inline (BN254_OUTLINE default), so no call stays in the loop
-  for (int i = top - 1; i >= 0; i--) {
-    acc = acc.dbl();
-    if ((k >> i) & 1)
-      acc = acc.add(pt);
-  }
-  return acc;
-}
-
-// Sums piece pc of window w0 + wl (bn254_msm_buckets, bn254_msm_buckets_perm).
-template <class F>
-BN254_FN void msm_bucket_piece(constant MsmArgs& a, uint32_t pc, uint32_t wl) {
-  constant MsmParams& p = a.p;
-  const uint32_t w = p.w0 + wl;
-  const uint32_t nb = p.nbuckets;
-  const device uint32_t* poff = a.piece_off + (size_t)w * nb;
-
-  // The bucket holding piece pc: the last b with poff[b] <= pc (poff[0] = 0, non-decreasing).
-  uint32_t lo = 0, hi = nb;
-  // @sp1-loop: binary search on two scalar bounds, no private array, no call
-  while (hi - lo > 1) {
-    const uint32_t mid = (lo + hi) >> 1;
-    if (poff[mid] <= pc)
-      lo = mid;
-    else
-      hi = mid;
-  }
-  const uint32_t b = lo;
-  const uint32_t start = a.offset[(size_t)w * nb + b] + (pc - poff[b]) * p.piece;
-  const uint32_t end = min(start + p.piece, a.hist[(size_t)w * nb + b]);
-
-  const device uint32_t* idx = a.sorted + (size_t)w * p.n;
-  const device Affine<F>* points = reinterpret_cast<const device Affine<F>*>(a.points);
-  Xyzz<F> acc = Xyzz<F>::inf();
-  // Booth sorts flag negative digits in the index (MSM_NEG): add -P.
-  const uint32_t imask = p.booth ? ~MSM_NEG : ~0u;
-  // @sp1-loop: one affine addition per entry into one by-value Xyzz; add_affine/neg are always_inline (BN254_FN), so no call stays in the loop (risc0 kept it out of line; R17 shape avoided)
-  for (uint32_t k = start; k < end; k++) {
-    const uint32_t e = idx[k];
-    const uint32_t i = e & imask;
-    if (i >= p.first) {
-      const uint32_t j = i - p.first;
-      if (j < p.npoints) {  // guaranteed by the host; keeps a bad call in bounds
-        Affine<F> q = points[j];
-        if (e & ~imask)
-          q = q.neg();
-        acc = acc.add_affine(q);
-      }
-    }
-  }
-  const size_t out = (size_t)wl * p.max_pieces + pc;
-  reinterpret_cast<device Xyzz<F>*>(a.pieces)[out] = acc;
-  a.piece_bucket[out] = b;
-}
-
-template <class F>
-[[max_total_threads_per_threadgroup(256)]]
-kernel void bn254_msm_buckets(constant MsmArgs& a [[buffer(0)]],
-                              uint2 gid [[thread_position_in_grid]]) {
-  const uint32_t pc = gid.x;
-  const uint32_t wl = gid.y;
-  if (wl >= a.p.wcount)
-    return;
-  const uint32_t w = a.p.w0 + wl;
-  if (pc >= a.totals[2 * w + 1] || pc >= a.p.max_pieces)
-    return;
-  msm_bucket_piece<F>(a, pc, wl);
-}
-
-// Item G12: bn254_msm_buckets with thread t summing piece perm[w][t] (the pieces longest first),
-// so that a SIMD group's lanes sum pieces of about the same length. Same outputs.
-template <class F>
-[[max_total_threads_per_threadgroup(256)]]
-kernel void bn254_msm_buckets_perm(constant MsmArgs& a [[buffer(0)]],
-                                   uint2 gid [[thread_position_in_grid]]) {
-  const uint32_t t = gid.x;
-  const uint32_t wl = gid.y;
-  if (wl >= a.p.wcount)
-    return;
-  const uint32_t w = a.p.w0 + wl;
-  if (t >= a.totals[2 * w + 1] || t >= a.p.max_pieces)
-    return;
-  const uint32_t pc = a.perm[(size_t)w * a.p.max_pieces + t];
-  if (pc >= a.p.max_pieces)
-    return;
-  msm_bucket_piece<F>(a, pc, wl);
-}
-
-template <class F>
-[[max_total_threads_per_threadgroup(256)]]
-kernel void bn254_msm_segment_reduce(constant MsmArgs& a [[buffer(0)]],
-                                     uint2 gid [[thread_position_in_grid]]) {
-  constant MsmParams& p = a.p;
-  const uint32_t s = gid.x;
-  const uint32_t wl = gid.y;
-  if (wl >= p.wcount || s >= p.max_segs)
-    return;
-  const uint32_t w = p.w0 + wl;
-  const uint32_t np = min(a.totals[2 * w + 1], p.max_pieces);
-  const uint32_t lo = s * p.seg;
-  if (lo >= np)
-    return;
-  const uint32_t hi = min(lo + p.seg, np);
-  const device Xyzz<F>* pc = reinterpret_cast<const device Xyzz<F>*>(a.pieces) + (size_t)wl * p.max_pieces;
-  const device uint32_t* pb = a.piece_bucket + (size_t)wl * p.max_pieces;
-
-  // Descending over the pieces: running = sum of the pieces seen, total = sum (b_k - b) P_k
-  // for the current bucket b. Moving down g buckets adds g * running.
-  uint32_t bprev = pb[hi - 1];
-  Xyzz<F> running = pc[hi - 1];
-  Xyzz<F> total = Xyzz<F>::inf();
-  // @sp1-loop: running sums on two by-value Xyzz; add/dbl/msm_mul_var are always_inline, so no call stays in the loop
-  for (uint32_t k = hi - 1; k-- > lo;) {
-    const uint32_t b = pb[k];
-    if (b != bprev) {
-      const uint32_t g = bprev - b;
-      total = total.add(g == 1 ? running : msm_mul_var(running, g));
-      bprev = b;
-    }
-    running = running.add(pc[k]);
-  }
-  total = total.add(msm_mul_var(running, bprev));
-  reinterpret_cast<device Xyzz<F>*>(a.partial)[(size_t)w * p.max_segs + s] = total;
-}
-
-// Explicit instantiations: `_g1` = FpF, `_g2` = Fp2L (risc0's `_g1w` / `_g2w`).
-template [[host_name("bn254_msm_buckets_g1")]] kernel void
-bn254_msm_buckets<FpF>(constant MsmArgs&, uint2);
-template [[host_name("bn254_msm_buckets_g2")]] kernel void
-bn254_msm_buckets<Fp2L>(constant MsmArgs&, uint2);
-template [[host_name("bn254_msm_buckets_perm_g1")]] kernel void
-bn254_msm_buckets_perm<FpF>(constant MsmArgs&, uint2);
-template [[host_name("bn254_msm_buckets_perm_g2")]] kernel void
-bn254_msm_buckets_perm<Fp2L>(constant MsmArgs&, uint2);
-template [[host_name("bn254_msm_segment_reduce_g1")]] kernel void
-bn254_msm_segment_reduce<FpF>(constant MsmArgs&, uint2);
-template [[host_name("bn254_msm_segment_reduce_g2")]] kernel void
-bn254_msm_segment_reduce<Fp2L>(constant MsmArgs&, uint2);

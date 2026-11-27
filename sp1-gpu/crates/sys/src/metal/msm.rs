@@ -1,6 +1,7 @@
 //! BN254 G1/G2 multi-scalar multiplication on Metal (item B2, `docs/metal-port/notes/B2.md`),
-//! for the Metal Groth16 prover (W5): `metal/kernels/groth16_msm.metal` and
-//! `groth16_msm_window.metal`.
+//! for the Metal Groth16 prover (W5): `metal/kernels/groth16_msm*.metal` (the sort in
+//! `groth16_msm.metal`, the point kernels from `metal/include/bn254/msm_points.h` instantiated
+//! in `groth16_msm_g1.metal` and `groth16_msm_g2_*.metal`).
 //!
 //! Port of the host side of risc0's tuned Metal MSM (risc0 5ac79f1c9,
 //! `groth16-sys/src/metal/msm.rs`, items G6/G9/G12/G15), on this backend's runtime (allocator,
@@ -417,7 +418,29 @@ struct Kernels {
 fn kernels() -> Result<&'static Kernels, CudaRustError> {
     static K: OnceLock<Result<Kernels, String>> = OnceLock::new();
     K.get_or_init(|| {
-        let cache = pso::global()?;
+        // `SP1_METAL_MSM_LIB=<metallib>`: the MSM pipelines from another build of the kernels
+        // (the G-DET stress runs the -O0/-Oz/compiler-inlining variants of
+        // tools/metal/build_variant.sh through it; notes/B2.md). Read once per process.
+        let cache: &'static pso::PsoCache = match std::env::var_os("SP1_METAL_MSM_LIB") {
+            Some(path) => {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("SP1_METAL_MSM_LIB {}: {e}", path.to_string_lossy()))?;
+                let device = super::info::device().ok_or_else(|| "no Metal device".to_owned())?;
+                let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                Box::leak(Box::new(pso::PsoCache::new(device, bytes, None)?))
+            }
+            None => pso::global()?,
+        };
+        // With SP1_METAL_MSM_VERBOSE, the time of each pipeline (cold: compiled from the
+        // library; warm: the OS shader cache or this process's PSO cache).
+        let get = |name: &str| {
+            let t = Instant::now();
+            let p = cache.get(name);
+            if verbose() {
+                eprintln!("[metal-msm] pipeline {name}: {:.1} ms", ms(t));
+            }
+            p
+        };
         let common = [
             &CLEAR,
             &HIST_COUNT,
@@ -429,10 +452,10 @@ fn kernels() -> Result<&'static Kernels, CudaRustError> {
             &LEN_SCATTER,
         ]
         .iter()
-        .map(|d| cache.get(d.name))
+        .map(|d| get(d.name))
         .collect::<Result<_, _>>()?;
-        let g1 = G1.iter().map(|d| cache.get(d.name)).collect::<Result<_, _>>()?;
-        let g2 = G2.iter().map(|d| cache.get(d.name)).collect::<Result<_, _>>()?;
+        let g1 = G1.iter().map(|d| get(d.name)).collect::<Result<_, _>>()?;
+        let g2 = G2.iter().map(|d| get(d.name)).collect::<Result<_, _>>()?;
         Ok(Kernels { common, g1, g2 })
     })
     .as_ref()

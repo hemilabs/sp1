@@ -79,7 +79,7 @@ fn to_bytes(w: &[u32]) -> Vec<u8> {
 }
 
 fn to_words(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// `n` random points k_i * generator from gnark (cached by curve, n and seed).
@@ -259,11 +259,11 @@ fn edge_scalars(n: usize) -> Vec<[u64; 4]> {
 fn negate_point(c: Curve, pts: &mut [u32], i: usize) {
     let cw = c.coord_words();
     let y = &mut pts[(2 * i + 1) * cw..(2 * i + 2) * cw];
-    for comp in y.chunks_exact_mut(8) {
+    for comp in y.as_chunks_mut::<8>().0 {
         let l = sp1_gpu_sys::metal::bn254_host::limbs_of(comp);
         if l != [0; 4] {
             let neg = FP.sub(&[0; 4], &l);
-            comp.copy_from_slice(&words_of(&neg));
+            *comp = words_of(&neg);
         }
     }
 }
@@ -646,11 +646,13 @@ fn pk_real_witness_matches_gnark() {
         }
         let (c, off, len) = pk_slice(slice);
         assert_eq!(s.len() / 8, len, "MSM {msm}: scalars = points");
-        let zeros = s.chunks_exact(8).filter(|w| w.iter().all(|&x| x == 0)).count();
+        let zeros = s.as_chunks::<8>().0.iter().filter(|w| w.iter().all(|&x| x == 0)).count();
         let one = sp1_gpu_sys::metal::bn254_host::FR.one();
         let ones = s
-            .chunks_exact(8)
-            .filter(|w| sp1_gpu_sys::metal::bn254_host::limbs_of(w) == one)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .filter(|w| sp1_gpu_sys::metal::bn254_host::limbs_of(*w) == one)
             .count();
         let want = gnark_msm_file(c, &pk_path(), off, &s, &format!("real_{msm}"));
         let pts = read_pk_points(c, off, len);
@@ -673,6 +675,94 @@ fn pk_real_witness_matches_gnark() {
             "real {msm} ({slice}, n = {len}, {zeros} zero and {ones} one scalars): equal to gnark; \
              hook times {times:.2?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-DET stress
+// ---------------------------------------------------------------------------------------------
+
+/// The G-DET stress of the MSM (PLAN 7; the R17-shaped loops of the point kernels): every case
+/// `SP1_STRESS_REPS` times (default 30), each result compared with rep 0 and with gnark, while
+/// a child process (`msm_load`) keeps the GPU busy with other MSMs (risc0 G12 saw its R17 G2
+/// window-sum defect only under concurrent GPU load). Prints `SP1AUDIT msm <case>: k/n reps
+/// differ from rep 0, m/n differ from CPU` (run_stress.sh's format; its `control` family is the
+/// positive control). `SP1_METAL_MSM_LIB` selects a variant library (build_variant.sh).
+/// Exclusive `gpu-run`.
+#[test]
+#[ignore]
+fn stress_msm() {
+    let reps: usize =
+        std::env::var("SP1_STRESS_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(30).max(2);
+    let mut load = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "msm_load", "--test-threads=1"])
+        .env("SP1_B2_LOAD", "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("start the load process");
+    let small = MsmOptions { wbits: Some(1), booth: false, lenperm: false, ..Default::default() };
+    let cases: Vec<(String, Curve, usize, &str, MsmOptions)> = vec![
+        ("g1-c1-1000".into(), Curve::G1, 1000, "random", small),
+        ("g2-c1-1000".into(), Curve::G2, 1000, "random", small),
+        ("g1-4096".into(), Curve::G1, 4096, "random", MsmOptions::default()),
+        ("g2-4096".into(), Curve::G2, 4096, "random", MsmOptions::default()),
+        (
+            "g1-65536-witness-dense".into(),
+            Curve::G1,
+            1 << 16,
+            "witness",
+            MsmOptions { dense: true, ..Default::default() },
+        ),
+        ("g2-65536-witness".into(), Curve::G2, 1 << 16, "witness", MsmOptions::default()),
+        (
+            "g2-65536-groups".into(),
+            Curve::G2,
+            1 << 16,
+            "random",
+            MsmOptions { piece_bytes: 1, lenperm: false, ..Default::default() },
+        ),
+    ];
+    let mut bad = 0;
+    for (name, c, n, kind, o) in cases {
+        let pts = random_points(c, n, 21);
+        let mut rng = Rng(0x5eed + n as u64);
+        let vals =
+            if kind == "random" { random_scalars(&mut rng, n) } else { witness_like(&mut rng, n) };
+        let sc = mont_scalars(&vals);
+        let want = gnark_msm(c, &pts, &sc, &format!("stress_{name}"));
+        let first = msm_ok(c, &pts, &sc, &o, HostInputs::NoCopy);
+        let (mut k, mut m) = (0, (first != want) as usize);
+        for _ in 1..reps {
+            let r = msm_ok(c, &pts, &sc, &o, HostInputs::NoCopy);
+            k += (r != first) as usize;
+            m += (r != want) as usize;
+        }
+        println!(
+            "SP1AUDIT msm {name}: {k}/{reps} reps differ from rep 0, {m}/{reps} differ from CPU"
+        );
+        bad += k + m;
+    }
+    let _ = load.kill();
+    let _ = load.wait();
+    assert_eq!(bad, 0, "the MSM stress found differences");
+}
+
+/// The load process of [`stress_msm`]: G2 and G1 MSMs in a loop until killed (only with
+/// `SP1_B2_LOAD=1`; a no-op otherwise).
+#[test]
+#[ignore]
+fn msm_load() {
+    if std::env::var("SP1_B2_LOAD").as_deref() != Ok("1") {
+        return;
+    }
+    let n = 1 << 16;
+    let p2 = random_points(Curve::G2, n, 22);
+    let p1 = random_points(Curve::G1, n, 22);
+    let mut rng = Rng(77);
+    let s = mont_scalars(&random_scalars(&mut rng, n));
+    loop {
+        msm_ok(Curve::G2, &p2, &s, &MsmOptions::default(), HostInputs::NoCopy);
+        msm_ok(Curve::G1, &p1, &s, &MsmOptions::default(), HostInputs::NoCopy);
     }
 }
 

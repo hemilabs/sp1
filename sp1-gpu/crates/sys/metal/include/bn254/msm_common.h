@@ -22,7 +22,7 @@
 // - The helpers are BN254_FN (always_inline, internal_linkage; PLAN 4.3/4.4); the digit helpers
 //   read the scalar words through constant-shaped expressions only (no private array).
 //
-// Shared definitions of the MSM kernels (groth16_msm.metal, groth16_msm_window.metal). The host
+// Shared definitions of the MSM kernels (groth16_msm*.metal, msm_points.h). The host
 // mirror is `MsmParams` / the argument list in src/metal/msm.rs (same field order).
 #pragma once
 
