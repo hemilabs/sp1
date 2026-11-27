@@ -55,10 +55,11 @@
 //   call sites inlines its own step(), and for MultiField32 the CUDA-shaped sequence made one
 //   kernel whose cold pipeline compile took 34.5 s at -O2 against 2.9 s through one site
 //   (notes/X5.md, "Live-shape PSO cost").
-// - The warp challenger takes the SIMD lane as a value (CUDA reads threadIdx.x), and runs on the
-//   first SIMD-group of the threadgroup; `__syncwarp()` is a SIMD-group barrier on threadgroup
-//   memory (compat.h). The quad permutation reads the round constants from `constant` memory, as
-//   CUDA does.
+// - The warp challenger takes the SIMD lane as a value (CUDA reads threadIdx.x), runs on the first
+//   SIMD-group of the threadgroup and keeps its state in registers, exchanged with simd_shuffle,
+//   where CUDA stages it in shared memory ordered by __syncwarp (item SB1: a SIMD-group barrier
+//   does not order threadgroup memory between lanes on every Apple GPU; see WarpDuplex). The quad
+//   permutation reads the round constants from `constant` memory, as CUDA does.
 //
 // Every function is SP1_FN (always_inline, internal linkage); loops over the state are unrolled
 // (PLAN 4.4), except the loop around step() in api::observe_then_sample (a reviewed `@sp1-loop`).
@@ -459,113 +460,113 @@ SP1_FN MultiField32ChallengerDevice multi_field32_challenger(MultiField32Challen
 
 // ---- Warp-cooperative duplex challenger (warp_duplex.cuh) ----
 
-// A duplex challenger on a threadgroup copy of the state (the layout of stage()), driven by all 32
-// lanes of one SIMD-group: the permutation is the four-lanes-per-state Poseidon2 of X1
-// (`p2kb::quad`), every aligned quad computing it and lanes 0..3 storing it. Every lane must call
-// every method with the same arguments (control flow depends only on the buffer sizes); every lane
-// returns the sample.
+// A duplex challenger driven by all 32 lanes of one SIMD-group, with its state in registers: lane
+// l holds word l % 16 of the sponge, of the input buffer and of the output buffer (lanes l and
+// l + 16 hold the same words), and every lane holds both sizes. The permutation is the
+// four-lanes-per-state Poseidon2 of X1 (`p2kb::quad`), every aligned quad computing it.
+//
+// Lanes exchange words through simd_shuffle only, never through threadgroup memory (item SB1).
+// CUDA's warp_duplex.cuh stages the state in shared memory and orders the lanes with __syncwarp;
+// the first port did the same with simdgroup_barrier(mem_threadgroup). On an M2 (applegpu_g14)
+// that barrier did not order a threadgroup-memory exchange between the lanes of one SIMD-group
+// (risc0 f402661b0: every multi-pass NTT wrong at random elements; the M5 never showed it), and
+// a threadgroup barrier cannot stand in here, because only the first SIMD-group of the GKR
+// finalize's threadgroup runs the challenger. Registers plus shuffles need neither.
+//
+// Every lane must call every method with the same arguments (control flow depends only on the
+// sizes, which every lane holds), with the whole SIMD-group active (the shuffles read every lane);
+// every lane returns the sample. The values are those of DuplexChallengerT on the same state.
 struct WarpDuplex {
-    threadgroup uint* sp;   // [16] sponge
-    threadgroup uint* in;   // [16] input buffer
-    threadgroup uint* out;  // [16] output buffer
-    threadgroup ulong* sz;  // [2] {input size, output size}
+    uint sp;      // sponge word lane % 16
+    uint in;      // input-buffer word lane % 16
+    uint out;     // output-buffer word lane % 16
+    ulong n_in;   // pending inputs (buffer_sizes[0]), the same in every lane
+    ulong n_out;  // ready outputs (buffer_sizes[1]), the same in every lane
     uint lane;
 
-    // `sh`: DUPLEX_STAGE_WORDS words of threadgroup memory, `shs`: 2 ulong.
+    // The state of `g` (device, threadgroup or thread buffers), read by every lane.
     template <typename W, typename S>
-    static SP1_FN WarpDuplex stage(thread const DuplexChallengerT<W, S>& g, threadgroup uint* sh,
-                                   threadgroup ulong* shs, uint lane) {
-        if (lane < DUPLEX_WIDTH) {
-            sh[lane] = g.sponge_state[lane];
-            sh[DUPLEX_WIDTH + lane] = g.input_buffer[lane];
-            sh[2 * DUPLEX_WIDTH + lane] = g.output_buffer[lane];
-        }
-        if (lane == 0) {
-            shs[0] = g.buffer_sizes[0];
-            shs[1] = g.buffer_sizes[1];
-        }
-        __syncwarp();
-        WarpDuplex w;
-        w.sp = sh;
-        w.in = sh + DUPLEX_WIDTH;
-        w.out = sh + 2 * DUPLEX_WIDTH;
-        w.sz = shs;
-        w.lane = lane;
-        return w;
+    static SP1_FN WarpDuplex stage(thread const DuplexChallengerT<W, S>& g, uint lane) {
+        const uint w = lane & (DUPLEX_WIDTH - 1u);
+        WarpDuplex d;
+        d.sp = g.sponge_state[w];
+        d.in = g.input_buffer[w];
+        d.out = g.output_buffer[w];
+        d.n_in = g.buffer_sizes[0];
+        d.n_out = g.buffer_sizes[1];
+        d.lane = lane;
+        return d;
     }
 
+    // Writes the state back to `g`: lanes 0..15 one word of each buffer, lane 0 the sizes.
     template <typename W, typename S>
     SP1_FN void unstage(thread const DuplexChallengerT<W, S>& g) const thread {
-        __syncwarp();
         if (lane < DUPLEX_WIDTH) {
-            g.sponge_state[lane] = sp[lane];
-            g.input_buffer[lane] = in[lane];
-            g.output_buffer[lane] = out[lane];
+            g.sponge_state[lane] = sp;
+            g.input_buffer[lane] = in;
+            g.output_buffer[lane] = out;
         }
         if (lane == 0) {
-            g.buffer_sizes[0] = sz[0];
-            g.buffer_sizes[1] = sz[1];
+            g.buffer_sizes[0] = n_in;
+            g.buffer_sizes[1] = n_out;
         }
     }
 
-    SP1_FN void duplexing() const thread {
-        __syncwarp();
+    // The sponge with the pending inputs over its first slots, permuted (DuplexChallengerT's
+    // duplexing): quad lane j gathers words 4j..4j+3 by shuffles, the quad permutes, and every
+    // lane takes its word of the result from quad 0 (every quad computed the same state).
+    SP1_FN void duplexing() thread {
         const p2kb::quad::ctx<constant uint*> c{p2kb::EXT_RC, lane & 3u, lane};
-        const ulong pending = sz[0];
         uint x[4];
 #pragma unroll
-        // @sp1-loop: unrolled fixed-count select into the quad's private state; no call
+        // @sp1-loop: unrolled fixed-count gather of the quad's four words by shuffles; no call
         for (uint k = 0; k < 4; k++) {
-            const uint i = 4 * c.j + k;
-            x[k] = ulong(i) < pending ? in[i] : sp[i];
+            const ushort src = ushort((4u * c.j + k) & (DUPLEX_WIDTH - 1u));
+            const uint a = metal::simd_shuffle(in, src);
+            const uint b = metal::simd_shuffle(sp, src);
+            x[k] = ulong(src) < n_in ? a : b;
         }
         p2kb::quad::permute(x, c);
-        __syncwarp();
-        if (lane < 4) {
-#pragma unroll
-            // @sp1-loop: unrolled fixed-count copy out of the private state; no call
-            for (uint k = 0; k < 4; k++) {
-                const uint i = 4 * c.j + k;
-                sp[i] = x[k];
-                out[i] = i < DUPLEX_RATE ? x[k] : 0u;
-            }
-        }
-        if (lane == 0) {
-            sz[0] = 0;
-            sz[1] = DUPLEX_RATE;
-        }
-        __syncwarp();
+        const uint w = lane & (DUPLEX_WIDTH - 1u);
+        const ushort owner = ushort(w >> 2);
+        const uint t0 = metal::simd_shuffle(x[0], owner);
+        const uint t1 = metal::simd_shuffle(x[1], owner);
+        const uint t2 = metal::simd_shuffle(x[2], owner);
+        const uint t3 = metal::simd_shuffle(x[3], owner);
+        const uint k = w & 3u;
+        const uint v = k == 0 ? t0 : k == 1 ? t1 : k == 2 ? t2 : t3;
+        sp = v;
+        out = w < DUPLEX_RATE ? v : 0u;
+        n_in = 0;
+        n_out = DUPLEX_RATE;
     }
 
     // As DuplexChallengerT::step(): one observation or one sample through one duplexing site.
     // `sample` must be the same in every lane.
-    SP1_FN kb31_t step(bool sample, kb31_t v) const thread {
-        __syncwarp();
-        if (!sample && lane == 0) {
-            sz[1] = 0;
-            in[sz[0]] = *v;
-            sz[0] = sz[0] + 1;
+    SP1_FN kb31_t step(bool sample, kb31_t v) thread {
+        if (!sample) {
+            n_out = 0;
+            if (ulong(lane & (DUPLEX_WIDTH - 1u)) == n_in) {
+                in = *v;
+            }
+            n_in = n_in + 1;
         }
-        __syncwarp();
-        const bool duplex = sample ? (sz[0] != 0 || sz[1] == 0) : sz[0] == DUPLEX_RATE;
+        const bool duplex = sample ? (n_in != 0 || n_out == 0) : n_in == DUPLEX_RATE;
         if (duplex) {
             duplexing();
         }
         if (!sample) {
             return v;
         }
-        const uint r = out[sz[1] - 1];
-        __syncwarp();
-        if (lane == 0) {
-            sz[1] = sz[1] - 1;
-        }
-        __syncwarp();
+        const ulong last = n_out - 1;
+        const uint r = metal::simd_shuffle(out, ushort(uint(last) & (DUPLEX_WIDTH - 1u)));
+        n_out = last;
         return kb31_t::from_raw(r);
     }
 
     // The shared API (warp_duplex.cuh has observe_ext and sample_ext; sample_bits and
     // check_witness have no live caller on the warp path and serve the transcript tests).
-    SP1_CHAL_API_MEMBERS(const)
+    SP1_CHAL_API_MEMBERS()
 };
 
 // The sum of `v` over the 32 lanes of the SIMD-group, in every lane (warp_duplex.cuh warpSumExt;

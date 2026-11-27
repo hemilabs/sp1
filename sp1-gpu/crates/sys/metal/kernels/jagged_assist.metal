@@ -33,10 +33,10 @@
 // c1, c2)` call (one duplexing site per kernel; X5's live-kernel rule, and E-W1b-7: this is the
 // MultiField32 instantiation of the three-argument overload). CUDA calls observe_ext three times
 // and sample_ext once; the transcript is the same. The duplex kernels run on the device buffers
-// (interpolateAndObserve, as CUDA) or on the warp challenger staged in threadgroup memory
-// (bpCachedInterpolateAndObserve's CUDA/HIP warp path); MultiField32 runs on the device buffers on
-// one thread (CUDA's path). A MultiField32 challenger whose shape is not the BN254/KoalaBear one
-// raises FAULT_SHAPE (CUDA asserts part of it).
+// (interpolateAndObserve, as CUDA) or on the warp challenger (bpCachedInterpolateAndObserve's
+// CUDA/HIP warp path; its state in registers, not in threadgroup memory, item SB1); MultiField32
+// runs on the device buffers on one thread (CUDA's path). A MultiField32 challenger whose shape is
+// not the BN254/KoalaBear one raises FAULT_SHAPE (CUDA asserts part of it).
 //
 // Block sums (bpCachedRound/Round2): an xor butterfly per 32-lane SIMD-group, then CUDA's
 // partialBlockReduce tree over the SIMD-group partials in threadgroup memory (I4a's helper; no
@@ -515,14 +515,13 @@ kernel void bp_cached_round2_kernel(constant BpRound2Params& p [[buffer(0)]],
 }
 
 // Duplex: CUDA's warp path (launched with 32 threads): lane-parallel partial sums, the closed-form
-// coefficients on {0, 1/2, 1}, the warp challenger staged in threadgroup memory.
-// @sp1-kernel bp_cached_interpolate_kernel_duplex args=ptr,i32,bytes:32:8:ptrs,ptr,bytes:24:4,i32,ptr,ptr tg=208 simd32
+// coefficients on {0, 1/2, 1}, the warp challenger (CUDA stages it in shared memory; here its
+// state is in registers, exchanged by simd_shuffle, item SB1).
+// @sp1-kernel bp_cached_interpolate_kernel_duplex args=ptr,i32,bytes:32:8:ptrs,ptr,bytes:24:4,i32,ptr,ptr simd32
 SP1_LAUNCH_BOUNDS(32)
 kernel void bp_cached_interpolate_kernel_duplex(
     constant BpInterpolateParams<DuplexChallengerRaw>& p [[buffer(0)]], SP1_FAULT_ARG,
     SP1_KERNEL_INDEX_ARGS) {
-    SP1_SHARED_ARRAY(uint, sh, [DUPLEX_STAGE_WORDS]);
-    SP1_SHARED_ARRAY(ulong, shs, [2]);
     if (blockIdx.x != 0 || sp1_thread_rank >= 32) {
         return;
     }
@@ -551,7 +550,7 @@ kernel void bp_cached_interpolate_kernel_duplex(
     const ext_t yhx4 = yhx2 + yhx2;
     const Quad q = Quad{y_0, yhx4 - y0x2 - y_0 - y_1, y0x2 - yhx4 + y_1 + y_1};
     const DuplexChallengerDevice g = duplex_challenger(p.challenger);
-    const WarpDuplex w = WarpDuplex::stage(g, sh, shs, lane);
+    WarpDuplex w = WarpDuplex::stage(g, lane);
     const ext_t alpha = w.observe_exts_sample_ext(q.c0, q.c1, q.c2);
     w.unstage(g);
     if (lane == 0) {

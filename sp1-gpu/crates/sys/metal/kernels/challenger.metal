@@ -24,7 +24,8 @@
 // `mode` picks how the challenger runs (the code paths the live kernels use):
 //   duplex: 0 on the device buffers (one thread), 1 staged in threadgroup memory (one thread,
 //   bpCachedInterpolateAndObserve's non-warp path), 2 staged in thread memory (one thread), 3 the
-//   warp challenger (all 32 lanes of SIMD-group 0; the bpCached warp path and the GKR finalize);
+//   warp challenger (all 32 lanes of SIMD-group 0, state in registers exchanged by simd_shuffle,
+//   item SB1; the bpCached warp path and the GKR finalize);
 //   MultiField32: 0 on the device buffers (the only way the live kernels use it; CUDA's thread
 //   copy, `load()`, serves only the grind, which pow.metal computes directly).
 // The batch kernels and the MultiField32 single-program kernel run every operation through one
@@ -293,7 +294,8 @@ SP1_FN bool run_any(thread C& c, device const uint* ops, uint begin, uint end,
 }
 
 // The duplex program in `mode` on the device challenger `g`. Lanes other than 0 return at once
-// except in the warp mode, so the threadgroup arrays are touched by one lane (or one SIMD-group).
+// except in the warp mode, so the threadgroup arrays are touched by one lane; the warp mode does
+// not use them (its state is in registers).
 template <bool FULL_API>
 SP1_FN void replay_duplex(DuplexChallengerDevice g, ulong mode, device const uint* ops, uint begin,
                           uint end, device const uint* values, uint vi, device uint* out, uint oi,
@@ -303,7 +305,7 @@ SP1_FN void replay_duplex(DuplexChallengerDevice g, ulong mode, device const uin
         if (!::sp1::require_simd32(f, simd_width) || rank >= SP1_WARP_SIZE) {
             return;
         }
-        WarpDuplex w = WarpDuplex::stage(g, sh, shs, lane);
+        WarpDuplex w = WarpDuplex::stage(g, lane);
         if (!run_any<FULL_API, true>(w, ops, begin, end, values, vi, out, oi, lane == 0, lane)) {
             if (lane == 0) {
                 SP1_TRAP(f);
@@ -357,19 +359,19 @@ SP1_FN void replay_multi_field32(MultiField32ChallengerDevice g, ulong mode,
 
 using namespace chal_replay;
 
-// @sp1-kernel challenger_replay_duplex args=bytes:32:8:ptrs,ptr,ptr,ptr,u64,u64 tg=208 simd32
+// No threadgroup memory: its two modes run on the device buffers and on the warp challenger,
+// whose state is in registers (item SB1); the staged modes are the batch kernel's.
+// @sp1-kernel challenger_replay_duplex args=bytes:32:8:ptrs,ptr,ptr,ptr,u64,u64 simd32
 SP1_LAUNCH_BOUNDS(32)
 kernel void challenger_replay_duplex(
     constant ReplayParams<DuplexChallengerRaw>& p [[buffer(0)]],
     SP1_FAULT_ARG,
     SP1_KERNEL_INDEX_ARGS) {
-    SP1_SHARED_ARRAY(uint, sh, [DUPLEX_STAGE_WORDS]);
-    SP1_SHARED_ARRAY(ulong, shs, [2]);
     if (blockIdx.x != 0) {
         return;
     }
     replay_duplex<true>(duplex_challenger(p.challenger), p.mode, p.ops, 0, uint(p.num_ops),
-                        p.values, 0, p.out, 0, sh, shs, sp1_thread_rank, sp1_lane,
+                        p.values, 0, p.out, 0, nullptr, nullptr, sp1_thread_rank, sp1_lane,
                         sp1_simd_width, SP1_FAULT);
 }
 
@@ -379,8 +381,13 @@ kernel void challenger_replay_duplex_batch(
     constant ReplayBatchParams<DuplexChallengerRaw>& p [[buffer(0)]],
     SP1_FAULT_ARG,
     SP1_KERNEL_INDEX_ARGS) {
-    SP1_SHARED_ARRAY(uint, sh, [DUPLEX_STAGE_WORDS]);
-    SP1_SHARED_ARRAY(ulong, shs, [2]);
+    // The staged copy (48 words) and its two sizes in one array, so the pipeline reports the
+    // annotation's 208 bytes at every optimisation level: since SB1 only one thread touches the
+    // sizes (the warp mode keeps its state in registers), and with separate arrays -O2 kept the
+    // sizes in registers (192 bytes) while -O0 did not.
+    SP1_SHARED_ARRAY(ulong, staged, [DUPLEX_STAGE_WORDS / 2 + 2]);
+    threadgroup uint* sh = reinterpret_cast<threadgroup uint*>(&staged[0]);
+    threadgroup ulong* shs = &staged[DUPLEX_STAGE_WORDS / 2];
     if (ulong(blockIdx.x) >= p.num_sequences) {
         return;
     }

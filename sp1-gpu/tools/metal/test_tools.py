@@ -241,6 +241,7 @@ class Controls(unittest.TestCase):
             res = json.load(fh)
         got = sorted((f['kernel'], f['kind'], f['gate']) for f in res['findings'])
         self.assertEqual(got, [('t1_audit_lane', 'lane', True), ('t1_audit_lane', 'lane-unproven', True),
+                               ('t1_audit_sbar', 'sbar', True),
                                ('t1_audit_simd', 'simd32', True), ('t1_audit_simd', 'tg', True),
                                ('t1_audit_tg', 'tg', True), ('t1_i128', 'i128', True)], out)
         tg = {r['kernel']: r['tg'] for r in res['kernels']}
@@ -253,6 +254,7 @@ class Controls(unittest.TestCase):
             res = json.load(fh)
         got = sorted((f['kernel'], f['kind'], f['gate']) for f in res['findings'])
         self.assertEqual(got, [('t1_audit_lane', 'lane', True), ('t1_audit_lane', 'lane-unproven', False),
+                               ('t1_audit_sbar', 'sbar', True),
                                ('t1_audit_simd', 'simd32', True), ('t1_audit_simd', 'tg', True),
                                ('t1_audit_tg', 'tg', True), ('t1_i128', 'i128', True)], out)
 

@@ -21,6 +21,10 @@ reports:
          index argument must be annotated `simd32` (PLAN 4.8: the launch check then requires
          blocks that are multiples of the execution width).
   i128   any i128 in the kernel's code (PLAN 4.6).
+  sbar   any `air.simdgroup.barrier` call (MSL simdgroup_barrier; compat.h maps no CUDA spelling to it
+         any more, item SB1): on an M2 (applegpu_g14) it did not order a threadgroup-memory exchange
+         between the lanes of one SIMD-group (risc0 f402661b0). Use threadgroup_barrier in uniform
+         control flow, or simd_shuffle* without threadgroup memory.
 
 usage: metal_audit.py [--sources DIR ...] [--json FILE] [--report-only] PATH...
   PATH: a directory of .ll files (emit_ir.sh), a .ll file, or a .metallib (disassembled with
@@ -51,6 +55,7 @@ LANE_MARK_RE = re.compile(r'@sp1-lane:\s*\S')
 DBG_RE = re.compile(r'!dbg !(\d+)')
 LANE_FN_RE = re.compile(r'^air\.(simd_shuffle\w*|simd_broadcast\w*|quad_shuffle\w*|quad_broadcast\w*)\.')
 SIMD_FN_RE = re.compile(r'^air\.(simd_|quad_)')
+SBAR_FN = 'air.simdgroup.barrier'
 SIMD_ARG_MD = ('air.thread_index_in_simdgroup', 'air.simdgroup_index_in_threadgroup',
                'air.threads_per_simdgroup', 'air.thread_index_in_quadgroup', 'air.quadgroup_index_in_threadgroup')
 
@@ -504,6 +509,8 @@ def audit_module(mod, ann, sources_ok):
         argmd = set(mod.arg_md(kmd).values())
         simd_args = sorted(a for a in argmd if a in SIMD_ARG_MD)
         i128 = sorted(f for f in fns if any(re.search(r'\bi128\b', x) for x in [mod.fns[f][0]] + mod.fns[f][1]))
+        sbar = sorted({f for f in fns for ins in mod.fns[f][1]
+                       for m in [CALL_RE.search(ins)] if m and m.group(1).strip('"') == SBAR_FN})
         a = ann.get(kernel)
         rows.append({'kernel': kernel, 'module': mod.name, 'tg': tg, 'tg_globals': len(used),
                      'dyn': dyn, 'simd_calls': len(simd), 'annotated': a is not None,
@@ -529,6 +536,10 @@ def audit_module(mod, ann, sources_ok):
                     ', '.join((simd + simd_args)[:4]), a['where']))
         for f in i128:
             add('i128', 'i128 in %s' % f, fn=f)
+        for f in sbar:
+            add('sbar', 'simdgroup_barrier in %s: it does not order threadgroup memory between lanes on '
+                'every Apple GPU (SB1); use threadgroup_barrier in uniform control flow or simd_shuffle' % f,
+                fn=f)
         out += lane_findings(mod, kernel, kmd, fns, sources_ok)
     return rows, out
 
@@ -620,8 +631,9 @@ def main(argv):
     for f in gated:
         cnt[f['check']] += 1
     mx = max(r['tg'] for r in rows)
-    print('metal_audit totals: kernels=%d max_tg=%d tg=%d lane=%d simd32=%d i128=%d notes=%d' % (
-        len(rows), mx, cnt['tg'], cnt['lane'], cnt['simd32'], cnt['i128'], len(findings) - len(gated)))
+    print('metal_audit totals: kernels=%d max_tg=%d tg=%d lane=%d simd32=%d i128=%d sbar=%d notes=%d' % (
+        len(rows), mx, cnt['tg'], cnt['lane'], cnt['simd32'], cnt['i128'], cnt['sbar'],
+        len(findings) - len(gated)))
     if js:
         with open(js, 'w') as fh:
             json.dump({'kernels': rows, 'findings': findings}, fh, indent=1)
