@@ -38,6 +38,11 @@ slop-symmetric = { workspace = true }
 # I2c's device-round test (tests/metal_logup_gkr_round.rs) checks the GKR rounds' device challenges
 # against Plonky3's DuplexChallenger, the prover's. Workspace path crate.
 slop-challenger = { workspace = true }
+# B0's BN254 test (tests/metal_bn254.rs) checks the MSL BN254 headers against SP1's own Rust BN254
+# code (Fq/Fr/G1 from sp1-gpu-plonk, Fq2/G2 from sp1-gpu-groth16). Workspace path crates; their
+# `cuda` features (the only edge back to this crate) stay off, so there is no cycle.
+sp1-gpu-plonk = { path = "../plonk" }
+sp1-gpu-groth16 = { path = "../groth16" }
 
 [build-dependencies]
 sp1-core-executor = { workspace = true }
