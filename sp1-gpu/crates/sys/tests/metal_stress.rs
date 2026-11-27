@@ -1050,7 +1050,9 @@ mod g16h {
     use sp1_gpu_sys::metal::groth16_h::host_fr::{self, Fr};
 
     pub fn random(rng: &mut super::Rng, n: usize) -> Vec<Fr> {
-        (0..n).map(|_| [rng.next(), rng.next(), rng.next(), rng.next() & 0x2fff_ffff_ffff_ffff]).collect()
+        (0..n)
+            .map(|_| [rng.next(), rng.next(), rng.next(), rng.next() & 0x2fff_ffff_ffff_ffff])
+            .collect()
     }
 
     pub fn to_words(v: &[Fr]) -> Vec<u32> {
@@ -1137,7 +1139,9 @@ fn g16h_family(lg: u32, reps: usize, family: &str) {
     let input = g16h::random(&mut rng, n);
     let twb = buffer(&g16h::to_words(&tw));
     let x = buffer(&vec![0u32; 8 * n]);
-    for (dif, inverse, case) in [(false, false, "g16h_ntt_fused dit"), (true, true, "g16h_ntt_fused dif-inverse")] {
+    for (dif, inverse, case) in
+        [(false, false, "g16h_ntt_fused dit"), (true, true, "g16h_ntt_fused dif-inverse")]
+    {
         let mut want = input.clone();
         g16h::levels(&mut want, &tw, lg, dif, inverse);
         let flags = u32::from(inverse) | (u32::from(dif) << 1);
@@ -1153,7 +1157,15 @@ fn g16h_family(lg: u32, reps: usize, family: &str) {
                     let log_m = p.ns + p.cols;
                     let mut prm = le(&[x.gpu_address(), twb.gpu_address()]);
                     prm.extend(le32(&[lg, p.q0, p.ns, p.cols, flags, pad]));
-                    dispatch_params_tg(k, "g16h_ntt_fused", &prm, &[&x, &twb], n >> log_m, 1 << (log_m - 1), 32 << log_m);
+                    dispatch_params_tg(
+                        k,
+                        "g16h_ntt_fused",
+                        &prm,
+                        &[&x, &twb],
+                        n >> log_m,
+                        1 << (log_m - 1),
+                        32 << log_m,
+                    );
                 }
                 words(&x, 8 * n)
             },
@@ -1185,7 +1197,8 @@ fn g16h_family(lg: u32, reps: usize, family: &str) {
         Some(&g16h::to_words(&want)),
     );
     must_be_exact(family, "g16h_mul_powers", &o);
-    let (b, cc, den) = (g16h::random(&mut rng, n), g16h::random(&mut rng, n), g16h::random(&mut rng, 1)[0]);
+    let (b, cc, den) =
+        (g16h::random(&mut rng, n), g16h::random(&mut rng, n), g16h::random(&mut rng, 1)[0]);
     let want: Vec<_> = (0..n)
         .map(|i| host_fr::mul(&host_fr::sub(&host_fr::mul(&input[i], &b[i]), &cc[i]), &den))
         .collect();

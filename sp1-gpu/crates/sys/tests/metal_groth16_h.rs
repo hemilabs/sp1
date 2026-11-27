@@ -102,7 +102,9 @@ fn check(what: &str, got: &[u8], want: &[u8]) {
     assert_eq!(got.len(), want.len(), "{what}: length");
     if got != want {
         let bad: Vec<usize> = (0..got.len() / FR_BYTES)
-            .filter(|&i| got[i * FR_BYTES..(i + 1) * FR_BYTES] != want[i * FR_BYTES..(i + 1) * FR_BYTES])
+            .filter(|&i| {
+                got[i * FR_BYTES..(i + 1) * FR_BYTES] != want[i * FR_BYTES..(i + 1) * FR_BYTES]
+            })
             .collect();
         panic!(
             "{what}: {} of {} elements differ from gnark's H, first at {}",
@@ -183,17 +185,33 @@ fn compute_h_matches_gnark_on_the_sp1_wrap_circuit() {
 }
 
 /// One gnark case of 2^lg (lg <= 13) whose constants and inputs can be altered.
-fn small_case(lg: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, usize) {
+struct SmallCase {
+    a: Vec<u8>,
+    b: Vec<u8>,
+    c: Vec<u8>,
+    consts: Vec<u8>,
+    want: Vec<u8>,
+    n_in: usize,
+}
+
+fn small_case(lg: u32) -> SmallCase {
     let case = cases().into_iter().find(|c| c.lg == lg && c.n_in == 1 << lg).unwrap();
     let d = cases_dir().join(&case.name);
     let r = |n| read(&d, n);
-    (r("a.bin"), r("b.bin"), r("c.bin"), r("consts.bin"), r("h.bin"), case.n_in)
+    SmallCase {
+        a: r("a.bin"),
+        b: r("b.bin"),
+        c: r("c.bin"),
+        consts: r("consts.bin"),
+        want: r("h.bin"),
+        n_in: case.n_in,
+    }
 }
 
 #[test]
 fn bad_arguments_are_refused_and_leave_the_next_call_correct() {
     let _l = lock();
-    let (a, b, c, consts, want, n_in) = small_case(10);
+    let SmallCase { a, b, c, consts, want, n_in } = small_case(10);
     // n_in above the domain.
     let big = vec![0u8; (n_in + 1) * FR_BYTES];
     assert_eq!(run(&big, &big, &big, n_in + 1, 10, &consts).0, 2);
@@ -226,8 +244,8 @@ fn bad_arguments_are_refused_and_leave_the_next_call_correct() {
     }
     assert_eq!(run(&a, &b, &c, n_in, 10, &k).0, 3, "omega^2");
     // The constants of 2^10 for 2^11.
-    let (a11, b11, c11, ..) = small_case(11);
-    assert_eq!(run(&a11, &b11, &c11, 1 << 11, 11, &consts).0, 3);
+    let s11 = small_case(11);
+    assert_eq!(run(&s11.a, &s11.b, &s11.c, 1 << 11, 11, &consts).0, 3);
     // Null output.
     // SAFETY: the entry point refuses the null pointer before reading anything.
     let rc = unsafe {
@@ -260,7 +278,7 @@ fn bad_arguments_are_refused_and_leave_the_next_call_correct() {
 #[test]
 fn tables_are_cached_per_domain_and_released() {
     let _l = lock();
-    let (a, b, c, consts, want, n_in) = small_case(13);
+    let SmallCase { a, b, c, consts, want, n_in } = small_case(13);
     assert_eq!(run(&a, &b, &c, n_in, 13, &consts).0, 0);
     let lo = 1u64 << 12;
     let expect = ((1u64 << 12) + 2 * lo + 2 * 2) * FR_BYTES as u64;
@@ -280,7 +298,9 @@ fn tables_are_cached_per_domain_and_released() {
 fn constant_checks_accept_gnark_domains() {
     for case in cases() {
         let k = read(&cases_dir().join(&case.name), "consts.bin");
-        DomainConsts::from_bytes(&k).check(case.lg).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        DomainConsts::from_bytes(&k)
+            .check(case.lg)
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
     }
 }
 

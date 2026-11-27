@@ -528,7 +528,8 @@ fn prepare_domain(
     let (lo_n, hi_n) = (1u64 << lg_lo, 1u64 << (lg - lg_lo));
     let tw_n = (n / 2).max(1);
     let h = st.stream;
-    let mut d = Domain { lg, omega: c.omega, g: c.g, tw: 0, g_lo: 0, g_hi: 0, ginv_lo: 0, ginv_hi: 0 };
+    let mut d =
+        Domain { lg, omega: c.omega, g: c.g, tw: 0, g_lo: 0, g_hi: 0, ginv_lo: 0, ginv_hi: 0 };
     let built = (|| {
         d.tw = malloc(tw_n as usize * FR_BYTES, h)?;
         d.g_lo = malloc(lo_n as usize * FR_BYTES, h)?;
@@ -583,8 +584,8 @@ fn levels(
     for Pass { q0, ns, cols } in ps {
         let log_m = ns + cols;
         let threads = 1u32 << (log_m - 1);
-        let groups = u32::try_from((1u64 << lg) >> log_m)
-            .map_err(|_| fail("too many NTT threadgroups"))?;
+        let groups =
+            u32::try_from((1u64 << lg) >> log_m).map_err(|_| fail("too many NTT threadgroups"))?;
         let shmem = (1usize << log_m) * FR_BYTES;
         launch(
             &k.ntt,
@@ -691,10 +692,7 @@ unsafe fn compute_h(
         // SAFETY: the state's live stream.
         status::to_result(unsafe { cuda_stream_synchronize(handle) })?;
         if verbose() {
-            eprintln!(
-                "[groth16-gpu] H (2^{lg}, Metal): {:.1} ms (uploads {t_up:.1} ms)",
-                ms(t0)
-            );
+            eprintln!("[groth16-gpu] H (2^{lg}, Metal): {:.1} ms (uploads {t_up:.1} ms)", ms(t0));
         }
         Ok(())
     })();
@@ -779,7 +777,8 @@ pub fn table_bytes() -> u64 {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().and_then(|s| s.domain.as_ref()).map_or(0, |d| {
         let lg_lo = d.lg.min(LG_LO);
-        let elems = ((1u64 << d.lg) / 2).max(1) + 2 * (1u64 << lg_lo) + 2 * (1u64 << (d.lg - lg_lo));
+        let elems =
+            ((1u64 << d.lg) / 2).max(1) + 2 * (1u64 << lg_lo) + 2 * (1u64 << (d.lg - lg_lo));
         elems * FR_BYTES as u64
     })
 }
