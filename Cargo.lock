@@ -7948,6 +7948,8 @@ dependencies = [
  "slop-symmetric 6.8.1",
  "sp1-core-executor",
  "sp1-core-machine",
+ "sp1-gpu-groth16",
+ "sp1-gpu-plonk",
  "sp1-hypercube",
  "sp1-primitives 6.8.1",
  "sp1-recursion-executor",
