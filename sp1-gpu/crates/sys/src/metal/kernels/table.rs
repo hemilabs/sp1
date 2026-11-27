@@ -3,7 +3,7 @@
 //
 // 273 getters declared in sys/src, 177 reached by non-test code; 149 ported to
 // MSL, 51 live getters still unported.
-// Library kernels that are not getters: g16h_mul_powers, g16h_ntt_fused, g16h_powers, g16h_quotient, jagged_fold_metadata_mp_apply, jagged_fold_metadata_mp_scan, jagged_fold_metadata_mp_tiles, kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, logup_gkr_fix_and_sum_circuit_layer_device_round, logup_gkr_fix_and_sum_interactions_layer_device_round, logup_gkr_fix_and_sum_last_circuit_layer_device_round, sp1_h0_smoke, zerocheck_layout_probe.
+// Library kernels that are not getters: g16h_mul_powers, g16h_ntt_fused, g16h_powers, g16h_quotient, jagged_fold_metadata_mp_apply, jagged_fold_metadata_mp_scan, jagged_fold_metadata_mp_tiles, kb_ntt_bit_reverse, kb_ntt_dif_first_, kb_ntt_dif_pass_, kb_ntt_dif_tile, kb_ntt_powers, kb_ntt_spread, logup_gkr_fix_and_sum_circuit_layer_device_round, logup_gkr_fix_and_sum_interactions_layer_device_round, logup_gkr_fix_and_sum_last_circuit_layer_device_round, r1cs_coeff_inv, r1cs_emit_abc, r1cs_hint_layer, r1cs_r1c_layer, r1cs_solve_run, sp1_h0_smoke, zerocheck_layout_probe.
 
 use super::{ArgKind, KernelDesc, KernelStatus, KernelUsage};
 use crate::runtime::KernelPtr;
