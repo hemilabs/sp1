@@ -199,6 +199,30 @@ template <class Params> BN254_FN Mont<Params> add_nored(Mont<Params> a, Mont<Par
 // bit-for-bit what they compute over Fp / Fp2. Only `*` (and `sqr`) differ in formulation.
 // ----------------------------------------------------------------------------------------------
 
+// Compile-time choices between two formulations, by specialisation rather than a ternary on a
+// template constant: at -O0 such a ternary stays a constant branch in the TU's IR while the
+// metallib link folds it, which ir_scan --scan-metallib reports as a foreign body (R17b check).
+template <bool WIDE> struct AddSel {
+  template <class P> static BN254_FN Mont<P> add(Mont<P> a, Mont<P> b) { return a + b; }
+  template <class P> static BN254_FN Mont<P> sub(Mont<P> a, Mont<P> b) { return a - b; }
+};
+template <> struct AddSel<true> {
+  template <class P> static BN254_FN Mont<P> add(Mont<P> a, Mont<P> b) { return add_wide(a, b); }
+  template <class P> static BN254_FN Mont<P> sub(Mont<P> a, Mont<P> b) { return sub_wide(a, b); }
+};
+template <bool WIDE> struct MulSel {
+  template <class P> static BN254_FN Mont<P> mul(Mont<P> a, Mont<P> b) { return mul_nc(a, b); }
+};
+template <> struct MulSel<true> {
+  template <class P> static BN254_FN Mont<P> mul(Mont<P> a, Mont<P> b) { return mul_wide(a, b); }
+};
+template <bool WIDE> struct SqrSel {
+  template <class M> static BN254_FN M sqr(M x) { return x * x; }
+};
+template <> struct SqrSel<true> {
+  template <class M> static BN254_FN M sqr(M x) { return M::of(sqr_wide(x.base())); }
+};
+
 // `*` is mul_nc. V (benchmark variants, src/metal/tests.rs `g9_fast_field_ops`; rejected in
 // the G9 note): bit 0 = `sqr` through sqr_wide, bit 1 = `+`/`-` through add_wide/sub_wide,
 // bit 2 = `*` through mul_wide.
@@ -219,17 +243,17 @@ template <class Params, int V = 0> struct MontF {
   BN254_FN bool operator==(MontF o) const { return base() == o.base(); }
   BN254_FN bool operator!=(MontF o) const { return !(*this == o); }
   friend BN254_FN MontF operator+(MontF a, MontF b) {
-    return of((V & 2) ? add_wide(a.base(), b.base()) : a.base() + b.base());
+    return of(AddSel<(V & 2) != 0>::add(a.base(), b.base()));
   }
   friend BN254_FN MontF operator-(MontF a, MontF b) {
-    return of((V & 2) ? sub_wide(a.base(), b.base()) : a.base() - b.base());
+    return of(AddSel<(V & 2) != 0>::sub(a.base(), b.base()));
   }
   friend BN254_FN MontF operator*(MontF a, MontF b) {
-    return of((V & 4) ? mul_wide(a.base(), b.base()) : mul_nc(a.base(), b.base()));
+    return of(MulSel<(V & 4) != 0>::mul(a.base(), b.base()));
   }
   BN254_FN MontF neg() const { return of(base().neg()); }
   BN254_FN MontF dbl() const { return of(base().dbl()); }
-  BN254_FN MontF sqr() const { return (V & 1) ? of(sqr_wide(base())) : *this * *this; }
+  BN254_FN MontF sqr() const { return SqrSel<(V & 1) != 0>::sqr(*this); }
   // a * b for a, b < 2P (unreduced sums from add_nored): canonical a b R^-1.
   // a * b for a, b < 2P: mul_nc's rows stay below 3P < 2^256 and the result below 2P (4P < R),
   // so reduce_once makes it canonical; the same holds for mul_wide.
@@ -243,6 +267,23 @@ using FrF = MontF<FrParams>;
 using FpS = MontF<FpParams, 1>;
 using FpA = MontF<FpParams, 2>;
 using FpW = MontF<FpParams, 4>;
+
+// Fp2T's Karatsuba sum product and its square's (c0 + c1)(c0 - c1), with the sums reduced
+// (LAZY = false) or not (true, through mul_loose / add_loose). By specialisation (see AddSel).
+template <bool LAZY> struct LazySel {
+  template <class F> static BN254_FN F sum_product(F a0, F a1, F b0, F b1) {
+    return (a0 + a1) * (b0 + b1);
+  }
+  template <class F> static BN254_FN F sqr_product(F c0, F c1) { return (c0 + c1) * (c0 - c1); }
+};
+template <> struct LazySel<true> {
+  template <class F> static BN254_FN F sum_product(F a0, F a1, F b0, F b1) {
+    return F::mul_loose(F::add_loose(a0, a1), F::add_loose(b0, b1));
+  }
+  template <class F> static BN254_FN F sqr_product(F c0, F c1) {
+    return F::mul_loose(F::add_loose(c0, c1), c0 - c1);
+  }
+};
 
 // Fp2 over FpF: the formulas of bn254.h's Fp2 (Karatsuba mul, 2-mul sqr).
 // LAZY: Karatsuba's (a0 + a1)(b0 + b1) and sqr's (c0 + c1) without the reduction of the sums.
@@ -277,15 +318,14 @@ template <class FpF, bool LAZY = false> struct Fp2T {
   friend BN254_FN Fp2F operator*(Fp2F a, Fp2F b) {
     FpF t0 = a.c0 * b.c0;
     FpF t1 = a.c1 * b.c1;
-    FpF t2 = LAZY ? FpF::mul_loose(FpF::add_loose(a.c0, a.c1), FpF::add_loose(b.c0, b.c1))
-                  : (a.c0 + a.c1) * (b.c0 + b.c1);
+    FpF t2 = LazySel<LAZY>::sum_product(a.c0, a.c1, b.c0, b.c1);
     const auto r0_ = t0 - t1;
     const auto r1_ = t2 - t0 - t1;
     return {r0_, r1_};
   }
   BN254_FN Fp2F sqr() const {
     FpF t = c0 * c1;
-    FpF s = LAZY ? FpF::mul_loose(FpF::add_loose(c0, c1), c0 - c1) : (c0 + c1) * (c0 - c1);
+    FpF s = LazySel<LAZY>::sqr_product(c0, c1);
     const auto r0_ = s;
     const auto r1_ = t + t;
     return {r0_, r1_};
