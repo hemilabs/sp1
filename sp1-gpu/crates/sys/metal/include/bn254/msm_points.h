@@ -181,26 +181,88 @@ kernel void bn254_msm_segment_reduce(constant MsmArgs& a [[buffer(0)]],
   const device uint32_t* pb = a.piece_bucket + (size_t)wl * p.max_pieces;
 
   // Descending over the pieces: running = sum of the pieces seen, total = sum (b_k - b) P_k
-  // for the current bucket b. Moving down g buckets adds g * running; the last step moves down
-  // to bucket 0 (never used: every bucket here is >= 1). SP1: risc0's loop plus its tail step
-  // folded into one loop over t = 0..hi-lo, with one call site of each point operation (risc0's
-  // form, inlined, had two msm_mul_var and three add sites: 47 s of cold G2 pipeline
-  // compilation, notes/B2.md). Same additions in the same order (msm_mul_var(x, 1) = x), so the
-  // same Xyzz results.
+  // for the current bucket b. Moving down g buckets adds g * running (msm_mul_var's
+  // double-and-add); the last step moves down to bucket 0 (never used: every bucket here is
+  // >= 1).
+  //
+  // SP1: risc0's loop (plus its tail step and msm_mul_var) as one loop with ONE point-addition
+  // site: each iteration either decides the next step (no addition) or performs exactly one
+  // `x.add(y)` into running, total or the multiple acc. risc0's form, inlined (always_inline),
+  // had two msm_mul_var and three add sites: 47 s of cold G2 pipeline compilation and an -O0 IR
+  // that ir_scan did not finish within 10 minutes (notes/B2.md). The additions are the same, in
+  // the same order (acc.add(acc) is acc.dbl(), see msm_mul_var), so the results are the same
+  // Xyzz values.
   const uint32_t len = hi - lo;
   uint32_t bprev = pb[hi - 1];
   Xyzz<F> running = Xyzz<F>::inf();
   Xyzz<F> total = Xyzz<F>::inf();
-  // @sp1-loop: running sums on two by-value Xyzz; add/dbl/msm_mul_var are always_inline, so no call stays in the loop
-  for (uint32_t t = 0; t <= len; t++) {
-    const uint32_t k = hi - 1 - t;  // a piece index while t < len
-    const uint32_t b = t < len ? pb[k] : 0u;
-    if (b != bprev) {
-      total = total.add(msm_mul_var(running, bprev - b));
-      bprev = b;
+  Xyzz<F> acc = Xyzz<F>::inf();
+  uint32_t t = 0;        // the piece step: piece hi - 1 - t while t < len, the tail at t = len
+  uint32_t phase = 0;    // 0 next step, 1 acc = g * running, 2 total += acc, 3 running += piece
+  uint32_t g = 0;        // the bucket gap of the multiplication
+  int i = 0;             // msm_mul_var's bit
+  bool doubled = false;  // msm_mul_var: bit i's doubling is done
+  // @sp1-loop: a step machine over three by-value Xyzz with one always_inline add site, so no call stays in the loop
+  while (true) {
+    if (phase == 0) {
+      if (t > len)
+        break;
+      const uint32_t b = t < len ? pb[hi - 1 - t] : 0u;
+      if (b != bprev) {
+        g = bprev - b;
+        bprev = b;
+        acc = running;
+        i = 30 - (int)clz(g);
+        doubled = false;
+        phase = 1;
+      } else {
+        phase = 3;
+      }
+      continue;
     }
-    if (t < len)
-      running = running.add(pc[k]);
+    if (phase == 1 && i < 0) {
+      phase = 2;
+      continue;
+    }
+    if (phase == 1 && doubled && !((g >> i) & 1)) {
+      doubled = false;
+      i--;
+      continue;
+    }
+    if (phase == 3 && t == len) {
+      t++;
+      phase = 0;
+      continue;
+    }
+    // The one addition of this iteration: dst = x + y.
+    uint32_t dst;  // 0 running, 1 total, 2 acc
+    Xyzz<F> x, y;
+    if (phase == 1) {
+      x = acc;
+      y = doubled ? running : acc;
+      dst = 2;
+      if (doubled)
+        i--;
+      doubled = !doubled;
+    } else if (phase == 2) {
+      x = total;
+      y = acc;
+      dst = 1;
+      phase = 3;
+    } else {
+      x = running;
+      y = pc[hi - 1 - t];
+      dst = 0;
+      t++;
+      phase = 0;
+    }
+    const Xyzz<F> r = x.add(y);
+    if (dst == 0)
+      running = r;
+    else if (dst == 1)
+      total = r;
+    else
+      acc = r;
   }
   reinterpret_cast<device Xyzz<F>*>(a.partial)[(size_t)w * p.max_segs + s] = total;
 }
@@ -219,23 +281,44 @@ kernel void bn254_msm_window_reduce(constant MsmArgs& a [[buffer(0)]],
   const uint32_t np = min(a.totals[2 * w + 1], p.max_pieces);
   const uint32_t nsegs = (np + p.seg - 1) / p.seg;
   const device Xyzz<F>* partial = reinterpret_cast<const device Xyzz<F>*>(a.partial);
+  // SP1: risc0's strided sum and tree as one loop with ONE point-addition site (cold G2
+  // pipeline and -O0 IR size, notes/B2.md). Every thread runs the same number of steps: S
+  // strided steps (an index past the partials adds infinity, which leaves acc unchanged, as
+  // risc0's loop that skips it) and log2(nthr) tree levels, so the threadgroup barriers are
+  // reached in uniform control flow (the M2 rule). Level `stride`: threads below it add
+  // tg[tid + stride] (written at the previous level, before the barrier) to tg[tid]; no thread
+  // writes an index it or another thread reads in the same level. Same additions in the same
+  // order as risc0's, so the same Xyzz sums.
+  const uint32_t steps = (nsegs + nthr - 1) / nthr;
+  const uint32_t levels = 31 - clz(nthr);  // nthr is a power of two (the host)
   Xyzz<F> acc = Xyzz<F>::inf();
-  // @sp1-loop: strided sum into one by-value Xyzz; add is always_inline, so no call stays in the loop
-  for (uint32_t j = tid; j < nsegs; j += nthr)
-    acc = acc.add(partial[(size_t)w * p.max_segs + j]);
-  tg[tid] = acc;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // @sp1-loop: tree levels; threadgroup Xyzz reads and writes with a threadgroup barrier per level in uniform control flow, add always_inline
-  for (uint32_t stride = nthr >> 1; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      const Xyzz<F> x = tg[tid];
-      const Xyzz<F> y = tg[tid + stride];
-      tg[tid] = x.add(y);
+  uint32_t stride = nthr;
+  // @sp1-loop: one always_inline add per step on by-value Xyzz; uniform trip count, threadgroup barriers in uniform control flow
+  for (uint32_t step = 0; step < steps + levels; step++) {
+    const bool tree = step >= steps;
+    Xyzz<F> x = acc;
+    Xyzz<F> y = Xyzz<F>::inf();
+    if (tree) {
+      if (step == steps)
+        tg[tid] = acc;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      stride >>= 1;
+      if (tid < stride)
+        y = tg[tid + stride];
+    } else {
+      const uint32_t j = tid + step * nthr;
+      if (j < nsegs)
+        y = partial[(size_t)w * p.max_segs + j];
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const Xyzz<F> r = x.add(y);
+    if (!tree || tid < stride) {
+      acc = r;
+      if (tree)
+        tg[tid] = r;
+    }
   }
   if (tid == 0)
-    reinterpret_cast<device Xyzz<F>*>(a.wsum)[w] = tg[0];
+    reinterpret_cast<device Xyzz<F>*>(a.wsum)[w] = acc;
 }
 
 #pragma clang attribute pop

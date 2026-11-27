@@ -29,6 +29,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
+	"time"
 	"unsafe"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -142,6 +143,7 @@ func main() {
 		sb := readAt(*scalars, 0, *n*32)
 		sc := unsafe.Slice((*fr.Element)(unsafe.Pointer(&sb[0])), *n)
 		cfg := ecc.MultiExpConfig{NbTasks: runtime.NumCPU()}
+		t0 := time.Now()
 		var res []byte
 		if size == 64 {
 			pts := unsafe.Slice((*bn254.G1Affine)(unsafe.Pointer(&pb[0])), *n)
@@ -160,6 +162,8 @@ func main() {
 			a.FromJacobian(&j)
 			res = append(res, unsafe.Slice((*byte)(unsafe.Pointer(&a)), 128)...)
 		}
+		fmt.Fprintf(os.Stderr, "b2gnarkmsm: %s MultiExp of %d terms: %.1f ms (%d tasks)\n", *curve, *n,
+			float64(time.Since(t0).Microseconds())/1e3, cfg.NbTasks)
 		must(os.WriteFile(*out, res, 0o644))
 	default:
 		fmt.Fprintln(os.Stderr, "unknown mode", os.Args[1])
