@@ -62,6 +62,10 @@ pub mod lookback;
 pub mod dft;
 pub mod ntt_tables;
 
+// B1: the GPU R1CS solver (`sp1_r1cs_solver_create`, `_solve`, `_destroy`; sys/src/r1cs.rs) over
+// `metal/kernels/r1cs_solver.metal`.
+pub mod r1cs;
+
 // T3: the zerocheck struct-layout probes of `layout_check.cu` (only the `ffi_layout` test calls
 // them); they panic as not ported until the MSL zerocheck structs exist (I3a/I3b).
 pub mod layout_probes;
