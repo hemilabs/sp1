@@ -13,9 +13,9 @@
 // limitations under the License.
 
 // SP1 Metal port (docs/metal-port/PLAN.md W5 item B0; notes/B0.md): copied from risc0
-// groth16-sys/kernels/metal/bn254_fast.h at risc0 5ac79f1c9 with the changes bn254.h lists ("Changes for
-// SP1": BN254_FN on every function, `_Pragma("unroll")` on fixed-count loops, `@sp1-loop` marks).
-// Values and formulas are risc0's; B0's tests check them against gnark-crypto and SP1's Rust.
+// groth16-sys/kernels/metal/bn254_fast.h at risc0 5ac79f1c9, with the changes listed in bn254.h
+// ("Changes for SP1"). Values and formulas are risc0's; B0's tests check them against
+// gnark-crypto and SP1's Rust.
 //
 // Item G9: faster formulations of bn254.h operations, added next to (not replacing) bn254.h's,
 // so that bn254.h keeps its semantics for Z10. Every function here returns bit-for-bit what the
@@ -250,31 +250,57 @@ template <class FpF, bool LAZY = false> struct Fp2T {
   using Fp2F = Fp2T;
   FpF c0, c1;
 
-  static BN254_FN Fp2F zero() { return {FpF::zero(), FpF::zero()}; }
-  static BN254_FN Fp2F one() { return {FpF::one(), FpF::zero()}; }
+  static BN254_FN Fp2F zero() {
+    const auto r0_ = FpF::zero();
+    const auto r1_ = FpF::zero();
+    return {r0_, r1_};
+  }
+  static BN254_FN Fp2F one() {
+    const auto r0_ = FpF::one();
+    const auto r1_ = FpF::zero();
+    return {r0_, r1_};
+  }
   BN254_FN bool is_zero() const { return c0.is_zero() && c1.is_zero(); }
   BN254_FN bool is_canonical() const { return c0.is_canonical() && c1.is_canonical(); }
   BN254_FN bool operator==(Fp2F o) const { return c0 == o.c0 && c1 == o.c1; }
   BN254_FN bool operator!=(Fp2F o) const { return !(*this == o); }
-  friend BN254_FN Fp2F operator+(Fp2F a, Fp2F b) { return {a.c0 + b.c0, a.c1 + b.c1}; }
-  friend BN254_FN Fp2F operator-(Fp2F a, Fp2F b) { return {a.c0 - b.c0, a.c1 - b.c1}; }
+  friend BN254_FN Fp2F operator+(Fp2F a, Fp2F b) {
+    const auto r0_ = a.c0 + b.c0;
+    const auto r1_ = a.c1 + b.c1;
+    return {r0_, r1_};
+  }
+  friend BN254_FN Fp2F operator-(Fp2F a, Fp2F b) {
+    const auto r0_ = a.c0 - b.c0;
+    const auto r1_ = a.c1 - b.c1;
+    return {r0_, r1_};
+  }
   friend BN254_FN Fp2F operator*(Fp2F a, Fp2F b) {
     FpF t0 = a.c0 * b.c0;
     FpF t1 = a.c1 * b.c1;
     FpF t2 = LAZY ? FpF::mul_loose(FpF::add_loose(a.c0, a.c1), FpF::add_loose(b.c0, b.c1))
                   : (a.c0 + a.c1) * (b.c0 + b.c1);
-    return {t0 - t1, t2 - t0 - t1};
+    const auto r0_ = t0 - t1;
+    const auto r1_ = t2 - t0 - t1;
+    return {r0_, r1_};
   }
   BN254_FN Fp2F sqr() const {
     FpF t = c0 * c1;
     FpF s = LAZY ? FpF::mul_loose(FpF::add_loose(c0, c1), c0 - c1) : (c0 + c1) * (c0 - c1);
-    return {s, t + t};
+    const auto r0_ = s;
+    const auto r1_ = t + t;
+    return {r0_, r1_};
   }
-  BN254_FN Fp2F neg() const { return {c0.neg(), c1.neg()}; }
+  BN254_FN Fp2F neg() const {
+    const auto r0_ = c0.neg();
+    const auto r1_ = c1.neg();
+    return {r0_, r1_};
+  }
   BN254_FN Fp2F dbl() const { return *this + *this; }
   BN254_FN Fp2F inv() const {
     FpF n = (c0.sqr() + c1.sqr()).inv();
-    return {c0 * n, (c1 * n).neg()};
+    const auto r0_ = c0 * n;
+    const auto r1_ = (c1 * n).neg();
+    return {r0_, r1_};
   }
 };
 
@@ -333,7 +359,13 @@ struct Xyzz2 {
   FpF x, y, zz, zzz;
 };
 
-BN254_FN Xyzz2 inf() { return {FpF::zero(), FpF::zero(), FpF::zero(), FpF::zero()}; }
+BN254_FN Xyzz2 inf() {
+  const auto r0_ = FpF::zero();
+  const auto r1_ = FpF::zero();
+  const auto r2_ = FpF::zero();
+  const auto r3_ = FpF::zero();
+  return {r0_, r1_, r2_, r3_};
+}
 
 // Xyzz<Fp2>::dbl_affine.
 BN254_FN Xyzz2 dbl_affine(Aff q, bool odd) {
@@ -354,8 +386,13 @@ BN254_FN Xyzz2 dbl_affine(Aff q, bool odd) {
 BN254_FN Xyzz2 add_affine(Xyzz2 a, Aff q, bool odd) {
   if (is_zero(q.x) && is_zero(q.y))
     return a;
-  if (is_zero(a.zz))
-    return {q.x, q.y, one(odd), one(odd)};
+  if (is_zero(a.zz)) {
+    const auto r0_ = q.x;
+    const auto r1_ = q.y;
+    const auto r2_ = one(odd);
+    const auto r3_ = one(odd);
+    return {r0_, r1_, r2_, r3_};
+  }
   FpF u2 = mul(q.x, a.zz, odd);
   FpF s2 = mul(q.y, a.zzz, odd);
   FpF p = u2 - a.x;
@@ -370,7 +407,11 @@ BN254_FN Xyzz2 add_affine(Xyzz2 a, Aff q, bool odd) {
   FpF qq = mul(a.x, pp, odd);
   FpF x3 = sqr(r, odd) - ppp - qq.dbl();
   FpF y3 = mul(r, qq - x3, odd) - mul(a.y, ppp, odd);
-  return {x3, y3, mul(a.zz, pp, odd), mul(a.zzz, ppp, odd)};
+  const auto r0_ = x3;
+  const auto r1_ = y3;
+  const auto r2_ = mul(a.zz, pp, odd);
+  const auto r3_ = mul(a.zzz, ppp, odd);
+  return {r0_, r1_, r2_, r3_};
 }
 
 } // namespace pair

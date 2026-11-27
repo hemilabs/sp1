@@ -13,9 +13,9 @@
 // limitations under the License.
 
 // SP1 Metal port (docs/metal-port/PLAN.md W5 item B0; notes/B0.md): copied from risc0
-// groth16-sys/kernels/metal/bn254_g12.h at risc0 5ac79f1c9 with the changes bn254.h lists ("Changes for
-// SP1": BN254_FN on every function, `_Pragma("unroll")` on fixed-count loops, `@sp1-loop` marks).
-// Values and formulas are risc0's; B0's tests check them against gnark-crypto and SP1's Rust.
+// groth16-sys/kernels/metal/bn254_g12.h at risc0 5ac79f1c9, with the changes listed in bn254.h
+// ("Changes for SP1"). Values and formulas are risc0's; B0's tests check them against
+// gnark-crypto and SP1's Rust.
 //
 // Item G12: Fp2 multiplication with lazy Montgomery reduction for the G2 MSM, next to (not
 // replacing) bn254.h / bn254_fast.h. Every function returns bit for bit what the bn254.h / Fp2L
@@ -183,14 +183,30 @@ template <class F> struct Fp2R {
   F c0, c1;
   using M = Mont<FpParams>;
 
-  static BN254_FN Fp2R zero() { return {F::zero(), F::zero()}; }
-  static BN254_FN Fp2R one() { return {F::one(), F::zero()}; }
+  static BN254_FN Fp2R zero() {
+    const auto r0_ = F::zero();
+    const auto r1_ = F::zero();
+    return {r0_, r1_};
+  }
+  static BN254_FN Fp2R one() {
+    const auto r0_ = F::one();
+    const auto r1_ = F::zero();
+    return {r0_, r1_};
+  }
   BN254_FN bool is_zero() const { return c0.is_zero() && c1.is_zero(); }
   BN254_FN bool is_canonical() const { return c0.is_canonical() && c1.is_canonical(); }
   BN254_FN bool operator==(Fp2R o) const { return c0 == o.c0 && c1 == o.c1; }
   BN254_FN bool operator!=(Fp2R o) const { return !(*this == o); }
-  friend BN254_FN Fp2R operator+(Fp2R a, Fp2R b) { return {a.c0 + b.c0, a.c1 + b.c1}; }
-  friend BN254_FN Fp2R operator-(Fp2R a, Fp2R b) { return {a.c0 - b.c0, a.c1 - b.c1}; }
+  friend BN254_FN Fp2R operator+(Fp2R a, Fp2R b) {
+    const auto r0_ = a.c0 + b.c0;
+    const auto r1_ = a.c1 + b.c1;
+    return {r0_, r1_};
+  }
+  friend BN254_FN Fp2R operator-(Fp2R a, Fp2R b) {
+    const auto r0_ = a.c0 - b.c0;
+    const auto r1_ = a.c1 - b.c1;
+    return {r0_, r1_};
+  }
   friend BN254_FN Fp2R operator*(Fp2R a, Fp2R b) {
     M a0 = a.c0.base(), a1 = a.c1.base(), b0 = b.c0.base(), b1 = b.c1.base();
     W512 t0 = mul_512(a0, b0);
@@ -204,13 +220,21 @@ template <class F> struct Fp2R {
   BN254_FN Fp2R sqr() const {
     F t = c0 * c1;
     F s = F::mul_loose(F::add_loose(c0, c1), c0 - c1);
-    return {s, t + t};
+    const auto r0_ = s;
+    const auto r1_ = t + t;
+    return {r0_, r1_};
   }
-  BN254_FN Fp2R neg() const { return {c0.neg(), c1.neg()}; }
+  BN254_FN Fp2R neg() const {
+    const auto r0_ = c0.neg();
+    const auto r1_ = c1.neg();
+    return {r0_, r1_};
+  }
   BN254_FN Fp2R dbl() const { return *this + *this; }
   BN254_FN Fp2R inv() const {
     F n = (c0.sqr() + c1.sqr()).inv();
-    return {c0 * n, (c1 * n).neg()};
+    const auto r0_ = c0 * n;
+    const auto r1_ = (c1 * n).neg();
+    return {r0_, r1_};
   }
 };
 

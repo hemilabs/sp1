@@ -56,9 +56,16 @@
 // - BN254_OUTLINE (point dbl/add/mul_small) defaults to BN254_FN (risc0: empty). A kernel that
 //   wants them out of line defines it to `__attribute__((noinline, internal_linkage))` first;
 //   risc0 G12 saw wrong G2 window sums with out-of-line additions inside loops (the R17 shape).
-// - Fixed-count limb loops carry `_Pragma("unroll")` (risc0's own bn254_g12.h style) and every
-//   loop is marked `@sp1-loop`; B0's test checks that the -O2 AIR has no private-memory alloca
-//   (the F2 shader-validation finding).
+// - Fixed-count limb loops are written out (SP1_UNROLL*, fields/field_common.h; risc0 had `for`
+//   loops), so every limb index is a constant: the -O2 AIR of B0's TUs has no private-memory
+//   alloca (risc0's form had 21,442 in the conformance TU), the shape of F2's shader-validation
+//   finding. The remaining loops (pow's bits, mul_small's bits) carry scalars and by-value
+//   elements only and are marked `@sp1-loop`.
+// - Returned aggregates are built from named locals (`const auto r0_ = ...; return {r0_, ...};`)
+//   and pow's accumulator starts from the table, not a call: with the ops out of line (T1's
+//   auto-* G-IR settings) risc0's `return {a * b, ...}` and `r = one(); ... r *= x` are
+//   ir_scan's tier-S (R17b) shape. pow's exponent words are read by constant index. The field
+//   parameter accessors are BN254_LEAF (always inlined in every setting).
 // - No threadgroup memory, no barriers, no SIMD-group functions in this header (bn254_fast.h's
 //   `pair::` helpers exchange through simd_shuffle_xor only, never threadgroup memory: the M2
 //   hard rule of risc0 f402661b0 holds trivially).
@@ -77,7 +84,8 @@
 #endif
 #ifndef SP1_UNROLL15
 #define SP1_UNROLL15(i, ...)                                                                     \
-  SP1_UNROLL13(i, __VA_ARGS__) SP1_UNROLL_STEP(i, 13, __VA_ARGS__) SP1_UNROLL_STEP(i, 14, __VA_ARGS__)
+  SP1_UNROLL13(i, __VA_ARGS__)                                                                   \
+  SP1_UNROLL_STEP(i, 13, __VA_ARGS__) SP1_UNROLL_STEP(i, 14, __VA_ARGS__)
 #endif
 #ifndef SP1_UNROLL16
 #define SP1_UNROLL16(i, ...) SP1_UNROLL15(i, __VA_ARGS__) SP1_UNROLL_STEP(i, 15, __VA_ARGS__)
@@ -86,6 +94,11 @@
 #ifndef BN254_FN
 #define BN254_FN inline __attribute__((always_inline, internal_linkage))
 #endif
+
+// The field-parameter accessors (a constant table read, a scalar result): always inlined, also in
+// T1's auto-* G-IR settings, which relax BN254_FN only. Out of line they are calls inside
+// otherwise call-free limb code, which is what ir_scan's tier S looks for.
+#define BN254_LEAF inline __attribute__((always_inline, internal_linkage))
 
 #ifndef BN254_OUTLINE
 // Point operations off the MSM hot path. Inline by default; define it to
@@ -136,17 +149,17 @@ constant uint32_t FR_ONE[8] = {0x4ffffffbu, 0xac96341cu, 0x9f60cd29u, 0x36fc7695
                                0x7879462eu, 0x666ea36fu, 0x9a07df2fu, 0x0e0a77c1u};
 
 struct FpParams {
-  static BN254_FN uint32_t p(int i) { return FP_P[i]; }
-  static BN254_FN uint32_t rr(int i) { return FP_RR[i]; }
-  static BN254_FN uint32_t one(int i) { return FP_ONE[i]; }
-  static BN254_FN uint32_t m0() { return 0xe4866389u; } // -P^-1 mod 2^32
+  static BN254_LEAF uint32_t p(int i) { return FP_P[i]; }
+  static BN254_LEAF uint32_t rr(int i) { return FP_RR[i]; }
+  static BN254_LEAF uint32_t one(int i) { return FP_ONE[i]; }
+  static BN254_LEAF uint32_t m0() { return 0xe4866389u; } // -P^-1 mod 2^32
 };
 
 struct FrParams {
-  static BN254_FN uint32_t p(int i) { return FR_P[i]; }
-  static BN254_FN uint32_t rr(int i) { return FR_RR[i]; }
-  static BN254_FN uint32_t one(int i) { return FR_ONE[i]; }
-  static BN254_FN uint32_t m0() { return 0xefffffffu; } // -P^-1 mod 2^32
+  static BN254_LEAF uint32_t p(int i) { return FR_P[i]; }
+  static BN254_LEAF uint32_t rr(int i) { return FR_RR[i]; }
+  static BN254_LEAF uint32_t one(int i) { return FR_ONE[i]; }
+  static BN254_LEAF uint32_t m0() { return 0xefffffffu; } // -P^-1 mod 2^32
 };
 
 // ----------------------------------------------------------------------------------------------
@@ -302,18 +315,27 @@ template <class Params> struct Mont {
 
   // self^e for a little-endian 256-bit exponent e (plain integer, not Montgomery).
   BN254_FN Mont pow(thread const uint32_t* e) const {
-    Mont r = one();
-    // The words of e from the top, each a scalar (the limb index is a constant).
-    SP1_UNROLL8(w_k, {
-      constexpr int w = 7 - w_k;
-      uint32_t word = e[w];
-      // @sp1-loop: square-and-multiply over one scalar word on by-value Mont values (8 limbs); every op is BN254_FN (always_inline), so no call stays in the loop
-      for (int bit = 31; bit >= 0; bit--) {
-        r = r.sqr();
-        if ((word >> bit) & 1u)
-          r *= *this;
+    // r = 1 from the table directly: initialising it through a call (one()) and then writing it
+    // after the products' calls is ir_scan's tier-S shape at the auto-* settings.
+    Mont r;
+    SP1_UNROLL8(j, { r.l[j] = Params::one(j); })
+    uint32_t word = 0;
+    // @sp1-loop: square-and-multiply over one by-value Mont (8 limbs) and a scalar word; in production every op is BN254_FN (always_inline), so no call stays in the loop (auto-* settings: tier B/C only)
+    for (int i = 255; i >= 0; i--) {
+      // The next word of e by constant indices only (a loop-indexed e[i / 32] keeps the
+      // caller's exponent array in private memory: an alloca).
+      if ((i & 31) == 31) {
+        const int w = i >> 5;
+        word = e[0];
+        SP1_UNROLL7(k_, {
+          if (w == k_ + 1)
+            word = e[k_ + 1];
+        })
       }
-    })
+      r = r.sqr();
+      if ((word >> (i & 31)) & 1u)
+        r = r * *this;
+    }
     return r;
   }
   // Inverse by Fermat (self^(P-2)); zero maps to zero. ~256 S + ~128 M: not for hot loops.
@@ -348,33 +370,59 @@ BN254_FN ::bn254_t fr_to_f2(Fr x) {
 struct Fp2 {
   Fp c0, c1;
 
-  static BN254_FN Fp2 zero() { return {Fp::zero(), Fp::zero()}; }
-  static BN254_FN Fp2 one() { return {Fp::one(), Fp::zero()}; }
+  static BN254_FN Fp2 zero() {
+    const auto r0_ = Fp::zero();
+    const auto r1_ = Fp::zero();
+    return {r0_, r1_};
+  }
+  static BN254_FN Fp2 one() {
+    const auto r0_ = Fp::one();
+    const auto r1_ = Fp::zero();
+    return {r0_, r1_};
+  }
   BN254_FN bool is_zero() const { return c0.is_zero() && c1.is_zero(); }
   BN254_FN bool is_canonical() const { return c0.is_canonical() && c1.is_canonical(); }
   BN254_FN bool operator==(Fp2 o) const { return c0 == o.c0 && c1 == o.c1; }
   BN254_FN bool operator!=(Fp2 o) const { return !(*this == o); }
 
-  friend BN254_FN Fp2 operator+(Fp2 a, Fp2 b) { return {a.c0 + b.c0, a.c1 + b.c1}; }
-  friend BN254_FN Fp2 operator-(Fp2 a, Fp2 b) { return {a.c0 - b.c0, a.c1 - b.c1}; }
+  friend BN254_FN Fp2 operator+(Fp2 a, Fp2 b) {
+    const auto r0_ = a.c0 + b.c0;
+    const auto r1_ = a.c1 + b.c1;
+    return {r0_, r1_};
+  }
+  friend BN254_FN Fp2 operator-(Fp2 a, Fp2 b) {
+    const auto r0_ = a.c0 - b.c0;
+    const auto r1_ = a.c1 - b.c1;
+    return {r0_, r1_};
+  }
   // Karatsuba: 3 M.
   friend BN254_FN Fp2 operator*(Fp2 a, Fp2 b) {
     Fp t0 = a.c0 * b.c0;
     Fp t1 = a.c1 * b.c1;
     Fp t2 = (a.c0 + a.c1) * (b.c0 + b.c1);
-    return {t0 - t1, t2 - t0 - t1};
+    const auto r0_ = t0 - t1;
+    const auto r1_ = t2 - t0 - t1;
+    return {r0_, r1_};
   }
   // (c0 + c1)(c0 - c1), 2 c0 c1: 2 M.
   BN254_FN Fp2 sqr() const {
     Fp t = c0 * c1;
-    return {(c0 + c1) * (c0 - c1), t + t};
+    const auto r0_ = (c0 + c1) * (c0 - c1);
+    const auto r1_ = t + t;
+    return {r0_, r1_};
   }
-  BN254_FN Fp2 neg() const { return {c0.neg(), c1.neg()}; }
+  BN254_FN Fp2 neg() const {
+    const auto r0_ = c0.neg();
+    const auto r1_ = c1.neg();
+    return {r0_, r1_};
+  }
   BN254_FN Fp2 dbl() const { return *this + *this; }
   // 1 / (c0 + c1 u) = (c0 - c1 u) / (c0^2 + c1^2); zero maps to zero.
   BN254_FN Fp2 inv() const {
     Fp n = (c0.sqr() + c1.sqr()).inv();
-    return {c0 * n, (c1 * n).neg()};
+    const auto r0_ = c0 * n;
+    const auto r1_ = (c1 * n).neg();
+    return {r0_, r1_};
   }
   BN254_FN thread Fp2& operator+=(Fp2 o) { return *this = *this + o; }
   BN254_FN thread Fp2& operator-=(Fp2 o) { return *this = *this - o; }
@@ -388,33 +436,56 @@ struct Fp2 {
 template <class F> struct Affine {
   F x, y;
   BN254_FN bool is_inf() const { return x.is_zero() && y.is_zero(); }
-  static BN254_FN Affine inf() { return {F::zero(), F::zero()}; }
+  static BN254_FN Affine inf() {
+    const auto r0_ = F::zero();
+    const auto r1_ = F::zero();
+    return {r0_, r1_};
+  }
   BN254_FN Affine neg() const { return is_inf() ? *this : Affine{x, y.neg()}; }
 };
 
 template <class F> struct Jacobian {
   F x, y, z;
   BN254_FN bool is_inf() const { return z.is_zero(); }
-  static BN254_FN Jacobian inf() { return {F::zero(), F::zero(), F::zero()}; }
+  static BN254_FN Jacobian inf() {
+    const auto r0_ = F::zero();
+    const auto r1_ = F::zero();
+    const auto r2_ = F::zero();
+    return {r0_, r1_, r2_};
+  }
 };
 
 template <class F> struct Xyzz {
   F x, y, zz, zzz;
 
-  static BN254_FN Xyzz inf() { return {F::zero(), F::zero(), F::zero(), F::zero()}; }
+  static BN254_FN Xyzz inf() {
+    const auto r0_ = F::zero();
+    const auto r1_ = F::zero();
+    const auto r2_ = F::zero();
+    const auto r3_ = F::zero();
+    return {r0_, r1_, r2_, r3_};
+  }
   BN254_FN bool is_inf() const { return zz.is_zero(); }
 
   static BN254_FN Xyzz from_affine(Affine<F> p) {
     if (p.is_inf())
       return inf();
-    return {p.x, p.y, F::one(), F::one()};
+    const auto r0_ = p.x;
+    const auto r1_ = p.y;
+    const auto r2_ = F::one();
+    const auto r3_ = F::one();
+    return {r0_, r1_, r2_, r3_};
   }
   // 1 S + 1 M.
   static BN254_FN Xyzz from_jacobian(Jacobian<F> p) {
     if (p.z.is_zero())
       return inf();
     F z2 = p.z.sqr();
-    return {p.x, p.y, z2, z2 * p.z};
+    const auto r0_ = p.x;
+    const auto r1_ = p.y;
+    const auto r2_ = z2;
+    const auto r3_ = z2 * p.z;
+    return {r0_, r1_, r2_, r3_};
   }
   // (X ZZ^2, Y ZZZ^2, ZZZ): Z = ZZZ / ZZ would need an inversion, but with ZZ^3 = ZZZ^2,
   // Z' = ZZZ gives Z'^2 = ZZ^3 and Z'^3 = ZZZ^3, so x = X ZZ^2 / ZZ^3 and y = Y ZZZ^2 / ZZZ^3.
@@ -422,14 +493,19 @@ template <class F> struct Xyzz {
   BN254_FN Jacobian<F> to_jacobian() const {
     if (is_inf())
       return Jacobian<F>::inf();
-    return {x * zz.sqr(), y * zzz.sqr(), zzz};
+    const auto r0_ = x * zz.sqr();
+    const auto r1_ = y * zzz.sqr();
+    const auto r2_ = zzz;
+    return {r0_, r1_, r2_};
   }
   // One inversion: t = 1/(ZZ ZZZ), 1/ZZ = t ZZZ, 1/ZZZ = t ZZ. Infinity maps to (0, 0).
   BN254_FN Affine<F> to_affine() const {
     if (is_inf())
       return Affine<F>::inf();
     F t = (zz * zzz).inv();
-    return {x * (t * zzz), y * (t * zz)};
+    const auto r0_ = x * (t * zzz);
+    const auto r1_ = y * (t * zz);
+    return {r0_, r1_};
   }
 
   // 2 * self (dbl-2008-s-1, a = 0): 6 M + 3 S.
@@ -444,7 +520,11 @@ template <class F> struct Xyzz {
     F m = x2.dbl() + x2;
     F x3 = m.sqr() - s.dbl();
     F y3 = m * (s - x3) - w * y;
-    return {x3, y3, v * zz, w * zzz};
+    const auto r0_ = x3;
+    const auto r1_ = y3;
+    const auto r2_ = v * zz;
+    const auto r3_ = w * zzz;
+    return {r0_, r1_, r2_, r3_};
   }
 
   // 2 * q for affine q (mdbl-2008-s-1), inline: it is a branch of add_affine.
@@ -482,7 +562,11 @@ template <class F> struct Xyzz {
     F qq = x * pp;
     F x3 = r.sqr() - ppp - qq.dbl();
     F y3 = r * (qq - x3) - y * ppp;
-    return {x3, y3, zz * pp, zzz * ppp};
+    const auto r0_ = x3;
+    const auto r1_ = y3;
+    const auto r2_ = zz * pp;
+    const auto r3_ = zzz * ppp;
+    return {r0_, r1_, r2_, r3_};
   }
 
   // self + q (add-2008-s): 12 M + 2 S on the generic path.
@@ -507,10 +591,20 @@ template <class F> struct Xyzz {
     F qq = u1 * pp;
     F x3 = r.sqr() - ppp - qq.dbl();
     F y3 = r * (qq - x3) - s1 * ppp;
-    return {x3, y3, zz * q.zz * pp, zzz * q.zzz * ppp};
+    const auto r0_ = x3;
+    const auto r1_ = y3;
+    const auto r2_ = zz * q.zz * pp;
+    const auto r3_ = zzz * q.zzz * ppp;
+    return {r0_, r1_, r2_, r3_};
   }
 
-  BN254_FN Xyzz neg() const { return {x, y.neg(), zz, zzz}; }
+  BN254_FN Xyzz neg() const {
+    const auto r0_ = x;
+    const auto r1_ = y.neg();
+    const auto r2_ = zz;
+    const auto r3_ = zzz;
+    return {r0_, r1_, r2_, r3_};
+  }
 
   // k * self for a 32-bit multiplier (MSM bucket/window reduction).
   BN254_OUTLINE Xyzz mul_small(uint32_t k) const {
