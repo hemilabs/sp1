@@ -24,6 +24,8 @@
 //!   the same output words and final states (sponge, inputs, outputs, sizes), and the first equals
 //!   the CPU. `SP1_X5_DET_REPEATS` / `SP1_X5_DET_MODES` (e.g. `2` for the duplex thread copy only)
 //!   select a longer stress run.
+//! - `duplex_batch_kernel_times` (ignored; SB1's measurement): the batch kernel's time per launch
+//!   in each duplex mode, `SP1_X5_TIME_LAUNCHES` launches back to back.
 //!
 //! The kernels exist on the Metal backend only: with another `SP1_GPU_BACKEND` the tests compile
 //! and return at once. Run under `gpu-run --light`.
@@ -824,6 +826,74 @@ fn repeated_replays_are_identical() {
                 }
                 eprintln!(
                     "{label}: {repeats} replays of {N} programs identical and equal to the CPU"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+/// SB1 measurement (`--ignored --nocapture`, nothing else on the GPU): the duplex batch kernel's
+/// time per launch in each mode, `SP1_X5_TIME_LAUNCHES` launches (default 200) back to back on
+/// 1000 programs with one readback at the end, three rounds. Mode 3 is the warp challenger (SB1
+/// moved its state from threadgroup memory to registers); modes 0-2 run on one thread. The replays
+/// keep mutating the states (each is still a valid challenger state), so the outputs are not
+/// checked here; the other tests check them.
+#[test]
+#[ignore = "measurement for the SB1 note"]
+fn duplex_batch_kernel_times() {
+    let Some(k) = kernels() else { return };
+    const N: usize = 1000;
+    let launches: usize =
+        std::env::var("SP1_X5_TIME_LAUNCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let mut rng = Rng(0x5eed_5b01);
+    let starts: Vec<KoalaBearDuplexChallenger> = (0..N)
+        .map(|_| {
+            let mut c = KoalaBearDuplexChallenger::new(inner_perm());
+            rng.prefix(&mut c);
+            c
+        })
+        .collect();
+    let programs: Vec<Vec<Op>> = (0..N).map(|_| rng.program()).collect();
+    let (e, seqs) = encode_batch(&programs);
+    let (mut sp, mut inp, mut out, mut sz) = (vec![], vec![], vec![], vec![]);
+    for s in &starts {
+        let g: DuplexChallenger<F, CpuBackend> = s.clone().into();
+        sp.extend_from_slice(&g.sponge_state);
+        inp.extend_from_slice(&g.input_buffer);
+        out.extend_from_slice(&g.output_buffer);
+        sz.extend_from_slice(&g.buffer_sizes);
+    }
+    sp1_gpu_cudart::run_sync_in_place(|t| {
+        let seqs_d = DeviceBuffer::from_host_slice(&seqs, &t).unwrap();
+        let ops = DeviceBuffer::from_host_slice(&padded(&e.ops, 0), &t).unwrap();
+        let values = DeviceBuffer::from_host_slice(&padded(&e.values, 0), &t).unwrap();
+        let mut words = DeviceBuffer::from_host_slice(&vec![0u32; e.outputs.max(1)], &t).unwrap();
+        let kernel = || unsafe { (k.challenger_replay_duplex_batch)() };
+        for round in 0..3 {
+            for mode in DUPLEX_MODES {
+                let b = Batch::new(&t, &sp, &inp, &out, &sz, [16, 16, 16, 2], N);
+                let args = args!(
+                    b.table.as_ptr(),
+                    seqs_d.as_ptr(),
+                    ops.as_ptr(),
+                    values.as_ptr(),
+                    words.as_mut_ptr(),
+                    N as u64,
+                    mode
+                );
+                launch(&t, kernel(), N, &args);
+                let _ = host(&k, &words);
+                let t0 = std::time::Instant::now();
+                for _ in 0..launches {
+                    launch(&t, kernel(), N, &args);
+                }
+                let _ = host(&k, &words);
+                let us = t0.elapsed().as_secs_f64() * 1e6 / launches as f64;
+                eprintln!(
+                    "SB1 duplex batch mode {mode} round {round}: {us:.2} us per launch ({N} \
+                     programs, {} ops, {launches} launches)",
+                    e.ops.len()
                 );
             }
         }

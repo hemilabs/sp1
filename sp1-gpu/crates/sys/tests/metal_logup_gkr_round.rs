@@ -1942,8 +1942,9 @@ fn child_device_round_without_challenge() {
 }
 
 /// I2c fix round 1: each fix-and-sum kernel is two pipelines. The getter's (host rounds) is I2b's
-/// kernel without static threadgroup memory; `<name>_device_round` carries the finalize (224 B);
-/// the launch path picks the device-round one exactly when the finalize's counter is non-null.
+/// kernel without static threadgroup memory; `<name>_device_round` carries the finalize (16 B
+/// since SB1); the launch path picks the device-round one exactly when the finalize's counter is
+/// non-null.
 #[test]
 fn device_round_variants_are_separate_pipelines() {
     use sp1_gpu_sys::metal::gkr_device_rounds::{
@@ -1970,10 +1971,11 @@ fn device_round_variants_are_separate_pipelines() {
         );
         assert_eq!(hp.static_threadgroup_memory_length, 0, "{name}: host variant has no finalize");
         assert_eq!(host.static_tg_bytes, 0);
-        // 224 (each variable rounded up to 16 bytes); with MTL_SHADER_VALIDATION=1 the pipeline
-        // reports the unrounded 212.
+        // 16 (the one-word "last threadgroup" flag rounded up to 16 bytes; SB1 moved the warp
+        // challenger's state out of threadgroup memory); with MTL_SHADER_VALIDATION=1 the pipeline
+        // may report the unrounded 4.
         let dp_tg = dp.static_threadgroup_memory_length;
-        assert!((212..=DEVICE_ROUND_STATIC_TG_BYTES).contains(&dp_tg), "{name}: {dp_tg}");
+        assert!((4..=DEVICE_ROUND_STATIC_TG_BYTES).contains(&dp_tg), "{name}: {dp_tg}");
         assert_eq!(v.desc.static_tg_bytes, DEVICE_ROUND_STATIC_TG_BYTES);
         assert_eq!(hp.max_total_threads_per_threadgroup, 1024);
         assert_eq!(dp.max_total_threads_per_threadgroup, 1024);

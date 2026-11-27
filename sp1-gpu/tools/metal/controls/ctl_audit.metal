@@ -32,3 +32,13 @@ kernel void t1_audit_simd(constant T1AuditParams& p [[buffer(0)]], uint i [[thre
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (i < p.n) p.out[i] = s[(l + 1) & 255u];
 }
+
+// sbar: lanes of one SIMD-group exchange through threadgroup memory ordered only by a SIMD-group
+// barrier (CUDA's __syncwarp shape; item SB1: wrong on an M2).
+kernel void t1_audit_sbar(constant T1AuditParams& p [[buffer(0)]], uint i [[thread_position_in_grid]],
+                          uint l [[thread_index_in_threadgroup]]) {
+    threadgroup uint s[32];
+    s[l & 31u] = i;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < p.n) p.out[i] = s[(l + 1) & 31u];
+}

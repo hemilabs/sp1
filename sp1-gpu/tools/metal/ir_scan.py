@@ -16,6 +16,9 @@ A/B/C/S/Z/P are unchanged. SP1 additions (T1):
           witgen-only `witgen_tu_gen.py --scan-metallib` to every kernel. Instructions are compared
           without metadata, attribute groups, call conventions, and (T1b) with the linker's
           scalarised one-element global arrays folded (`@X.0` for `getelementptr ([1 x T], @X, 0, 0)`).
+          A function that still differs is compared once more with repeated `freeze` instructions of
+          the same operand folded into the first (SB1: the linker CSEs them, which renumbers every
+          later value); nothing else is folded.
 
 The original risc0 description follows.
 
@@ -1530,6 +1533,36 @@ def metallib_modules(dis):
     return mods
 
 
+FREEZE_RE = re.compile(r'^(%\d+) = freeze (.+)$')
+LOCAL_NUM_RE = re.compile(r'%(\d+)\b')
+
+
+def fold_dup_freeze(body):
+    """`body` (normalised instructions, ir_bodies) with every `%a = freeze T %v` that repeats an
+    earlier `%c = freeze T %v` removed, its uses renamed to %c and every numbered local above %a
+    renumbered down by one, as LLVM numbers values after the metallib linker CSEs the duplicate
+    (SB1: challenger_replay_duplex). CSE of a freeze is a refinement; a different body stays
+    different."""
+    out = list(body)
+    while True:
+        seen, hit = {}, None
+        for i, t in enumerate(out):
+            m = FREEZE_RE.match(t)
+            if m:
+                if m.group(2) in seen:
+                    hit = (i, int(m.group(1)[1:]), seen[m.group(2)])
+                    break
+                seen[m.group(2)] = m.group(1)
+        if hit is None:
+            return out
+        i, dup, first = hit
+
+        def ren(mm, dup=dup, first=first):
+            k = int(mm.group(1))
+            return first if k == dup else '%%%d' % (k - 1) if k > dup else mm.group(0)
+        out = [LOCAL_NUM_RE.sub(ren, t) for j, t in enumerate(out) if j != i]
+
+
 def scan_metallib(dis, ll_files, fold=True):
     """-> (modules, [findings]); see --scan-metallib in the module docstring. fold=False compares
     without folding the scalarised one-element arrays (norm_inst; the controls use it)."""
@@ -1554,7 +1587,7 @@ def scan_metallib(dis, ll_files, fold=True):
         for fn, body in sorted(ir_bodies(text, fold).items()):
             if fn not in own:
                 bad.append('%s: %s is not a function of %s' % (k, fn, os.path.basename(tus[0])))
-            elif own[fn] != body:
+            elif own[fn] != body and fold_dup_freeze(own[fn]) != fold_dup_freeze(body):
                 i = next((j for j, (x, y) in enumerate(zip(body, own[fn])) if x != y),
                          min(len(body), len(own[fn])))
                 bad.append('%s: %s differs from %s\'s copy (another TU\'s body?): %d vs %d '

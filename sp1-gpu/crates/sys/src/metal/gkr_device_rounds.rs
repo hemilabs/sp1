@@ -32,8 +32,9 @@ pub const KERNEL_NAMES: [&str; 3] = [
 pub const DEVICE_ROUND_SUFFIX: &str = "_device_round";
 
 /// The static threadgroup memory of a device-round variant as its pipeline reports it
-/// (`GKR_FINALIZE_SHARED`: 212 bytes, each variable rounded up to 16).
-pub const DEVICE_ROUND_STATIC_TG_BYTES: u32 = 224;
+/// (`GKR_FINALIZE_SHARED`: the 4-byte "last threadgroup" flag, rounded up to 16; the warp
+/// challenger keeps its state in registers since item SB1).
+pub const DEVICE_ROUND_STATIC_TG_BYTES: u32 = 16;
 
 /// The 8-byte word of `GkrRoundFinalize` that holds `counter` (`consts, state, coefficients`, the
 /// 4 challenger pointers, `counter`).

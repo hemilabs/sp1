@@ -517,6 +517,15 @@ is in §2 "Added at the W3b gate".
 | 32-48 GB tier at 2^28 on a 36 GB Mac | n/a (CUDA has separate VRAM) | scoring input SIGKILLed by memguard at 28.08 GiB, 3 of 3 processes; at 24 GiB, 2 of 3; the completed run is 17.7 s | owner decision E-W3-9(a); ZS3/ZS12 |
 | Cold PSOs without archive | n/a | first `setup` 28.5-31.5 s with `MTL_SHADER_CACHE_SIZE=0`, against 4.0 s warm; the worker's warm-up proof absorbs the rest | O8 (archives) |
 
+### SB1 (`notes/SB1.md`, W5; M2 correctness hardening, not in PLAN §6)
+
+| Feature | CUDA | Metal | Parity item |
+|---|---|---|---|
+| Warp duplex challenger (`warp_duplex.cuh`; Metal `challenger.h` `WarpDuplex`: `bp_cached_interpolate_kernel_duplex`, the GKR device-round finalize, the replay kernels) | state staged in shared memory, lanes ordered by `__syncwarp()`; every lane reads words other lanes overwrite later | state in registers (lane l holds word l % 16, every lane the sizes), exchanged with `simd_shuffle` only; device words read by the lane that writes them back; no threadgroup memory. Same values (G-BX vs the CPU, T2′ det byte-equal); +0.7 % on the warp-mode replay kernel, no E2E change | none (a deviation in form only, required for M1/M2-class GPUs) |
+| `__syncwarp()`, `__syncwarp_device()`, `tile.sync()` (compat.h) | warp barrier | do not compile (SB1): `simdgroup_barrier` does not order threadgroup memory between lanes on an M2 (risc0 `f402661b0`); `metal_audit.py` `sbar` fails any `simdgroup_barrier` | none (TRANSLATION.md row) |
+| Static threadgroup memory | `bp_cached_interpolate_kernel_duplex` 208 B and the GKR finalize 212 B of shared staging | 0 B, and 16 B (the last-threadgroup flag) for the 3 device-round variants; `challenger_replay_duplex` 0 B, `_batch` 208 B (one array) | none |
+| M2 / M1-class validation | n/a | the old form passes on the M5 (it never showed the M2 fault); the M2 verdict is pending the owner's run of `scratch/sp1/W5/SB1/m2pack` | owner hardware (E-W4b-6) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

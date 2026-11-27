@@ -189,13 +189,18 @@ struct launch_ctx {
 #define __syncthreads_device()                                                                    \
     metal::threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup)
 
-/// CUDA `__syncwarp([mask])`: a SIMD-group barrier ordering threadgroup memory (the mask is
-/// ignored: every lane takes part).
-#define __syncwarp(...) metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup)
-
-/// `__syncwarp()` where the lanes exchange data through device memory.
-#define __syncwarp_device()                                                                       \
-    metal::simdgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup)
+/// CUDA `__syncwarp([mask])` has no Metal spelling (item SB1). The MSL analogue,
+/// `simdgroup_barrier(mem_threadgroup)`, does not order a threadgroup-memory exchange between the
+/// lanes of one SIMD-group on every Apple GPU: on an M2 (applegpu_g14) risc0's NTT, which ordered
+/// its 8-lane transposes that way, came out wrong at random elements in every multi-pass size,
+/// and threadgroup barriers on both sides fixed it (risc0 f402661b0; the M5 never showed it).
+/// Rewrite the exchange: `__syncthreads()` where every thread of the threadgroup reaches it (uniform
+/// control flow), or registers exchanged with simd_shuffle* (challenger.h's WarpDuplex). The name
+/// is poisoned, so a port that writes it does not compile. Do not call simdgroup_barrier directly
+/// either.
+#define __syncwarp(...) SP1_no_SIMD_group_barrier_use___syncthreads_or_simd_shuffle_not___syncwarp
+#define __syncwarp_device(...)                                                                    \
+    SP1_no_SIMD_group_barrier_use___syncthreads_device_or_simd_shuffle_not___syncwarp_device
 
 /// CUDA `__threadfence()`: a device-scope sequentially consistent fence on device memory. This is
 /// the fence of the last-threadgroup counter pattern probed correct on M5 (PLAN 4.9, E7).
@@ -574,9 +579,14 @@ struct thread_block_tile {
     SP1_FN uint meta_group_rank() const thread { return block_rank / Size; }
     /// The number of tiles in the block.
     SP1_FN uint meta_group_size() const thread { return (block_size + Size - 1) / Size; }
-    /// A tile barrier. On CUDA it is a warp barrier, so it orders threadgroup memory too.
+    /// A tile barrier. On CUDA it is a warp barrier, so it orders shared memory too; on Apple GPUs
+    /// a SIMD-group barrier does not order threadgroup memory between lanes everywhere (item SB1,
+    /// see `__syncwarp`), so a call does not compile. Use `block.sync()` in uniform control flow,
+    /// or the tile's shuffles.
+    template <bool kSb1 = false>
     SP1_FN void sync() const thread {
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        static_assert(kSb1, "item SB1: no SIMD-group barrier on Metal; use block.sync() in uniform "
+                            "control flow, or exchange through the tile's shuffles");
     }
 
     template <typename T>

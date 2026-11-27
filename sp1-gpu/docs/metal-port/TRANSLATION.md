@@ -93,7 +93,7 @@ conflict, regenerate it; never merge `table.rs` by hand). The annotation format 
 |---|---|
 | `__syncthreads()`, `block.sync()` | the same (`threadgroup_barrier(mem_threadgroup)`) |
 | `__syncthreads()` where threads exchange through **device** memory | `__syncthreads_device()` |
-| `__syncwarp()`, `tile.sync()` | the same (`simdgroup_barrier(mem_threadgroup)`); `__syncwarp_device()` for device memory |
+| `__syncwarp()`, `tile.sync()`, `__syncwarp_device()` | **no Metal spelling (item SB1); they do not compile.** A SIMD-group barrier does not order threadgroup memory between the lanes of one SIMD-group on every Apple GPU (M2 / applegpu_g14: risc0's NTT transposes ordered that way were wrong at random elements; risc0 `f402661b0`). Rewrite the exchange: `__syncthreads()` where every thread of the threadgroup reaches it in uniform control flow, or registers exchanged with `simd_shuffle*` (challenger.h's `WarpDuplex`). Exchanges with no barrier that rely on warp lockstep are wrong for the same reason. `metal_audit.py` fails any `simdgroup_barrier` (`sbar`). |
 | `__threadfence()` | the same (device-scope seq_cst fence; the probed last-threadgroup pattern) |
 | `__threadfence_block()` | the same |
 | `warpSize`, `SP1_WARP_SIZE` | 32 (`static_assert`ed). Mark the kernel `simd32` in its annotation when it assumes 32 lanes; call `sp1::require_simd32(f, sp1_simd_width)` if a wrong width would corrupt rather than just slow down. |

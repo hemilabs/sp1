@@ -100,7 +100,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Ptr, ArgKind::I32, ArgKind::Bytes { size: 32, align: 8, ptrs: true }, ArgKind::Ptr, ArgKind::Bytes { size: 24, align: 4, ptrs: false }, ArgKind::I32, ArgKind::Ptr, ArgKind::Ptr],
         max_tg: 32,
-        static_tg_bytes: 208,
+        static_tg_bytes: 0,
         simd32: true,
     },
     KernelDesc {
@@ -160,7 +160,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         status: KernelStatus::Ported,
         args: &[ArgKind::Bytes { size: 32, align: 8, ptrs: true }, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::U64, ArgKind::U64],
         max_tg: 32,
-        static_tg_bytes: 208,
+        static_tg_bytes: 0,
         simd32: true,
     },
     KernelDesc {
