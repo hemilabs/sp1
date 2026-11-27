@@ -157,6 +157,27 @@ class Synthetic(unittest.TestCase):
         mixed = 'getelementptr inbounds ([1 x i32], [1 x i16] addrspace(3)* %s, i64 0, i64 0)' % g
         self.assertEqual(ir_scan.fold_scalarised(mixed), mixed)
 
+    def test_scan_metallib_duplicate_freeze(self):
+        # SB1: the linker CSEs a repeated freeze of one operand; the TU's copy keeps both.
+        ll = ('define void @k(i32 %%0, i1 %%1) #0 {\n  %%3 = freeze i32 %%0\n  %%4 = add i32 %%3, 1\n'
+              '  br i1 %%1, label %%5, label %%7\n  %%6 = freeze i32 %%0\n  br label %%7\n'
+              '  %%8 = phi i32 [ %%4, %%2 ], [ %%6, %%5 ]\n  %%9 = mul i32 %%8, %s\n  ret void\n}\n'
+              '!air.kernel = !{!1}\n!1 = !{void (i32, i1)* @k, !2, !3}\n')
+        dis = ('0x00 -- k:\ndefine void @k(i32 %0, i1 %1) #0 {\n  %3 = freeze i32 %0\n  %4 = add i32 %3, 1\n'
+               '  br i1 %1, label %5, label %6\n  br label %6\n  %7 = phi i32 [ %4, %2 ], [ %3, %5 ]\n'
+               '  %8 = mul i32 %7, 3\n  ret void\n}\n')
+        path = os.path.join(OUT, 'freeze.ll')
+        os.makedirs(OUT, exist_ok=True)
+        for k, want in (('3', 0), ('5', 1)):
+            with open(path, 'w') as fh:
+                fh.write(ll % k)
+            self.assertEqual(len(ir_scan.scan_metallib(dis, [path])[1]), want, k)
+        # a freeze of another operand is not folded
+        other = ['%3 = freeze i32 %0', '%4 = freeze i32 %1', '%5 = add i32 %4, %3']
+        self.assertEqual(ir_scan.fold_dup_freeze(other), other)
+        self.assertEqual(ir_scan.fold_dup_freeze(['%3 = freeze i32 %0', '%4 = freeze i32 %0', '%5 = add i32 %4, %3']),
+                         ['%3 = freeze i32 %0', '%4 = add i32 %3, %3'])
+
     def test_empty_inputs_fail(self):
         empty = os.path.join(OUT, 'empty')
         os.makedirs(empty, exist_ok=True)

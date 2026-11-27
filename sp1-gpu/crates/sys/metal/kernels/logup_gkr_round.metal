@@ -127,16 +127,21 @@ SP1_FN void finalize_round_warp(const device ext* partials, uint numPartials, de
     const ext z = consts[1];
     const ext b = consts[3];
     const ext previous = alpha[0];
-    const ext folded = state[1] * (c * previous + (one - c) * (one - previous));
+    // Lane 0 overwrites state[0..2] below, so only lane 0 reads them (SB1: no write-after-read
+    // across lanes without a barrier).
+    const ext state0 = sp1chal::lane0_ext(lane == 0 ? state[0] : ext::zero());
+    const ext state1 = sp1chal::lane0_ext(lane == 0 ? state[1] : ext::zero());
+    const ext state2 = sp1chal::lane0_ext(lane == 0 ? state[2] : ext::zero());
+    const ext folded = state1 * (c * previous + (one - c) * (one - previous));
     // A transition: the round turned the last circuit layer into an interactions layer.
     const bool transition = consts[2] != ext::zero();
     const ext padding = transition ? one : folded;
-    const ext eqAdjustment = transition ? folded : state[2];
+    const ext eqAdjustment = transition ? folded : state2;
     const ext correction = padding - eqSum;
     const ext evalZero = (sumZero + correction * (one - z)) * eqAdjustment;
     const ext evalHalf = (sumHalf + correction * felt::from_canonical_u32(4u)) *
                          felt::from_canonical_u32(INV_EIGHT) * eqAdjustment;
-    const ext evalOne = state[0] - evalZero;
+    const ext evalOne = state0 - evalZero;
     // The round polynomial p through (0, evalZero), (1, evalOne), (1/2, evalHalf), (b, 0):
     // p = (X - b) q, with q = A + B X + C X^2 the quadratic through (x, p(x) / (x - b)).
     const ext q0 = evalZero * consts[4];

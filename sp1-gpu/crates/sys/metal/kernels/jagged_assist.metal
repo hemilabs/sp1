@@ -538,7 +538,10 @@ kernel void bp_cached_interpolate_kernel_duplex(
     }
     y_0 = warp_sum_ext(y_0);
     y_half = warp_sum_ext(y_half);
-    const ext_t y_1 = p.claim[0] - y_0;
+    // Lane 0 overwrites the claim below, so only lane 0 reads it (SB1: no write-after-read across
+    // lanes without a barrier).
+    const ext_t claim = lane0_ext(lane == 0 ? p.claim[0] : ext_t::zero());
+    const ext_t y_1 = claim - y_0;
     if (lane == 0) {
         p.sum_values[3 * p.round_num + 0] = y_0;
         p.sum_values[3 * p.round_num + 1] = y_half;

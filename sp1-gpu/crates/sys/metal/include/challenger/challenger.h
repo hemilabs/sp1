@@ -473,6 +473,12 @@ SP1_FN MultiField32ChallengerDevice multi_field32_challenger(MultiField32Challen
 // a threadgroup barrier cannot stand in here, because only the first SIMD-group of the GKR
 // finalize's threadgroup runs the challenger. Registers plus shuffles need neither.
 //
+// Device memory is read and written lane by lane, never across lanes: stage() reads word l of each
+// buffer in lane l < 16 and the sizes in lane 0, the lanes that unstage() writes them from, and
+// shuffles the values to the other lanes. A word that one lane reads and another overwrites later
+// with no barrier between (write-after-read across lanes) relies on SIMD-group lockstep, the
+// ordering an M2 did not give.
+//
 // Every lane must call every method with the same arguments (control flow depends only on the
 // sizes, which every lane holds), with the whole SIMD-group active (the shuffles read every lane);
 // every lane returns the sample. The values are those of DuplexChallengerT on the same state.
@@ -484,18 +490,32 @@ struct WarpDuplex {
     ulong n_out;  // ready outputs (buffer_sizes[1]), the same in every lane
     uint lane;
 
-    // The state of `g` (device, threadgroup or thread buffers), read by every lane.
+    // The state of `g` (device, threadgroup or thread buffers): lane l < 16 reads word l of each
+    // buffer and lane 0 the sizes; every lane gets its words and the sizes by shuffles.
     template <typename W, typename S>
     static SP1_FN WarpDuplex stage(thread const DuplexChallengerT<W, S>& g, uint lane) {
         const uint w = lane & (DUPLEX_WIDTH - 1u);
+        const bool reader = lane < DUPLEX_WIDTH;
+        const uint sp = reader ? g.sponge_state[w] : 0u;
+        const uint in = reader ? g.input_buffer[w] : 0u;
+        const uint out = reader ? g.output_buffer[w] : 0u;
+        const ulong n_in = lane == 0 ? g.buffer_sizes[0] : 0ul;
+        const ulong n_out = lane == 0 ? g.buffer_sizes[1] : 0ul;
         WarpDuplex d;
-        d.sp = g.sponge_state[w];
-        d.in = g.input_buffer[w];
-        d.out = g.output_buffer[w];
-        d.n_in = g.buffer_sizes[0];
-        d.n_out = g.buffer_sizes[1];
+        d.sp = metal::simd_shuffle(sp, ushort(w));
+        d.in = metal::simd_shuffle(in, ushort(w));
+        d.out = metal::simd_shuffle(out, ushort(w));
+        d.n_in = lane0_u64(n_in);
+        d.n_out = lane0_u64(n_out);
         d.lane = lane;
         return d;
+    }
+
+    // Lane 0's value of `v`, in every lane (two 32-bit shuffles).
+    static SP1_FN ulong lane0_u64(ulong v) {
+        const uint lo = metal::simd_shuffle(uint(v), ushort(0));
+        const uint hi = metal::simd_shuffle(uint(v >> 32), ushort(0));
+        return ulong(lo) | (ulong(hi) << 32);
     }
 
     // Writes the state back to `g`: lanes 0..15 one word of each buffer, lane 0 the sizes.
@@ -568,6 +588,15 @@ struct WarpDuplex {
     // check_witness have no live caller on the warp path and serve the transcript tests).
     SP1_CHAL_API_MEMBERS()
 };
+
+// Lane 0's `v`, in every lane of the SIMD-group (item SB1: a value that one lane later overwrites in
+// device memory is read by that lane only and broadcast, never read by every lane).
+SP1_FN kb31_extension_t lane0_ext(kb31_extension_t v) {
+    return kb31_extension_t(kb31_t::from_raw(metal::simd_shuffle(*v.value[0], ushort(0))),
+                            kb31_t::from_raw(metal::simd_shuffle(*v.value[1], ushort(0))),
+                            kb31_t::from_raw(metal::simd_shuffle(*v.value[2], ushort(0))),
+                            kb31_t::from_raw(metal::simd_shuffle(*v.value[3], ushort(0))));
+}
 
 // The sum of `v` over the 32 lanes of the SIMD-group, in every lane (warp_duplex.cuh warpSumExt;
 // field addition is order-independent, so the result does not depend on the tree).
