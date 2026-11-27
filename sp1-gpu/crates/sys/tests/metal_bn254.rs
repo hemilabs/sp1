@@ -11,8 +11,9 @@
 //!   its point slices read as the header's Affine types are canonical and on the curve, and equal
 //!   what SP1's exporter plus Rust loader produce (`#[ignore]`: reads the 5.86 GB key).
 //!
-//! The kernels (`metal/tests/bn254/b0_bn254.metal`) are compiled by this test with H0's build
-//! module and the production flags; they are not part of `sp1_gpu.metallib`.
+//! The conformance kernels (`tests/metal_b0/b0_bn254.metal`) and the G-IR coverage kernels
+//! (`metal/tests/bn254/b0_gate_*.metal`, which the gates scan) are compiled by this test with H0's
+//! build module and the production flags; they are not part of `sp1_gpu.metallib`.
 //!
 //! Needs Go (`source ~/zkminer/env.sh`: Go 1.26 and the offline module cache) to write the gnark
 //! vectors, or `SP1_B0_VECTORS=<dir>` with vectors written before by
@@ -31,8 +32,8 @@ use std::sync::{Mutex, OnceLock};
 
 use build_metal::{MacosMin, MetalBuild, MetalToolchain};
 use metal::{
-    ComputePipelineState, Device, FunctionConstantValues, Library, MTLDataType, MTLResourceOptions,
-    MTLSize,
+    CommandQueue, ComputePipelineState, Device, FunctionConstantValues, Library, MTLDataType,
+    MTLResourceOptions, MTLSize,
 };
 use sp1_gpu_groth16::fq2::Fq2;
 use sp1_gpu_groth16::g2::{G2Affine, G2Jacobian};
@@ -52,7 +53,11 @@ const FR_MODULUS: [u64; 4] =
 
 struct Gpu {
     device: Device,
+    /// The conformance kernels (tests/metal_b0).
     library: Library,
+    /// The G-IR coverage kernels (metal/tests/bn254, `b0_gate_*`).
+    gate_library: Library,
+    queue: CommandQueue,
     /// One pipeline per kernel: PSO creation of these fully unrolled kernels costs seconds.
     pipelines: Mutex<HashMap<String, ComputePipelineState>>,
 }
@@ -66,32 +71,37 @@ fn metal_toolchain() -> MetalToolchain {
     MetalToolchain::find(metal_tc.as_deref()).expect("Metal toolchain (source ~/zkminer/env.sh)")
 }
 
+/// Builds `kernels_dir` (relative to the crate) with H0's build module and the production flags.
+fn build_library(device: &Device, kernels_dir: &str, out: &str) -> Library {
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(out);
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let build = MetalBuild {
+        crate_dir: crate_dir(),
+        kernels_dir: crate_dir().join(kernels_dir),
+        include_dirs: vec![crate_dir().join("metal/include")],
+        out_dir,
+        cache_dir: None,
+        macos_min: MacosMin::parse(Some(METAL_MACOS_MIN)).unwrap(),
+        debug_sources: false,
+        jobs: Some(2),
+    };
+    let output = build.build(&metal_toolchain()).expect("B0 kernels compile");
+    for header in ["bn254/bn254.h", "bn254/bn254_fast.h", "bn254/bn254_g12.h", "bn254_fr.h"] {
+        assert!(output.inputs.iter().any(|p| p.ends_with(header)), "{header} not in the key");
+    }
+    assert!(output.buildinfo.is_file());
+    eprintln!("B0 library {kernels_dir}: {:?}, key {}", output.origin, output.key);
+    device.new_library_with_data(&std::fs::read(&output.metallib).unwrap()).expect("metallib loads")
+}
+
 fn gpu() -> &'static Gpu {
     static GPU: OnceLock<Gpu> = OnceLock::new();
     GPU.get_or_init(|| {
-        let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("metal_bn254");
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let build = MetalBuild {
-            crate_dir: crate_dir(),
-            kernels_dir: crate_dir().join("metal/tests/bn254"),
-            include_dirs: vec![crate_dir().join("metal/include")],
-            out_dir,
-            cache_dir: None,
-            macos_min: MacosMin::parse(Some(METAL_MACOS_MIN)).unwrap(),
-            debug_sources: false,
-            jobs: Some(2),
-        };
-        let output = build.build(&metal_toolchain()).expect("B0 kernels compile");
-        for header in ["bn254/bn254.h", "bn254/bn254_fast.h", "bn254/bn254_g12.h", "bn254_fr.h"] {
-            assert!(output.inputs.iter().any(|p| p.ends_with(header)), "{header} not in the key");
-        }
-        assert!(output.buildinfo.is_file());
-        eprintln!("B0 library: {:?}, key {}", output.origin, output.key);
         let device = Device::system_default().expect("no Metal device");
-        let library = device
-            .new_library_with_data(&std::fs::read(&output.metallib).unwrap())
-            .expect("B0 metallib loads");
-        Gpu { device, library, pipelines: Mutex::new(HashMap::new()) }
+        let library = build_library(&device, "tests/metal_b0", "metal_bn254");
+        let gate_library = build_library(&device, "metal/tests/bn254", "metal_bn254_gate");
+        let queue = device.new_command_queue();
+        Gpu { device, library, gate_library, queue, pipelines: Mutex::new(HashMap::new()) }
     })
 }
 
@@ -129,8 +139,12 @@ fn dispatch(
                         MTLDataType::UInt,
                         0,
                     );
-                    let function = gpu
-                        .library
+                    let library = if kernel.starts_with("b0_gate_") {
+                        &gpu.gate_library
+                    } else {
+                        &gpu.library
+                    };
+                    let function = library
                         .get_function(kernel, Some(values))
                         .unwrap_or_else(|e| panic!("{kernel}: {e}"));
                     let t = std::time::Instant::now();
@@ -162,8 +176,7 @@ fn dispatch(
         let outs: Vec<_> =
             outputs.iter().map(|(slot, n)| (*slot, *n, new_buffer(&vec![SENTINEL; *n]))).collect();
         let params = [p.count, p.op, 0, p.k];
-        let queue = gpu.device.new_command_queue();
-        let cb = queue.new_command_buffer();
+        let cb = gpu.queue.new_command_buffer();
         let enc = cb.new_compute_command_encoder();
         enc.set_compute_pipeline_state(&pipeline);
         for (slot, buf) in &ins {
@@ -371,34 +384,48 @@ fn headers_leave_no_private_arrays_in_the_air() {
         Some(tc) => PathBuf::from(tc).join("usr/bin/metal"),
         None => PathBuf::from("metal"),
     };
-    let ll = out_dir.join("b0_bn254.ll");
-    let status = Command::new(&metal)
-        .arg("-std=metal3.2")
-        .arg("-O2")
-        .arg(format!("-mmacosx-version-min={METAL_MACOS_MIN}"))
-        .arg("-I")
-        .arg(crate_dir().join("metal/include"))
-        .args(["-S", "-emit-llvm"])
-        .arg(crate_dir().join("metal/tests/bn254/b0_bn254.metal"))
-        .arg("-o")
-        .arg(&ll)
-        .status()
-        .expect("run metal (source ~/zkminer/env.sh or set METAL_TC)");
-    assert!(status.success(), "metal -S -emit-llvm failed");
-    let ir = std::fs::read_to_string(&ll).unwrap();
-    let kernels = ir.lines().filter(|l| l.starts_with("define ")).count();
-    let allocas: Vec<&str> = ir.lines().filter(|l| l.contains(" = alloca ")).collect();
-    assert!(kernels >= 20, "{kernels} functions in the IR");
-    assert!(allocas.is_empty(), "{} allocas, first {:?}", allocas.len(), allocas[0]);
-    // Only kernels are defined: every header function was inlined (BN254_FN). The function
-    // constant's static initializer (section air.static_init) is the one other definition.
-    let defined: Vec<&str> = ir
-        .lines()
-        .filter(|l| l.starts_with("define ") && !l.contains("\"air.static_init\""))
-        .collect();
-    assert!(defined.iter().all(|l| l.contains("@b0_")), "a helper is out of line: {defined:?}");
-    // No 128-bit integers (PLAN 4.6).
-    assert!(!ir.contains("i128"), "i128 in the IR");
+    for (tu, min_kernels) in [
+        ("tests/metal_b0/b0_bn254.metal", 20),
+        ("metal/tests/bn254/b0_gate_fields.metal", 1),
+        ("metal/tests/bn254/b0_gate_fp2.metal", 1),
+        ("metal/tests/bn254/b0_gate_g1.metal", 9),
+        ("metal/tests/bn254/b0_gate_g2.metal", 9),
+    ] {
+        let ll = out_dir.join(Path::new(tu).file_name().unwrap()).with_extension("ll");
+        let status = Command::new(&metal)
+            .arg("-std=metal3.2")
+            .arg("-O2")
+            .arg(format!("-mmacosx-version-min={METAL_MACOS_MIN}"))
+            .arg("-I")
+            .arg(crate_dir().join("metal/include"))
+            .args(["-S", "-emit-llvm"])
+            .arg(crate_dir().join(tu))
+            .arg("-o")
+            .arg(&ll)
+            .status()
+            .expect("run metal (source ~/zkminer/env.sh or set METAL_TC)");
+        assert!(status.success(), "{tu}: metal -S -emit-llvm failed");
+        let ir = std::fs::read_to_string(&ll).unwrap();
+        let allocas: Vec<&str> = ir.lines().filter(|l| l.contains(" = alloca ")).collect();
+        assert!(allocas.is_empty(), "{tu}: {} allocas, first {:?}", allocas.len(), allocas[0]);
+        // Only kernels are defined: every header function was inlined (BN254_FN). The function
+        // constant's static initializer (section air.static_init) is the one other definition.
+        let defined: Vec<&str> = ir
+            .lines()
+            .filter(|l| l.starts_with("define ") && !l.contains("\"air.static_init\""))
+            .collect();
+        assert!(defined.len() >= min_kernels, "{tu}: {} kernels in the IR", defined.len());
+        assert!(
+            defined.iter().all(|l| l.contains("@b0_")),
+            "{tu}: a helper is out of line: {defined:?}"
+        );
+        // No 128-bit integers (PLAN 4.6).
+        assert!(!ir.contains("i128"), "{tu}: i128 in the IR");
+        // The IR is large: keep only the conformance TU's for inspection.
+        if !tu.starts_with("tests/") {
+            std::fs::remove_file(&ll).unwrap();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -865,6 +892,155 @@ fn curves_match_sp1_rust() {
         check(&format!("{g} add vs SP1 Rust"), &gpu_add, &add, 2 * fw);
         check(&format!("{g} add_affine vs SP1 Rust"), &gpu_madd, &madd, 2 * fw);
         check(&format!("{g} dbl vs SP1 Rust"), &gpu_dbl, &dbl, 2 * fw);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-IR coverage kernels
+// ---------------------------------------------------------------------------------------------
+
+/// Every group of `w` words of `v`, interleaved: element i's `groups` outputs are contiguous.
+fn group(outs: &[Vec<u32>], w: usize) -> Vec<u32> {
+    let n = outs[0].len() / w;
+    (0..n).flat_map(|i| outs.iter().flat_map(move |o| o[w * i..w * (i + 1)].to_vec())).collect()
+}
+
+/// The gate kernels (metal/tests/bn254/b0_gate_*.metal, which the G-IR gates scan) compute what
+/// the conformance kernels and gnark compute, so the gated IR is code that is tested.
+#[test]
+fn gate_kernels_match() {
+    // Fields, on gnark's Fr vectors (below r, so valid Fp and Fr inputs).
+    let a = vec_words("fr_a");
+    let b = vec_words("fr_b");
+    let n = a.len() / 8;
+    let pr = Params { count: n as u32, op: 0, k: 0 };
+    let got = dispatch("b0_gate_fields", &[(1, &a), (2, &b)], &[(0, 18 * 8 * n)], 3, pr, n as u32)
+        .remove(0);
+    let fp = |op| field_op("b0_fp_op", op, &a, &b, 8);
+    let canon_b = field_op("b0_fp_op", 8, &b, &b, 8);
+    let flags: Vec<u32> = (0..n)
+        .flat_map(|i| {
+            let (x, y) = (&a[8 * i..8 * i + 8], &b[8 * i..8 * i + 8]);
+            let mut f = [0u32; 8];
+            f[0] = 1;
+            f[1] = (x == y) as u32;
+            f
+        })
+        .collect();
+    let fr_mul = field_op("b0_fr_op", 2, &a, &b, 8);
+    let want = group(
+        &[
+            fp(0),
+            fp(1),
+            fp(2),
+            fp(3),
+            fp(4),
+            fp(5),
+            fp(6),
+            field_op("b0_fp_op", 10, &a, &canon_b, 8),
+            fp(8),
+            fp(7),
+            flags,
+            fp(2),
+            fp(3),
+            fp(1),
+            fp(2),
+            fp(2),
+            field_op("b0_fr_op", 0, &fr_mul, &fr_mul, 8),
+            field_op("b0_fr_op", 6, &a, &b, 8),
+        ],
+        8,
+    );
+    check("b0_gate_fields", &got, &want, 18 * 8);
+
+    let a = vec_words("fp2_a");
+    let b = vec_words("fp2_b");
+    let n = a.len() / 16;
+    let pr = Params { count: n as u32, op: 0, k: 0 };
+    let got =
+        dispatch("b0_gate_fp2", &[(1, &a), (2, &b)], &[(0, 7 * 16 * n)], 3, pr, n as u32).remove(0);
+    let mul = vec_words("fp2_mul");
+    let want = group(
+        &[
+            mul.clone(),
+            vec_words("fp2_sqr"),
+            vec_words("fp2_inv"),
+            mul.clone(),
+            mul.clone(),
+            mul.clone(),
+            mul,
+        ],
+        16,
+    );
+    check("b0_gate_fp2", &got, &want, 7 * 16);
+
+    for (g, fw, conf) in [("g1", 8usize, "b0_g1w_op"), ("g2", 16usize, "b0_g2w_op")] {
+        let p = vec_words(&format!("{g}_p"));
+        let q = vec_words(&format!("{g}_q"));
+        let pj = vec_words(&format!("{g}_pj"));
+        let k = vec_words(&format!("{g}_k"));
+        let n = p.len() / (2 * fw);
+        let zero = vec![0u32; 4 * fw * n];
+        let (xpj, _, _) = curve_op(conf, 6, fw, n, [&zero, &zero, &zero, &pj, &k]);
+        let xq = xyzz_of_affine(&q, fw);
+        let pr = Params { count: n as u32, op: 0, k: 0 };
+        let gate = |op: u32| {
+            dispatch(
+                &format!("b0_gate_{g}_{op}"),
+                &[(1, &xpj), (2, &q), (4, &k)],
+                &[(0, 4 * fw * n)],
+                3,
+                pr,
+                n as u32,
+            )
+            .remove(0)
+        };
+        let conf_op = |op: u32, a: &[u32], b: &[u32], c: &[u32]| {
+            curve_op(conf, op, fw, n, [a, b, c, &zero, &k]).0
+        };
+        for (op, want) in [
+            (0, conf_op(0, &xpj, &q, &zero)),
+            (1, conf_op(1, &xpj, &zero, &xq)),
+            (2, conf_op(2, &xpj, &zero, &zero)),
+            (3, conf_op(3, &zero, &q, &zero)),
+            (4, conf_op(4, &xpj, &zero, &zero)),
+            (6, conf_op(9, &xpj, &zero, &zero)),
+        ] {
+            check(&format!("b0_gate_{g}_{op}"), &gate(op), &want, 4 * fw);
+        }
+        check(&format!("b0_gate_{g}_5"), &to_affine(conf, fw, &gate(5)), &p, 2 * fw);
+        let aff: Vec<u32> = gate(7).chunks(4 * fw).flat_map(|c| c[..2 * fw].to_vec()).collect();
+        check(&format!("b0_gate_{g}_7"), &aff, &p, 2 * fw);
+        if g == "g1" {
+            let (xp, _, _) = curve_op("b0_g1_op", 6, fw, n, [&zero, &zero, &zero, &pj, &k]);
+            let got = dispatch(
+                "b0_gate_g1_fp",
+                &[(1, &xp), (2, &q)],
+                &[(0, 4 * fw * n)],
+                3,
+                pr,
+                n as u32,
+            )
+            .remove(0);
+            check(
+                "b0_gate_g1_fp",
+                &got,
+                &curve_op("b0_g1_op", 0, fw, n, [&xp, &q, &zero, &zero, &k]).0,
+                4 * fw,
+            );
+        } else {
+            let threads = (2 * n as u32).div_ceil(32) * 32;
+            let got = dispatch(
+                "b0_gate_g2_pair",
+                &[(1, &xpj), (2, &q)],
+                &[(0, 4 * fw * n)],
+                3,
+                pr,
+                threads,
+            )
+            .remove(0);
+            check("b0_gate_g2_pair", &got, &conf_op(0, &xpj, &q, &zero), 4 * fw);
+        }
     }
 }
 
