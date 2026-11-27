@@ -1,9 +1,10 @@
 // B0 test kernels: the BN254 headers bn254/{bn254,bn254_fast,bn254_g12}.h (copied from risc0
 // groth16-sys, kernels/metal/bn254_test.metal is the pattern) on element arrays, for the
 // conformance test against gnark-crypto and SP1's Rust references (`tests/metal_bn254.rs`;
-// docs/metal-port/PLAN.md W5 item B0, notes/B0.md). Test library only (built from
-// metal/tests/bn254 by the test, and with the rest of metal/tests by the G-IR gates); no
-// production kernel includes these headers yet (B1-B3 will).
+// docs/metal-port/PLAN.md W5 item B0, notes/B0.md). Test library only, built by the test. It is
+// outside metal/tests on purpose: every op of every variant makes 1.5 GB of -O0 IR, which the
+// G-IR gates cannot scan; metal/tests/bn254/b0_gate_*.metal is the gated coverage. No production
+// kernel includes these headers yet (B1-B3 will).
 //
 // Every kernel is elementwise: thread i reads element i of each input and writes element i of
 // each output; `op` below is the function constant B0_OP (index 0), not a buffer. Buffers

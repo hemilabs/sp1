@@ -10,8 +10,8 @@
 //
 // Usage (offline; GOPATH is env.sh's module cache):
 //
-//	GOFLAGS=-mod=mod GOPROXY=off go run . vectors -out DIR [-n N] [-seed S]
-//	GOFLAGS=-mod=mod GOPROXY=off go run . pk -pk groth16_pk.bin -out DIR [-samples K]
+//	GOFLAGS=-mod=readonly GOPROXY=off go run . vectors -out DIR [-n N] [-seed S]
+//	GOFLAGS=-mod=readonly GOPROXY=off go run . pk -pk groth16_pk.bin -out DIR [-samples K]
 //
 // vectors: DIR/<name>.bin, raw little-endian, one record per case (layouts in writeVectors).
 // pk: DIR/pk_meta.txt (key=value lines) and DIR/pk_<slice>_{raw,export}.bin samples.

@@ -257,7 +257,7 @@ fn gnark_tool() -> PathBuf {
 fn run_gnark_tool(args: &[&str]) {
     let status = Command::new("go")
         .current_dir(gnark_tool())
-        .env("GOFLAGS", "-mod=mod")
+        .env("GOFLAGS", "-mod=readonly")
         .env("GOPROXY", "off")
         .arg("run")
         .arg(".")
@@ -282,7 +282,7 @@ fn vectors_dir() -> &'static PathBuf {
 fn words(path: &Path) -> Vec<u32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(bytes.len() % 4, 0, "{}", path.display());
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 fn vec_words(name: &str) -> Vec<u32> {
