@@ -11,7 +11,7 @@
 #   STRESS_LEVELS   settings (default "O2 O0 Oz auto-O2 auto-O0 auto-Oz"). O2 runs the embedded
 #                   sp1_gpu.metallib and the libraries the test builds with the production flags;
 #                   every other level runs libraries from build_variant.sh (SP1_STRESS_LIB_DIR).
-#   STRESS_ONLY     families (default "control smoke fields zerocheck zerocheck_seq x1"; test fn stress_<family>). Kernel items
+#   STRESS_ONLY     families (default "control smoke fields zerocheck zerocheck_seq x1 g16h"; test fn stress_<family>). Kernel items
 #                   add their family to metal_stress.rs and to this default.
 #   SP1_STRESS_N    elements per dispatch (default 2^20).
 # Every stress line is `SP1AUDIT <family> <case>: k/n reps differ from rep 0, m/n differ from CPU`.
@@ -25,7 +25,7 @@ set -uo pipefail
 LOG=${1:?usage: run_stress.sh LOG_DIR [REPS]}; REPS=${2:-30}
 mkdir -p "$LOG"; LOG=$(cd "$LOG" && pwd)
 LEVELS=${STRESS_LEVELS:-$T1_SETTINGS}
-FAMILIES=${STRESS_ONLY:-control smoke fields zerocheck zerocheck_seq x1}
+FAMILIES=${STRESS_ONLY:-control smoke fields zerocheck zerocheck_seq x1 g16h}
 fail=0
 {
   echo "run_stress.sh $(date -u +%Y-%m-%dT%H:%M:%SZ) reps=$REPS levels=[$LEVELS] families=[$FAMILIES]"

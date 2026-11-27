@@ -12,7 +12,8 @@
 //! (I3a's `pad_adj` interpreters, a private register file in a loop), `zerocheck_seq` (I3b's
 //! zerocheck interpreter kernels, the same shape inside row and node loops), `x1` (X1's Poseidon2
 //! KoalaBear-16 permutation and Merkle leaf/compress kernels, added by I1 for E-W1b-8: a 16-word
-//! private state in non-unrolled loops) and `control`:
+//! private state in non-unrolled loops), `g16h` (B3's BN254 computeH kernels: fused NTT passes over
+//! threadgroup memory, the power-table loop, the coset multiply, the quotient) and `control`:
 //! - `control race`: a kernel whose output depends on GPU scheduling (an atomic ticket per thread).
 //!   The driver must see k > 0 for it, or it could not see a nondeterministic kernel either; the
 //!   test fails if k = 0.
@@ -1012,4 +1013,211 @@ fn stress_zerocheck_seq() {
 #[test]
 fn stress_zerocheck_seq_quick() {
     zc_seq_family(1, 3, "quick-zerocheck_seq");
+}
+
+// ---- g16h (B3): gnark's computeH kernels over BN254 Fr (groth16_h.metal) ----
+
+/// [`dispatch_params`] with `tg_bytes` of dynamic threadgroup memory at index 0.
+fn dispatch_params_tg(
+    lib: &Library,
+    name: &str,
+    params: &[u8],
+    resident: &[&Buffer],
+    groups: usize,
+    group: usize,
+    tg_bytes: usize,
+) {
+    let g = gpu();
+    let f = lib.get_function(name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let pso = g.device.new_compute_pipeline_state_with_function(&f).unwrap();
+    PEAK_ALLOCATED.fetch_max(g.device.current_allocated_size(), Ordering::Relaxed);
+    let cb = g.queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_bytes(0, params.len() as u64, params.as_ptr().cast());
+    enc.set_threadgroup_memory_length(0, tg_bytes as u64);
+    for b in resident {
+        enc.use_resource(b, MTLResourceUsage::Read | MTLResourceUsage::Write);
+    }
+    enc.dispatch_thread_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(group as u64, 1, 1));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert_eq!(cb.status(), metal::MTLCommandBufferStatus::Completed, "{name}");
+}
+
+mod g16h {
+    use sp1_gpu_sys::metal::groth16_h::host_fr::{self, Fr};
+
+    pub fn random(rng: &mut super::Rng, n: usize) -> Vec<Fr> {
+        (0..n).map(|_| [rng.next(), rng.next(), rng.next(), rng.next() & 0x2fff_ffff_ffff_ffff]).collect()
+    }
+
+    pub fn to_words(v: &[Fr]) -> Vec<u32> {
+        v.iter().flat_map(host_fr::to_words).collect()
+    }
+
+    /// All lg levels of `ntt.metal`'s butterfly network over `x` with the table `tw` (n/2):
+    /// ascending DIT, or descending DIF; `inverse` reads w^-j as -tw[n/2 - j].
+    pub fn levels(x: &mut [Fr], tw: &[Fr], lg: u32, dif: bool, inverse: bool) {
+        let half = x.len() / 2;
+        let order: Vec<u32> = if dif { (0..lg).rev().collect() } else { (0..lg).collect() };
+        for q in order {
+            for i0 in 0..x.len() {
+                if i0 & (1 << q) != 0 {
+                    continue;
+                }
+                let i1 = i0 + (1 << q);
+                let jj = (i0 & ((1 << q) - 1)) << (lg - 1 - q);
+                let (u, v) = (x[i0], x[i1]);
+                if jj == 0 {
+                    x[i0] = host_fr::add(&u, &v);
+                    x[i1] = host_fr::sub(&u, &v);
+                    continue;
+                }
+                let t = tw[if inverse { half - jj } else { jj }];
+                if !dif {
+                    let vt = host_fr::mul(&v, &t);
+                    let (s, d) = (host_fr::add(&u, &vt), host_fr::sub(&u, &vt));
+                    (x[i0], x[i1]) = if inverse { (d, s) } else { (s, d) };
+                } else {
+                    x[i0] = host_fr::add(&u, &v);
+                    let d = if inverse { host_fr::sub(&v, &u) } else { host_fr::sub(&u, &v) };
+                    x[i1] = host_fr::mul(&d, &t);
+                }
+            }
+        }
+    }
+}
+
+fn g16h_family(lg: u32, reps: usize, family: &str) {
+    use sp1_gpu_sys::metal::groth16_h::{host_fr, passes, FUSED_LOG, LG_LO};
+    let k = &gpu().kernels;
+    let n = 1usize << lg;
+    let mut rng = Rng(0x4231_3648);
+    let le = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let le32 = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let pad = 0u32;
+
+    // g16h_powers: out[j] = c * base^j.
+    let cb = g16h::random(&mut rng, 2);
+    let (c, base) = (cb[0], cb[1]);
+    let mut sq = Vec::new();
+    let mut s = base;
+    for _ in 0..32 {
+        sq.extend(host_fr::to_words(&s));
+        s = host_fr::sqr(&s);
+    }
+    let mut cpu = Vec::with_capacity(n);
+    let mut acc = c;
+    for _ in 0..n {
+        cpu.push(acc);
+        acc = host_fr::mul(&acc, &base);
+    }
+    let out = buffer(&vec![0u32; 8 * n]);
+    let mut prm = le(&[out.gpu_address()]);
+    prm.extend(le32(&[n as u32, pad]));
+    prm.extend(le32(&host_fr::to_words(&c)));
+    prm.extend(le32(&sq));
+    let poison = vec![0xa5a5_a5a5u32; 8 * n];
+    let o = compare(
+        reps,
+        || {
+            write_words(&out, &poison);
+            dispatch_params(k, "g16h_powers", &prm, &[&out], n, 256);
+            words(&out, 8 * n)
+        },
+        Some(&g16h::to_words(&cpu)),
+    );
+    must_be_exact(family, "g16h_powers", &o);
+
+    // g16h_ntt_fused: a whole transform (every pass of the fused schedule), DIT forward and DIF
+    // inverse, on random data with a random table (the arithmetic is what is checked).
+    let tw = g16h::random(&mut rng, (n / 2).max(1));
+    let input = g16h::random(&mut rng, n);
+    let twb = buffer(&g16h::to_words(&tw));
+    let x = buffer(&vec![0u32; 8 * n]);
+    for (dif, inverse, case) in [(false, false, "g16h_ntt_fused dit"), (true, true, "g16h_ntt_fused dif-inverse")] {
+        let mut want = input.clone();
+        g16h::levels(&mut want, &tw, lg, dif, inverse);
+        let flags = u32::from(inverse) | (u32::from(dif) << 1);
+        let mut ps = passes(lg, FUSED_LOG);
+        if dif {
+            ps.reverse();
+        }
+        let o = compare(
+            reps,
+            || {
+                write_words(&x, &g16h::to_words(&input));
+                for p in &ps {
+                    let log_m = p.ns + p.cols;
+                    let mut prm = le(&[x.gpu_address(), twb.gpu_address()]);
+                    prm.extend(le32(&[lg, p.q0, p.ns, p.cols, flags, pad]));
+                    dispatch_params_tg(k, "g16h_ntt_fused", &prm, &[&x, &twb], n >> log_m, 1 << (log_m - 1), 32 << log_m);
+                }
+                words(&x, 8 * n)
+            },
+            Some(&g16h::to_words(&want)),
+        );
+        must_be_exact(family, case, &o);
+    }
+
+    // g16h_mul_powers (bit-reversed) and g16h_quotient.
+    let lg_lo = lg.min(LG_LO);
+    let lo = g16h::random(&mut rng, 1 << lg_lo);
+    let hi = g16h::random(&mut rng, 1 << (lg - lg_lo));
+    let want: Vec<_> = (0..n)
+        .map(|i| {
+            let kk = if lg == 0 { i } else { (i as u32).reverse_bits() as usize >> (32 - lg) };
+            host_fr::mul(&input[i], &host_fr::mul(&lo[kk & ((1 << lg_lo) - 1)], &hi[kk >> lg_lo]))
+        })
+        .collect();
+    let (lob, hib) = (buffer(&g16h::to_words(&lo)), buffer(&g16h::to_words(&hi)));
+    let mut prm = le(&[x.gpu_address(), lob.gpu_address(), hib.gpu_address()]);
+    prm.extend(le32(&[lg, lg_lo, 1, pad]));
+    let o = compare(
+        reps,
+        || {
+            write_words(&x, &g16h::to_words(&input));
+            dispatch_params(k, "g16h_mul_powers", &prm, &[&x, &lob, &hib], n, 256);
+            words(&x, 8 * n)
+        },
+        Some(&g16h::to_words(&want)),
+    );
+    must_be_exact(family, "g16h_mul_powers", &o);
+    let (b, cc, den) = (g16h::random(&mut rng, n), g16h::random(&mut rng, n), g16h::random(&mut rng, 1)[0]);
+    let want: Vec<_> = (0..n)
+        .map(|i| host_fr::mul(&host_fr::sub(&host_fr::mul(&input[i], &b[i]), &cc[i]), &den))
+        .collect();
+    let (bb, cbuf) = (buffer(&g16h::to_words(&b)), buffer(&g16h::to_words(&cc)));
+    let mut prm = le(&[x.gpu_address(), bb.gpu_address(), cbuf.gpu_address()]);
+    prm.extend(le32(&[n as u32, pad]));
+    prm.extend(le32(&host_fr::to_words(&den)));
+    let o = compare(
+        reps,
+        || {
+            write_words(&x, &g16h::to_words(&input));
+            dispatch_params(k, "g16h_quotient", &prm, &[&x, &bb, &cbuf], n, 256);
+            words(&x, 8 * n)
+        },
+        Some(&g16h::to_words(&want)),
+    );
+    must_be_exact(family, "g16h_quotient", &o);
+}
+
+/// `g16h`: B3's computeH kernels (fused NTT passes with threadgroup barriers, the power-table loop,
+/// the coset multiply, the quotient) on 2^lg elements, lg = log2(SP1_STRESS_N / 4) capped at 18
+/// (2^18 elements by default: three fused passes of 9, 7 and 2 levels, two of them strided).
+#[test]
+#[ignore = "GPU stress; run_stress.sh runs it"]
+fn stress_g16h() {
+    let lg = (elements() / 4).max(1).ilog2().min(18);
+    g16h_family(lg, reps(), "g16h");
+    report_memory("g16h");
+}
+
+/// A short run of the `g16h` family (3 reps, 2^12) in the normal test suite.
+#[test]
+fn stress_g16h_quick() {
+    g16h_family(12, 3, "quick-g16h");
 }
