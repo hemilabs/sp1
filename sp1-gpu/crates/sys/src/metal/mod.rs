@@ -62,6 +62,10 @@ pub mod lookback;
 pub mod dft;
 pub mod ntt_tables;
 
+// B3: gnark's Groth16 computeH (`sp1_groth16_compute_h`, the GPU hook gnark-ffi calls) over
+// risc0's Metal NTT; B5 hands it to gnark (`groth16_entry_points`).
+pub mod groth16_h;
+
 // T3: the zerocheck struct-layout probes of `layout_check.cu` (only the `ffi_layout` test calls
 // them); they panic as not ported until the MSL zerocheck structs exist (I3a/I3b).
 pub mod layout_probes;
