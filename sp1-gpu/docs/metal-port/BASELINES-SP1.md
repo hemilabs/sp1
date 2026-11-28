@@ -1294,3 +1294,45 @@ accepted, altered seal rejected).
   its gnark phase about 7.9 s, Generating proof 6.18 s, helper GPU-resident 4.29 GiB, lifetime 15.51 GiB, the
   Metal prover armed once, one GPU proof checked, no CPU fallback. Sampled peaks: SP1 group 20.50 GiB,
   server 20.43 GiB (its lifetime max 21.16 GiB, in the STARK programs), wired 20.71 GiB, no swap growth.
+
+### SB1's cost (W5, `notes/SB1.md` §5; the SIMD-group-barrier removal in the warp challenger)
+
+Item measurements of SB1 (M5 Max, load 2.7-10, not a quiet machine), old (`c371a7e04`) against new library,
+interleaved:
+- `challenger_replay_duplex_batch`, warp mode, 1000 programs: 389.5 → 392.1 µs per launch (median), **+0.7 %**,
+  the same sign in every round; the one-thread modes are unchanged (noise).
+- GKR device-round fix-and-sum launches (finalize included): within ±1.5 %.
+- Jagged eval stage at fixture scale (contains `bp_cached_interpolate_kernel_duplex` every round): 7.276 →
+  7.287 ms median, +0.15 % (noise).
+- **E2E** `stark_secs`, zkop-mix(3202), 24 GB tier (16 GiB budget, 2^27), V8's protocol, A B A B: W4b server
+  23.554 s, SB1 server **23.568 s** (median of 4 each), **+0.06 %**, inside A's own spread (0.22 %): no
+  measurable cost. The 2^28 tier was not A/B'd for SB1; the W5 gate's 2^28 `stark_secs` (below, all of W5
+  merged) is 18.69 / 18.95 s against the W4b gate's 18.52 s median and B6's 18.34-18.94 s.
+
+### W5 gate re-run (2026-11-28, `zkminer/metal` at `59a470175`)
+
+Gate runs on the merged tree (all of W5: B0-B6 and SB1), not item measurements. Release server built in
+`target-merge` at `59a470175` with Rust 1.100.0 and Go 1.26.11 (sha256 `211d74de2ab7bf5b…`, minimum macOS 26.0).
+Every run under exclusive `gpu-run --huge`, memguard running (no action), one heavy process at a time, load
+3.9-7.2 at the ends of the runs. Logs `scratch/sp1/W5/GATE/e2e/` (`wb-*`) and `scratch/sp1/W5/GATE/det/`.
+
+| Run | Prover | Proofs | `stark_secs` s | Groth16 job s (client, compressed + Groth16 from execution) | wrap by difference s | gnark phase s | helper lifetime peak GiB | helper GPU-resident GiB | group bound GiB |
+|---|---|---|---|---|---|---|---|---|---|
+| Worker path zkop-mix(3202), 2^28 (no budget: 28.08 GiB) | Metal helper (default) | 2 | 18.692 / 18.946 | **34.210 / 34.599** | 15.52 / 15.65 | 7.43 / 7.19 | 15.61 / 15.29 | 4.29 / 4.29 | **20.65 / 20.33** |
+| same, `SP1_METAL_GROTH16=cpu` (revert knob) | CPU gnark | 1 | 18.471 | 39.989 | 21.52 | 13.76 | 13.20 | — | 18.25 |
+| same, 24 GB tier (`--budget 16G`, 2^27), shipped default | CPU gnark (tier default) | 2 | 23.607 / 23.865 | 47.442 / 47.413 | 23.84 / 23.55 | 15.75 / 15.72 | 13.05 / 14.00 | — | 18.32 / **19.16** |
+
+Every proof verified, public values equal the execution's, 356-byte seal accepted, and the server log named
+the prover the test expected (`gnark with the Metal GPU hooks, in its helper (the Metal tier's default
+(groth16_gpu = true))`; `gnark CPU (SP1_METAL_GROTH16=cpu)`; `gnark CPU (the Metal tier's default
+(groth16_gpu = false))`). The 24 GB tier's highest bound, 19.16 GiB, is under zk-miner's 20.25 GiB 2^27 figure
+(1.09 GiB margin); the 2^28 Metal bound 20.65 GiB is under 21.75 GiB (1.10 GiB margin; B5's worst case
+21.19 GiB stands).
+
+B4's byte oracle at the gate (`GOMEMLIMIT=12GiB`, the circuit's shipped witness and the real wrap witness ×
+4 fixed blindings): **8/8 byte-equal on the helper's entry** (6.87-7.16 s wall per proof, peak footprint
+17.92 GB) and **8/8 on B4's entry** (gnark's solve with the full circuit, 12.8-12.9 s wall, 20.09 GB). Real
+randomness on the helper's entry: 2/2 verify with gnark and sp1-verifier, the 356-byte on-chain seal is
+accepted by `Groth16Verifier::verify` and the altered seal and public values are rejected. Not re-run at the
+gate: cold PSOs (B6's 17.07 / 17.24 s gnark phase stands), the 20× determinism (B6's 160/160), the 16 GiB Metal
+opt-in and the real `zkminer benchmark` (B6: Groth16 wrap 15.61 s).

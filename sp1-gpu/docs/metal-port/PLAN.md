@@ -1707,3 +1707,151 @@ The full report is the "W4b" section of zk-miner `docs/metal-port-notes/SP1-W4-G
     - the untracked `target-merge` (37 GB);
     - the 49 merged `deps/sp1-wt-*` worktrees.
   - Keep zk-miner's shared merge target (45 GB) for the fix rounds.
+
+## Errata after Wave 5 (2026-11-28)
+
+The W5→W6 gate ran on 2026-11-28, 00:37–01:35 local (07:37–08:35 UTC), on this fork at `59a470175` (the B6
+merge). PLAN §6 states no W5→W6 gate, so the workflow's bullets were used. **Verdict: PASSED.** The W5
+goal "total Groth16 under 5 s" is **not met** (E-W5-3); the gate does not take it as a blocker, because the
+bullets ask for B4's acceptance, the default flip and published numbers, and the Metal prover beats CPU
+gnark on every tier it is on. The plan body and the earlier errata are unchanged. Logs are in
+`scratch/sp1/W5/GATE/` (`GATE.log` is the index); per-item merge logs are in `scratch/sp1/W5/merge-<ID>.log`.
+
+- **E-W5-1. Merged (8 of 8). Nothing is unmerged.**
+  - SB1 `b9f67b43e` (no SIMD-group barriers; not a §6 row, E-W5-6);
+  - B0 `623c11f76`, B3 `766bc4372`, B1 `b607a9038`, B2 `b2e7fadc1`, B4 `8e6a4d1ac`, B5 `6c3278c1f`
+    (3 review rounds), B6 `59a470175`.
+  - Reuse: B0's headers, B2's MSM and B3's NTT are copies of risc0's Metal Groth16 prover (`5ac79f1c9`), with
+    attribution in the notes, re-tested against gnark and SP1's Rust references.
+- **E-W5-2. Gate bullets, each verified on the merged tree at this gate.**
+  - **PASS: B4's acceptance.** Fixed-randomness proofs byte-equal to CPU gnark: 8/8 on the helper's entry
+    (the product path) and 8/8 on B4's entry (2 witnesses × 4 blindings each). Real randomness: 2/2 verify
+    with gnark and sp1-verifier; the 356-byte on-chain seal is accepted by `Groth16Verifier::verify`, and
+    the altered seal and public values are rejected (`det/`).
+  - **PASS: B5's default flip with its revert knob.** On the 32-48 GB tier the server logs "Groth16 on
+    Metal: gnark's GPU prover in the Groth16 helper (the Metal tier's default (groth16_gpu = true))", and
+    the proofs are made by gnark's GPU prover. `SP1_METAL_GROTH16=cpu` gives "gnark CPU
+    (SP1_METAL_GROTH16=cpu)", a CPU proof, verified.
+  - **PASS: B6's numbers are published** (`BASELINES-SP1.md` § "Groth16", plus the gate's re-run and
+    SB1's cost appended there).
+  - **PASS: a full zkop-mix compressed + Groth16 proof through `sp1-gpu-server-metal` verifies.** B6's
+    worker-path test (`metal_worker_zkop_mix_compressed_and_groth16`) at 2^28, 2 of 2: verified, public
+    values equal the execution's, seal accepted.
+  - **PASS: the 24 GB tier still fits.** At the 16 GiB budget the shipped default is gnark's CPU prover;
+    2 of 2 proofs verified, with a group bound of 18.32 and 19.16 GiB against zk-miner's 20.25 GiB 2^27
+    figure.
+  - **PASS: SB1's audit has no open site and its M2 pack exists.** `metal_audit` gives `sbar=0` in all
+    six settings over 263 kernels, Groth16 kernels included; the pack's sha256 matches its note (E-W5-9).
+  - **PASS: no open P0.** No nondeterminism beyond the grind (16/16 byte-equal here, 160/160 in B6). No
+    gate failure: `make metal-gates` split per setting with `SP1_METALLIB` set gives **PASS** (every
+    step of O2, O0, Oz and the three auto-* settings, plus loops and prod; prod is "identical to the O2
+    kernels library built here"). T3 from a full run: **676 tests, 556 pass, 0 fail, 22 unported (the
+    PAR1/PAR2 tracegen kernels, as before), 98 ignored**. `sp1-gpu-sys` alone: 383 pass, 0 fail, 61
+    ignored (`free_live_blocks` passes in the heavy rerun). No unresolved R17-shape finding.
+  - Not re-run at this gate, covered at the merges: the cross-target and `SP1_GPU_BACKEND=none` checks,
+    `cargo fmt`, the per-item G-VAL, and clippy (not part of the B5 or B6 merge gates either).
+- **E-W5-3. W5's goal is not met** (from B5 and B6: E-W5-B5-1 and E-W5-B6-1 as proposed).
+  - Goal: "solve + prove 13.3 s → under 3 s; total Groth16 under 5 s with a warm persistent server".
+  - Measured warm: gnark phase **7.19-7.82 s** (gate 7.43 / 7.19 s at 2^28), of which "Generating proof"
+    (solve + prove) is 5.5-6.1 s.
+    - Split: process start plus pk/R1CS reads ~1.7 s; gnark's solve 3.4 s, GC-throttled under the helper's
+      12 GiB heap; computeH 0.4 s; G1 then G2 MSMs 1.7-2.0 s, one after the other; assembly and vk check ~0.3 s.
+  - CPU gnark in the same server: 13.76-13.80 s at 2^28 and 15.72-15.85 s at the 16 GiB budget, so Metal is
+    **1.84× and 2.07× faster**. Against PLAN §1's 22.7 s standalone figure it is 3.0× faster (different
+    bases, BASELINES).
+  - The in-process prover (4.2 s warm, B4) is the only placement under 5 s, and it holds 32 GiB after the
+    proof (B5), so it is not shipped.
+  - Carried to W6: overlap the G1/G2 MSMs, solve without the GC throttle where memory allows, a warm or
+    prestarted helper, and B1's latency-chain lead for the GPU solve (2.1-2.3 s against gnark's 1.65 s
+    unthrottled).
+- **E-W5-4. The 24 GB tier stays on CPU gnark** (E-W5-B5-2 and E-W5-B6-2 as proposed).
+  - The Metal Groth16 default is on from the 32 GB tier.
+  - On the 24 GB tier the opt-in Metal helper measures a 20.41-20.83 GiB group bound at the 16 GiB budget
+    (worst case 21.19 GiB), above zk-miner's 20.25 GiB 2^27 figure.
+  - The tier keeps `groth16_gpu = false` until ZS3 raises the 2^27 figure to **at least 21.5 GiB**,
+    measured on a real 24 GB Mac (the PARITY B5 row's "≥ 21.75" is annotated to this).
+  - X4/PAR10 are closed for the 32-48 GB and 64 GB+ tiers only. The 64 GB+ tier is not measured.
+- **E-W5-5. Memory method for Groth16** (E-W5-B5-3). Admission figures use the helper's
+  `ri_lifetime_max_phys_footprint`, which it logs at exit, plus the server's footprint at that time. They
+  do not use 1-second samples, which missed about 1.2 GiB of the helper's MSM peak.
+- **E-W5-6. Binding rule from SB1 for every later kernel item (W6 O*, W7 PAR*):** no SIMD-group barrier
+  orders threadgroup memory on Metal.
+  - compat.h's `__syncwarp`, `__syncwarp_device` and `tile.sync()` do not compile.
+  - `metal_audit.py`'s `sbar` check fails any `simdgroup_barrier`.
+  - Lanes exchange values through `simd_shuffle*`, or through a threadgroup barrier in uniform control flow.
+  - A device word that one lane overwrites is read only by that lane.
+  - SB1 was not a §6 row; it came from the M2 (applegpu_g14) fault in risc0 `f402661b0`.
+- **E-W5-7. Numbers that change W6 and W7** (gate runs, M5 Max, load 3.9-7.2).
+  - zkop-mix(3202) `stark_secs` at 2^28 with all of W5 merged: **18.69 / 18.95 s** (W4b 18.52 s median,
+    B6 18.34-18.94 s). SB1 cost nothing measurable end to end (+0.06 % at 2^27, B6 A/B; +0.7 % on the
+    warp-mode replay kernel).
+  - **E2E job latency** (worker path: execute, compressed, Groth16 wrap, both verified) at 2^28:
+    **34.21 / 34.60 s** with Metal Groth16, 39.99 s with the revert knob; at the 16 GiB budget (CPU
+    default) 47.41-47.44 s.
+  - Wrap by difference: 15.5-15.7 s with Metal, against 21.5 s with CPU. Real `zkminer benchmark` (B6):
+    Groth16 wrap 15.61 s against W4b's 22.15 s.
+  - Cold: the first helper after a new metallib or a cleared shader cache compiles the MSM PSOs. Its
+    gnark phase takes 17.07-17.24 s (G1 MSMs 10.6 s) and Setup 20.8 s. The worker's warm-up runs no
+    Groth16, so the first job pays this. O8's archive must include the B2/B3 kernels.
+  - Peaks:
+    - Helper GPU-resident: 4.29 GiB in every Metal proof.
+    - Helper lifetime peak: 15.25-15.85 GiB.
+    - Group bound at 2^28: 20.33 / 20.65 GiB here, 21.19 GiB worst case, against the 21.75 GiB figure.
+    - Group bound at 16 GiB with the CPU default: 18.32 / 19.16 GiB, against 20.25 GiB.
+  - For B1's solver: a multi-request server must count the helper's 4.29 GiB GPU-resident beside any core
+    shards it starts while the helper proves, because the helper's budget is taken once, at its start.
+  - New W6 leads: the five above (E-W5-3), plus a sort cache shared by B1 and B2 (about 30 ms), G2 GLV,
+    and registering gnark's slices for computeH (85 ms of copies).
+  - New W7 leads: PAR11 (PLONK) can reuse B2/B3. The `dft_bn254` and persistent-context MSM entry points
+    of `sp1-gpu-groth16`'s CUDA path stay unported and need an owner: PAR13 or PAR11.
+- **E-W5-8. New blockers.** No P0, and no blocker for W6. Follow-ups found at the merges (PARITY §2 "Added
+  at the W5 gate"):
+  - **(a) C1 / Linux CI.** gnark-ffi's `groth16-fixed-blinding` asserts macOS in `build.rs`, so upstream's
+    `--workspace --all-features` check and clippy on Linux fail there. Fix it before the fork's Linux CI
+    runs `--all-features`. zk-miner's Docker build is not affected.
+  - **(b)** The gnark-ffi dev-dependency on `sp1-gpu-sys` covers every macOS target, not only aarch64.
+  - **(c)** B2's host-registration leak on `Ok(false)`, and its error path, which can unregister before the
+    stream drains. These are failure paths only.
+  - **(d)** The minor env and log inconsistencies of B5 (`SP1_METAL_GROTH16_FREE_OS_MEMORY=false`, the
+    fallback exit line, the plan read twice near the 6 GiB threshold).
+  - **(e)** B6's worker-path test lacks the job path's `proof_commits_sha256` check.
+  - **(f)** zk-miner still bundles a pre-W5 server. A kit rebuild with this tree is needed before the Metal
+    Groth16 reaches users, and that gives ZS10 a new RC check.
+- **E-W5-9. Owner hardware outstanding.**
+  - **The SB1 M2 pack:**
+    - Path: `~/zkminer/scratch/sp1/W5/SB1/m2pack/sp1-sb1-m2pack.tar.gz`, sha256
+      `2c8c53a01b8bbe164e5ad4da40c17919d7afb2bdaea90124c00b8a8059c08f3c` (12.8 MB, re-hashed at the gate).
+    - How to run: `bash run.sh`, about 15-30 min (`--quick` runs steps 1-3). Run it on an M2 and, if one
+      is available, on an M1. Send back `results-sb1-*.tar.gz`.
+    - What it decides: an "old" FAIL confirms the fault for SP1, and any "new" FAIL reopens SB1. Until
+      then the fix is verified on the M5 only, where the old form never failed.
+  - A real 24 GB Mac, to measure the 2^27 group bound with the Metal helper (E-W5-4, ZS3/ZS12).
+  - A 64 GB+ Mac (the Metal Groth16 default there is not measured).
+  - Carried from E-W4b-6: 16/18 GB Macs, M1-M4 at 24 GB and an M4 Pro, a 32 GB Mac, macOS 26, a clean second
+    user with the real `install.sh --with-sp1-groth16` download, a testnet miner, Linux and Windows builds
+    (C1 OWNER-BLOCKED), and manual testing of `metal-3.1-v2`.
+- **E-W5-10. Owner decisions needed.**
+  - **(a)** Accept W5 with the "under 5 s" goal unmet (7.2-7.8 s warm; 1.8-2.1× CPU gnark) and carry it
+    to W6, or set a different Groth16 target.
+  - **(b)** Keep the 24 GB tier on CPU gnark until a real 24 GB Mac measures it (E-W5-4), or accept a
+    higher 2^27 admission figure (at least 21.5 GiB) without that hardware.
+  - **(c)** Run the SB1 M2 pack (E-W5-9) before any ship decision. It is the only check of SB1 on the
+    hardware class that motivated it.
+  - **(d)** Who owns the unported `sp1-gpu-groth16` CUDA entry points (`dft_bn254`, persistent MSMs):
+    PAR11 or PAR13.
+  - **(e)** Carried from E-W4b-7: KS1 stays OFF until F1 and G1 are fixed; F1's and G1's fix directions;
+    D2's 24 GB tier.
+- **E-W5-11. Disk.**
+  - 43 GiB free on `/System/Volumes/Data` after the gate runs, before cleanup.
+  - Deletable in this fork:
+    - `target-merge/debug` (19 GB), the gate's only debug use being the merge checks;
+    - `target-merge/x86_64-unknown-linux-gnu` (2.2 GB), rebuilt by the next cross-check;
+    - the 8 merged W5 worktrees `deps/sp1-wt-{SB1,B0,B1,B2,B3,B4,B5,B6}` (106 MB each; no targets left);
+    - the 49 older merged `deps/sp1-wt-*` worktrees.
+  - Keep `target-merge/release` (28 GB) for W6's merges.
+  - Deletable scratch:
+    - `scratch/sp1/W5/{B1/gates,B3/gates,SB1/gates,SB1/gates-final,B2/review-tests-r1/gates,GATE/gates/ir}`
+      (gate IR and libraries, 5.3 GB in all);
+    - `scratch/sp1/W5/B6/{home-kit,home,home-wb}`.
+  - Keep `scratch/sp1/W5/B1/prep` (2.6 GB, the R1CS prep data), `B4/` (fixtures and references) and
+    `SB1/m2pack`.

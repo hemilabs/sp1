@@ -21,6 +21,9 @@ The W3 items V0, V2, V3 and V6 added their own tables at their merges (end of §
 added H1f, V4 and T1b from their notes on `zkminer/metal` at `90504778c` (verbatim, after V6; T1b has no rows),
 and §2 "Added at the W3 gate" from the W3 merge reviews and the gate's own runs. V5 is not merged (PLAN
 "Errata after Wave 3"), so its rows are not here.
+The W5 gate on 2026-11-28 (`zkminer/metal` at `59a470175`) added B0-B4's tables from their notes, verbatim,
+after B5's (SB1 and B5 added theirs at their merges; B6 has none), marked the rows that B5 closes in their
+last column, and added §2 "Added at the W5 gate" from the W5 merge reviews and the gate's runs.
 
 ## 1. Rows from the W1 item notes
 
@@ -29,7 +32,7 @@ and §2 "Added at the W3 gate" from the W3 merge reviews and the gate's own runs
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
 | Backend selection | `SP1_GPU_BACKEND=cuda`, or nvcc auto-detection | `SP1_GPU_BACKEND=metal`, auto on aarch64 macOS, `BACKEND = "metal"` | none (platform). The policy arms are H3's. |
-| Groth16/R1CS GPU entry points | `None` on CUDA (gnark uses ICICLE/sppark only under `groth16-cuda`) | `None` | W5 (B items) |
+| Groth16/R1CS GPU entry points | `None` on CUDA (gnark uses ICICLE/sppark only under `groth16-cuda`) | `None` | W5 (B items) ; **W5 gate: closed by B5: on Metal `groth16_entry_points()` and `r1cs_solver_entry_points()` return the Metal hooks (B1-B3), armed in the Groth16 helper (B5 row, §1b)** |
 | Kernel build cache | CMake/nvcc object cache in `OUT_DIR` | content-keyed metallib cache in `OUT_DIR` plus `~/Library/Caches/sp1-gpu/metal` | none (build-only) |
 
 ### H1a (`notes/H1a.md`)
@@ -78,7 +81,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Getter → kernel resolution | getter returns the `__global__` address | getter returns a tagged id into `KERNELS`; unknown pointer → panic | none (mechanism) |
 | Live getters without an MSL kernel (175 today) | all implemented | `Unported`; launching one panics with its name | K1, X1–X5, I1–I6, G0/PAR1–PAR4 per kernel ; **W2 gate: 177 live, 149 ported, 51 unported (PAR1–PAR4, §1b)** |
 | Off-path getters (2 test-only, 90 unreferenced) | implemented | `Unported` | PAR13 |
-| GPU SNARK entry points (45) | CUDA (groth16/plonk crates, behind their `cuda` feature) | not exported; off the server path while `sp1-recursion-gnark-ffi/cuda` is off; deferred in the audit | W5 (22, Groth16), W7 (23, PLONK) |
+| GPU SNARK entry points (45) | CUDA (groth16/plonk crates, behind their `cuda` feature) | not exported; off the server path while `sp1-recursion-gnark-ffi/cuda` is off; deferred in the audit | W5 (22, Groth16), W7 (23, PLONK) ; **W5 gate: W5 ported the gnark hook path (HIP/SYCL `sp1_groth16_*`, `sp1_r1cs_solver_*`; B1-B3 rows below). The 22 Groth16 symbols of `sp1-gpu-groth16`'s CUDA path (persistent-context MSMs, `dft_bn254`) stay unported and off-path: PAR13 / PAR11 (B2, B3 rows)** |
 
 ### H3 (`notes/H3.md`)
 
@@ -94,7 +97,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Trace prefetch (`SP1_GPU_TRACE_PREFETCH_MIB`) default | 4096 MiB above 24 GiB | 0 | PAR8 (O13 zero-copy first) |
 | Preprocessed-data cache (`SP1_GPU_PREP_CACHE_MIB`) default | 2048 MiB above 24 GiB | same rule on the working-set budget | none (V1′/V2 check G-BUD) |
 | Host codewords, `SP1_GPU_TRACEGEN`, merkle compress block, `CUDA_VISIBLE_DEVICES` | — | = CUDA | none |
-| GPU Groth16 / PLONK crates' `cuda` feature | GPU paths | `compile_error!` on macOS | W5 / PAR11 |
+| GPU Groth16 / PLONK crates' `cuda` feature | GPU paths | `compile_error!` on macOS | W5 / PAR11 ; **W5 gate: unchanged (`compile_error!`); Metal Groth16 runs through gnark-ffi's hooks instead (B4, B5); PLONK stays PAR11** |
 
 ### V1′ (`notes/V1p.md`)
 
@@ -107,7 +110,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Shrink/wrap trace buffers | allocated at start-up | on first use | PAR8 |
 | `drop_ldes`, `recompute_gkr` defaults | on only for small cards | on, every tier (env overrides) | PAR8 |
 | Compress prover stream (`SP1_GPU_RECURSION_STREAM`) | own stream above 30 GB | single stream (env overrides) | PAR7 |
-| GPU Groth16 (`groth16_gpu`) | above 16 GB | false | W5 |
+| GPU Groth16 (`groth16_gpu`) | above 16 GB | false | W5 ; **W5 gate: closed by B5 for the 32-48 GB and 64 GB+ tiers (tier `groth16_gpu = true`: the Metal GPU prover in the Groth16 helper; `SP1_METAL_GROTH16=cpu` reverts). The 24 GB tier stays false (PLAN E-W5-4; B5 row "24 GB-tier Groth16 prover")** |
 | Core workers | 4, or 8 with own stream and 48 GiB host RAM | 1 (env overrides) | PAR8 |
 | Recursion prover workers / buffers | 8 / 8 | 1-2 / 1-2 (env overrides) | V3, PAR8 |
 | Core engine buffer | 4 | 1-2 (env overrides) | V3 |
@@ -119,7 +122,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Host global allocator (`sp1-gpu-host-alloc`) | mimalloc at ≥ 64 GiB RAM (Linux), keep-warm at ≥ 128 GiB | system allocator on macOS, explicitly; `SP1_HOST_ALLOCATOR` overrides; a forced mimalloc gets no large-block cache (limit 0) | PAR8 |
 | Host memory the wrap decisions read (`host_memory::available()`) | `MemAvailable`, capped by cgroup v2 | min(budget free bytes, budget − `phys_footprint`), registered by the Metal builder | V5 |
 | Give back recycled event buffers before the final wrap | below 64 GiB available | below 64 GiB of the Metal figure: on every Mac budget below 64 GiB | V5 |
-| CPU Groth16 helper Go heap limit (`GOMEMLIMIT`) | below 18 GiB available | below 18 GiB of the Metal figure (16 GiB budget: yes; this Mac's 28 GiB: no) | V5, W5 |
+| CPU Groth16 helper Go heap limit (`GOMEMLIMIT`) | below 18 GiB available | below 18 GiB of the Metal figure (16 GiB budget: yes; this Mac's 28 GiB: no) | V5, W5 ; **W5 gate: rule kept for the CPU helper; the Metal GPU helper uses a fixed 12 GiB (B5 row "Groth16 helper Go heap")** |
 | GPU Groth16 / PLONK wrap host-memory check, helper prestart | `mem_available` from `MemAvailable` | the Metal figure; reached only when `SP1_GROTH16_GPU`/`SP1_PLONK_GPU` forces a GPU wrap (`groth16_gpu = false`) | W5 |
 | Shrink / wrap prover objects | built at start-up | built at start-up (trace buffers lazy) | V3, PAR8 |
 | Shrink setup at engine start (`ShrinkProver::new`) | at start-up | at start-up, in compressed mode too: one 128 MiB shrink buffer; shrink pk kept on budgets ≥ 24 GiB | V3, PAR8 |
@@ -436,7 +439,7 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
 | Hybrid components (`SP1MetalHybridProverComponents`, server `SP1_METAL_HYBRID=1`) | — (all four provers on the GPU) | **bring-up only, opt-in**: Metal core prover, CPU compress/shrink/wrap provers (`CpuSP1ProverComponents`'s types), one CPU STARK at a time, 1 recursion worker; the 24 GB tier's `shrink_persistent_pk = false` / `SP1_WRAP_PERSISTENT_PK=0` apply to the CPU shrink/wrap provers too (same unified pool; review measured ~5.7 s per proof for −2.7 GiB idle footprint, one run each); `experimental` `without_vk_verification` as on the Metal builder; without the variable the server is unchanged (all-Metal provers) | V4 (Metal compress), V5 (Metal wrap); the hybrid cannot score (E9) |
-| Groth16 prover on Metal (S11) | GPU helper above 16 GB, else gnark (HIP in-process with hooks) | gnark CPU prover in the self-hosted CPU helper (`groth16_gpu = false`, no GPU hooks) | W5 (B5 flips it) |
+| Groth16 prover on Metal (S11) | GPU helper above 16 GB, else gnark (HIP in-process with hooks) | gnark CPU prover in the self-hosted CPU helper (`groth16_gpu = false`, no GPU hooks) | W5 (B5 flips it) ; **W5 gate: closed by B5 on the 32 GB+ tiers (gnark's GPU prover on the Metal hooks in the helper); the 24 GB tier keeps this row's behaviour** |
 | `groth16-cuda` / ICICLE (S9) | opt-in feature | `compile_error!` on macOS (`gnark-ffi/src/lib.rs`) | none (approved exception) |
 | `host_memory::available()` without a registered query (S10) | `/proc/meminfo` `MemAvailable` capped by cgroup v2 headroom | macOS: Mach VM statistics (`free_count`, which includes the speculative pages, + inactive; purgeable not added, as those pages sit in the active/inactive queues; = `vm_stat` free + speculative + inactive); no cgroups on macOS. The Metal server still answers from its V1′ query. **Behaviour change for macOS processes without the Metal query** (CPU-only provers, T2′ CPU fixture capture, CPU reference runs, the gnark CPU helper's caller): the figure was `None` before V2, so now sp1-prover's `release_recycled_event_buffers_if_short` (`worker/prover/recursion.rs`) fires whenever the Mach figure is below 64 GiB (always on a Mac with less than 64 GB of RAM), `default_record_turns` (`worker/prover/core.rs`, via `available_on_any_host`) takes its memory term from it, and `groth16_bn254`'s CPU helper heap limit / keep-circuit choices read it. No proof bytes change; CPU baselines on a Mac may shift (E-W0-10) | none (baseline owners: re-capture CPU timings after V2 if compared against pre-V2 runs) |
 | Final-wrap queue directory and slot count (S10) | `/run/lock` (else `/dev/shm`, temp dir); slots from `MemTotal` | macOS: `/private/tmp` (host-wide; slot files 0666), slots from `hw.memsize` | none |
@@ -459,7 +462,7 @@ I3b's two rows that change §1 / §2 rows are applied there (H3 table row "Zeroc
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
 | Release of the GPU prover's cached memory **before** gnark (`device_caches::set_release_before_groth16`, `SP1_METAL_RELEASE_BEFORE_GROTH16=0` turns it off) | before a GPU helper only (`gpu_trim_memory_pool` / `device_caches::release` in `gpu_device`); nothing before the CPU prover, whose memory is the host's, not the card's | macOS + Metal only: `device_caches::release()` under the final-wrap slot in `prove_isolated_json`, before the CPU helper or the in-process gnark prover, also after (unchanged). Measured: GPU-resident 7.35 → 0.59 GiB (24 GB tier) / 10.52 → 2.09 GiB (32-48 GB tier); server `phys_footprint` during gnark 14.19 → 11.1–11.3 / 20.0 → 14.4 GiB; group peak in the gnark phase 28.68 → 24.3–25.2 / 33.49 → 28.84 GiB; the next proof re-uploads its device caches | none (no CUDA equivalent: unified memory); B5 re-measures with the Metal Groth16 |
-| Groth16 CPU prover placement on Metal | CPU helper process (`prove_isolated`), in-process only with GPU hooks / `SP1_GROTH16_IN_PROCESS` | unchanged: the self-hosted CPU helper, on every tier. In-process measured +18–20 GiB held by the server for its life (29.6–34.0 GiB), helper peak 13.0–14.5 GiB returned at exit | none; B5 chooses again for the Metal Groth16 |
+| Groth16 CPU prover placement on Metal | CPU helper process (`prove_isolated`), in-process only with GPU hooks / `SP1_GROTH16_IN_PROCESS` | unchanged: the self-hosted CPU helper, on every tier. In-process measured +18–20 GiB held by the server for its life (29.6–34.0 GiB), helper peak 13.0–14.5 GiB returned at exit | none; B5 chooses again for the Metal Groth16 ; **W5 gate: closed by B5: the Metal prover also runs in the helper process, chosen by measured peak memory (B5 row "GPU Groth16 prover and placement")** |
 | CPU helper Go heap limit on Metal (`GOMEMLIMIT` from `host_memory::available()`) | from `MemAvailable` / cgroup headroom | from V1′'s budget − `phys_footprint` query, which is 0–5.4 GiB at the final wrap, so the helper is always limited to 12 GiB and warns "likely OOM-killed" (spurious). Measured cost: solve 3.5 vs 1.8 s, gnark phase 18.3 vs 16.7 s; unlimited helper peaks 16.0 GiB instead of 13.0 | V3 / ZS3 (whether the CPU heap counts against the GPU budget) |
 | Helper process name | `sp1-groth16-cpu` (`prctl PR_SET_NAME`) | the binary's name (`sp1-gpu-server-metal`; macOS cannot rename a process); the command line carries `--sp1-groth16-cpu-helper` | ZS2 (the macOS reaper must tell the helper by its arguments) |
 
@@ -538,7 +541,55 @@ Closes: §1 "GPU Groth16 (`groth16_gpu`)" (W1 row) for the 32-48 GB and 64 GB+ t
 | Groth16 helper Go heap (`GOMEMLIMIT`) | CPU helper rule: available − 2 GiB below 18 GiB available | Metal GPU helper: 12 GiB (Metal buffers come on top; helper lifetime max 17.35-17.41 GiB uncapped → 15.25-15.85 GiB at 12 GiB with the freed heap returned before the MSMs, +1.6 s), none from 24 GiB available (64 GB+ Macs, not measured); user `GOMEMLIMIT` wins | none |
 | Allocator cache in the Groth16 helper | n/a | 1 GiB (`SP1_METAL_POOL_CACHE_BYTES` overrides): peak GPU-resident 5.74 → 4.61 GB per proof, no time change | none |
 | Helper cold start | prestarted GPU helper (CUDA) | first helper proof after a new metallib (or a cleared shader cache) compiles the MSM PSOs: G1 MSMs 8.67 s instead of 0.92 s, once; a rebuilt binary with the same kernels starts warm (OS shader cache) | O8 (archives) |
-| 24 GB-tier Groth16 prover | n/a | **gnark's CPU prover (tier `groth16_gpu = false`)**: at the 16 GiB budget the Metal helper's group bound is 20.43-20.58 GiB measured (worst case 21.19 GiB; 20.80-21.60 before fix round 2) against 18.14-20.11 GiB for the CPU helper (its heap follows the reported available memory, which varies run to run) and zk-miner's 20.25 GiB 2^27 admission figure; `SP1_METAL_GROTH16=helper` opts in (18.1 s vs 26.4 s per proof). Only the GPU budget was simulated (36 GB host) | ZS3 (raise the 2^27 figure to ≥ 21.75 GiB, then flip), B6 |
+| 24 GB-tier Groth16 prover | n/a | **gnark's CPU prover (tier `groth16_gpu = false`)**: at the 16 GiB budget the Metal helper's group bound is 20.43-20.58 GiB measured (worst case 21.19 GiB; 20.80-21.60 before fix round 2) against 18.14-20.11 GiB for the CPU helper (its heap follows the reported available memory, which varies run to run) and zk-miner's 20.25 GiB 2^27 admission figure; `SP1_METAL_GROTH16=helper` opts in (18.1 s vs 26.4 s per proof). Only the GPU budget was simulated (36 GB host) | ZS3 (raise the 2^27 figure to ≥ 21.75 GiB, then flip), B6 ; **W5 gate: notes/B5.md and B6.md say ≥ 21.5 GiB (21.19 GiB worst case plus margin); PLAN E-W5-4 takes 21.5 GiB as the floor, measured on a real 24 GB Mac** |
+
+### B0 (`notes/B0.md`, W5, merged at `623c11f76`; BN254 headers)
+
+| Feature | CUDA | Metal (B0) | Parity item |
+|---|---|---|---|
+| BN254 Fq/Fq2 and G1/G2 headers | `sys/include/fields/bn254_fq_t.cuh`, `bn254_fq2_t.cuh` / `bn254_fp2_t.cuh`, sppark `fp_t`/`fp2_t` and point types (MSM) | `metal/include/bn254/{bn254,bn254_fast,bn254_g12}.h` (risc0 copy), bit-exact vs gnark-crypto and SP1's Rust | none (ported); used by B1–B4 |
+| BN254 Fr for Groth16 | sppark `fr_t` | F2's `bn254_t` plus the layout-identical `bn254::Fr`/`FrF` (bits checked equal) | none |
+| Jacobian infinity bytes | sppark / Rust (1, 1, 0) | `Jacobian::inf()` = (0, 0, 0) | none: compare by Z = 0 (documented) |
+
+### B1 (`notes/B1.md`, W5, merged at `b607a9038`; R1CS / witness solve)
+
+| Feature | CUDA | Metal (B1) | Parity item |
+|---|---|---|---|
+| GPU R1CS solver (`sp1_r1cs_solver_*`) | cooperative kernel with grid sync per layer phase (`r1cs_solver.cu`), HIP per-layer mode | multi-pass: per-layer dispatches + single-threadgroup runs of small layers; checks in the A/B/C pass | none (ported); armed by B5 |
+| Solver error semantics | zero divisor stores −A; coeff 0 → 0; InvE low 64 bits; Split ≥ p silently; unknown hint skipped; first CAS index | gnark's (table in notes/B1.md); smallest failing index | deviation from CUDA toward gnark (approved by "witness equal to gnark's"); no item |
+| Prep-file validation | trusted | every id/offset checked at create | none |
+| `SP1_METAL_R1CS_RUN`, `_RUN_DESCS`, `_RUN_CALLS` | — (CUDA: `SP1_R1CS_BLOCK`, `SP1_R1CS_BLOCKS_PER_SM`) | Metal-only schedule knobs (default 32 R1Cs / 128 hint calls per run layer) | none (Metal-only tuning) |
+| Solve speed | 1.2 s on a 5090 (header comment) | 2.1–2.3 s on M5 Max vs gnark CPU 1.65 s | W6 lead above; B5/B6 choose the default by measurement |
+
+### B2 (`notes/B2.md`, W5, merged at `b2e7fadc1`; G1/G2 MSM)
+
+| Feature | CUDA / HIP | Metal (B2) | Parity item |
+|---|---|---|---|
+| Groth16 G1/G2 MSM (gnark hooks `sp1_groth16_msm_g1/_g2`) | HIP/SYCL `lib/groth16/groth16.cu`; CUDA proves Groth16 with gnark/icicle | `src/metal/msm.rs` `groth16_msm_g1/_g2` (risc0 tuned MSM), bit-equal results to gnark; registered by B5 | B5 (wiring), PAR10 |
+| Persistent-context MSMs `sp1_bn254_msm_*`, `sp1_bn254_g2_msm_*` (sp1-gpu-groth16 `cuda` feature) | CUDA sppark / HIP GLV | not ported (off the gnark hook path; 45 off-path entry points unchanged) | W5 B5 decides / PAR13 |
+| G2 GLV MSM | HIP `bn254_g2_msm_hip.cu` | not used (risc0's Booth + length order instead) | W6 lead |
+| MSM knobs | `SP1_GROTH16_MSM_WINDOWS_PER_PASS` (HIP) | `SP1_METAL_MSM_{DENSE,NOCOPY,PIECE_BYTES,VERBOSE,LIB}` (window groups from the piece budget) | none (documented) |
+
+### B3 (`notes/B3.md`, W5, merged at `766bc4372`; computeH)
+
+| Feature | CUDA | Metal (B3) | Parity item |
+|---|---|---|---|
+| Groth16 computeH (gnark hook `sp1_groth16_compute_h`) | HIP/SYCL `lib/groth16/groth16.cu`; CUDA proves with sp1-gpu-groth16 (sppark `dft_bn254`) / icicle | `metal/kernels/groth16_h.metal` + `src/metal/groth16_h.rs`, bit-equal to gnark (incl. the SP1 wrap circuit); not wired into gnark-ffi until B5 | B5 (wiring), PAR10 |
+| computeH constants | not checked | checked on the host; inconsistent → 3 (stricter; gnark's domains pass) | none (documented deviation) |
+| computeH twiddles | two tables (w^j, w^-j) | one table (w^-j = -w^(n/2-j)), 2^12 coset window | none (same values) |
+| `dft_bn254` entry points (CUDA Rust Groth16 / PLONK) | sppark | not ported (off-path) | B5 decision / PAR11 |
+
+### B4 (`notes/B4.md`, W5, merged at `8e6a4d1ac`; proof assembly)
+
+| Feature | CUDA / HIP / SYCL | Metal (B4) | Parity item |
+|---|---|---|---|
+| Groth16 proof assembly + serialisation | HIP/SYCL: gnark-ffi `proveGroth16Gpu` (Go) on their hooks; CUDA: `sp1-gpu-groth16` Rust (`proof.rs`) in `groth16_gpu_helper` | gnark-ffi `proveGroth16Gpu` (Go) on the Metal hooks; byte-equal to CPU gnark in fixed-randomness mode; armed by B5 | B5, PAR10 |
+| Fixed-randomness test mode | none (CUDA's Rust prover has `GROTH16_ZERO_BLIND=1`, r = s = 0, in all builds) | `SP1_GROTH16_FIXED_BLINDING`, only with gnark-ffi's feature `groth16-fixed-blinding` (Go tag, macOS); product builds unchanged | none (test-only) |
+| `metal_groth16_entry_points()` | — | Metal-only accessor (sys `lib.rs`), not registered by default | B5 |
+
+### B6 (`notes/B6.md`, W5, merged at `59a470175`)
+
+No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BASELINES-SP1.md` § "Groth16".
 
 ## 2. Rows from the W1 reviews
 
@@ -612,7 +663,7 @@ now.
 | Non-executable installed server | n/a | reported as `CudaClientError::DownloadIO(PermissionDenied)` although nothing is downloaded (mirrors upstream's `new_download_io`) | ZS1 (message) | V0 review |
 | macOS host memory figure (`macos_host::available()`, V2) | `/proc/meminfo` | `host_statistics64` is rate-limited per process: after about 3 calls the kernel returns a cached figure for about 1 s, so the figure can be up to about 1 s stale; callers read it about once per proof | V3 / ZS3 (document; do not poll it) | V2 review |
 | V2 row "`/dev/shm`, `oom_score_adj`, cgroup OOM counts (unchanged, now tested)" | used | only the default root (`/dev/shm` → temp dir) and the host tag have a macOS test; the `oom_score_adj` no-op and `cgroup_limit_hits() == None` are not tested on macOS | V2 follow-up (wording or tests) | V2 review |
-| Hybrid device-cache releaser | the builder's releaser also calls `release_groth16_gpu_r1cs_solver()` | the hybrid's releaser omits it (a no-op on Metal today: no GPU R1CS solver is registered) | W5 / B5 (add it back in both places) | V2 review |
+| Hybrid device-cache releaser | the builder's releaser also calls `release_groth16_gpu_r1cs_solver()` | the hybrid's releaser omits it (a no-op on Metal today: no GPU R1CS solver is registered) | W5 / B5 (add it back in both places) ; **W5 gate: closed by B5 (`prover_components/src/hybrid.rs` releases the GPU R1CS solver)** | V2 review |
 | Release before gnark and the helper's `GOMEMLIMIT` (V6) | n/a | Metal returns the freed shared-buffer pages asynchronously (about 0.5 s), so `host_memory::available()` read right after the release still sees the pre-release `phys_footprint`: the heap limit and the "likely OOM-killed" warning use a figure 6.6-6.8 GiB too high. No outcome changes today (12 GiB floor). The code comment says the opposite | V6 follow-up / B5 (wait for the footprint to settle, or subtract the released bytes; fix the comment) | V6 reviews |
 | `SP1_METAL_RELEASE_BEFORE_GROTH16` | — | only the exact strings `0` and `false` disable it (`FALSE`, `off`, `no`, empty do not) | PAR13 (env audit) | V6 review |
 | `SP1_METAL_TRACE_BUFFERS` out of range or not a number | — | ignored without a log line; the tier's count is used | PAR13 (warn) | V3 review |
@@ -631,6 +682,24 @@ now.
 | `idle_trace_buffers::release()` in tests | n/a | process-global: a test calling it frees every registered pool's idle buffers in that test binary, and the unit test fails if another test calls it concurrently | none (test hygiene; one caller today) | V7 review |
 | Worker-protocol coverage of V8's benchmark | n/a | V8 scores zkop-mix alone; the real worker scores it after the canary, the fibonacci warm-up spec and the benchmark suite (one Groth16 wrap), holding their keys. Footprint with those keys, scoring after a Groth16 and the client's own footprint are not measured | ZS4 / ZS10 (measure in the worker) | V8 review |
 | 36 GB Mac with the 2^27 full 24 GB-tier settings (W3b gate) | n/a | zkop-mix(3202) `stark_secs` median 22.425 s (22.40-22.58 s), GPU-resident 13.74 GiB, `phys_footprint` lifetime max 16.03 GiB, no memguard action (load 6.7 → 5.8) | owner decision E-W3-9(a) | W3b gate |
+
+### Added at the W5 gate (2026-11-28), from the W5 merge reviews and the gate runs
+
+| Feature | CUDA | Metal (merged tree) | Parity item | Found in |
+|---|---|---|---|---|
+| PAR10 / X4 Groth16 default (`groth16_gpu`) | GPU Groth16 above 16 GB (sppark helper) | Metal GPU Groth16 (gnark on the Metal hooks, in the helper) is the default on the 32-48 GB and 64 GB+ tiers; the 24 GB tier keeps gnark's CPU prover. Revert knob `SP1_METAL_GROTH16=cpu` (gate: 2^28 job made by the CPU prover, verified, 39.99 s vs 34.21-34.60 s) | PAR10 closed for the 32 GB+ tiers; the 24 GB tier waits on ZS3/ZS12 (E-W5-4) | W5 gate |
+| `groth16-fixed-blinding` feature on non-macOS targets | n/a | gnark-ffi `build.rs` asserts macOS when the feature is on, so `cargo check/clippy --workspace --all-features` on Linux (upstream `pr.yml`) fails in that build script; zk-miner's Docker build (C1) does not use `--all-features` | C1 / B4 follow-up (on non-macOS leave the Go tag out with a `cargo:warning`) | B4 review |
+| gnark-ffi dev-dependency on `sp1-gpu-sys` | n/a | `cfg(target_os = "macos")`, not macOS + aarch64: on x86_64 macOS (or a forced CUDA/HIP backend) the gnark-ffi tests need nvcc | B4 follow-up (gate on aarch64, as the sp1-cuda capture test does) | B4 review |
+| MSM host-input registration when Metal refuses the pages (`HostInput::new`, `register_host` → `Ok(false)`) | n/a | the unbacked registration is never removed: one entry leaks per refused call, and a later overlapping `register_host` (B5's planned one-time pk registration) would get `AlreadyRegistered`. Hook calls still work through the copy | B2 follow-up | B2 review |
+| MSM error path (`msm_windows` / `msm_host`) | n/a | an early `?` after enqueued launches returns without `stream.synchronize()`; the host inputs are then unregistered while the GPU may still read them. Failure paths only | B2 follow-up (synchronize before drop on error) | B2 reviews |
+| MSM bounds guards (`bn254_msm_bucket_piece`, `bn254_msm_len_scatter`) | n/a | out-of-range indices are skipped silently (as risc0), no fault word (PLAN 4.11) | B2 follow-up (convention) | B2 review |
+| MSM G-DET coverage at O0 / auto-O0 | n/a | the `g2-65536-groups` stress case (15 window groups, not the default configuration) did not finish within 10 minutes on the final code | B2 follow-up / O8 | B2 review |
+| `SP1_METAL_GROTH16_FREE_OS_MEMORY` | — | only the exact value `0` turns the helper's heap return off (`false` does not), unlike `SP1_GROTH16_GPU` | PAR13 (env audit) | B5 review |
+| Helper exit line after a GPU → CPU fallback | n/a | still prints "peak GPU-resident X GiB" after a refused allocation fell back to gnark's CPU prover (the proof verifies). The server cannot reach it (6 GiB minimum) | B5 follow-up (wording) | B5 review |
+| Server "Groth16 prover:" log vs the per-proof plan | n/a | the log and `prove_isolated_json` each read the Metal budget; near the 6 GiB threshold the logged plan can differ from the one used (tests assert the prover per proof) | B5 follow-up | B5 review |
+| First Groth16 after a new metallib or a cleared shader cache | prestarted GPU helper | MSM PSO compile on the first helper proof: cold-PSO gnark phase 17.07-17.24 s vs 7.19-7.82 s warm (B6); the worker's warm-up runs no Groth16, so the first job pays it | O8 (archives with the B2/B3 kernels) / zk-miner warm-up | B5, B6 |
+| Worker-path test (`metal_worker_bench`) Groth16 checks | n/a | no `proof_commits_sha256` check (the worker's job path has one; `Groth16Verifier::verify` falls back to Blake3 public-input hashing); CPU mode asserts zero GPU markers but not a positive CPU line | B6 follow-up (test) | B6 review |
+| Warm Metal Groth16 tail on a loaded machine | n/a | 1 of 7 warm 2^28 proofs in the B6 perf review took 10.69 s in the gnark phase (computeH 1.40 s, solve 4.64 s) at load 7.8, against 7.4-7.6 s | W6 (record the load beside timings) | B6 review |
 
 ## 3. Getter status (generated)
 
