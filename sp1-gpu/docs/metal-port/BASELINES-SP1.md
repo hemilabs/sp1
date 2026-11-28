@@ -1181,3 +1181,116 @@ fix-round-4 runs at the same budget (26.46-28.50 s, 5.09-5.21 GiB, group peak 18
   pass (291 files), `cargo check` cuda / hip / sycl pass (21-22 s each; sp1-sdk now in the check set). Linux
   cross check of sp1-gpu-sys and sp1-recursion-gnark-ffi pass; `cargo +1.97.1 fmt --check` clean on the
   touched crates. The Linux and Windows builds are still OWNER-BLOCKED (E-W1b-1).
+
+---
+
+## Groth16 (W5 B6, 2026-11-28): Metal Groth16 vs CPU gnark, cold and warm, memory, determinism
+
+Item measurements of B6 (`notes/B6.md`), not a gate run. Tree: `zkminer/metal` at `6c3278c1f` (W5 B0-B5 and
+SB1 merged; B5's shipped defaults: gnark's GPU prover on the Metal entry points **in the server's Groth16
+helper** on the 32 GB+ tiers, gnark's CPU prover on the 24 GB tier unless `SP1_METAL_GROTH16=helper`).
+Release server built in `deps/sp1-wt-B6` with Rust 1.100.0 and Go 1.26.11 (sha256 `e14975b9c7bbf161…`,
+minimum macOS 26.0). Machine of §0, macOS 27.2.1, memguard running (no action in any run below), every run
+under exclusive `gpu-run --huge`, one heavy process at a time. **Not a quiet machine:** one-minute load
+average 2.3-7.9 at the start of the runs. Logs `scratch/sp1/W5/B6/logs/` (`g16-*`, `wb-*`, `det20-*`),
+`scratch/sp1/W5/B6/kitlogs/` (the real `zkminer benchmark`); per-proof tables by `tools/b6sum.py`.
+
+Terms:
+- **gnark phase** = the server's "Proving Groth16 with ... helper" line to the helper's exit line
+  (`Groth16 helper: lifetime peak ...`): helper start, pk + stripped-R1CS reads, solve, prove, the proof's
+  check against the vk, exit. This is what PLAN §6 W5 calls "Groth16"; the client figures below add the
+  STARK part of the request (core + compress, shrink + wrap STARK).
+- **Generating proof** = gnark-ffi's own line: solve + computeH + MSMs + assembly + vk check, without the
+  reads and the process start.
+- **wrap (by difference)** = client Groth16 − client compressed, the zk-miner worker's wrap figure
+  (shrink + wrap STARK + gnark phase).
+- **Group bound** = helper `ri_lifetime_max_phys_footprint` + the server's `phys_footprint` at that time
+  (B5's method, PLAN E-W5-B5-3 as proposed); peaks in GiB.
+
+### Groth16 time, warm (shader cache warm; every proof is a new helper process)
+
+| Setting | Prover | n | gnark phase s | Generating proof s | solve / computeH / G1 MSMs / all MSMs s | reads (R1CS + pk) s | client Groth16 s, zkop-mix(200) | wrap by difference s, zkop-mix(3202) |
+|---|---|---|---|---|---|---|---|---|
+| 2^28 tier (28.08 GiB budget) | **Metal helper** (default) | 7 | **7.43-7.56** (first proof of a newly built binary: 8.54) | 5.70-5.82 (6.21) | 3.35-3.41 / 0.39 / 1.10-1.28 / 1.89-2.03 | 1.64-1.69 (2.26) | **17.67-17.70** (first in a new server: 19.52) | **14.86-15.79** (4 proofs) |
+| 2^28 tier | CPU gnark (`SP1_METAL_GROTH16=cpu`) | 3 | 13.76-13.80 | 12.01-12.09 | — | 1.65-1.68 | 23.85-23.91 | — |
+| 24 GB tier (16 GiB budget) | Metal helper (opt-in, `SP1_METAL_GROTH16=helper`) | 5 | **7.44-7.82** | 5.75-6.09 | 3.34-3.42 / 0.38-0.43 / 1.18-1.54 / 1.98-2.29 | 1.63-1.83 | **18.27-18.47** | 15.15-16.25 (2 proofs) |
+| 24 GB tier | CPU gnark (the tier's default) | 3 | 15.75-15.85 | 14.08-14.13 | — | 1.61-1.65 | 26.35-26.45 | — |
+
+Derived: the Metal gnark phase is **1.84×** faster than CPU gnark in the same server at 2^28 (7.50 vs 13.78 s,
+mid-range) and **2.07×** at the 16 GiB budget; against PLAN §1's CPU figure of **22.7 s per proof** (standalone
+gnark with the full R1CS read, 9.3 s of it) it is **3.0×**, and against the 21-23 s gnark figure of earlier
+waves 2.8-3.1×. Client Groth16 per proof: **−6.2 s** at 2^28, **−8.0 s** at 16 GiB.
+
+The rest of the 17.7 s request at 2^28: core + compress of zkop-mix(200) 2.25-2.31 s, shrink + wrap STARK
+7.63-7.89 s (8.40 s in a server's first Groth16), the release before gnark 2-14 ms.
+
+### Groth16 time, cold
+
+| Case | gnark phase s | G1 MSMs s | client Groth16 s (zkop-mix(200)) | note |
+|---|---|---|---|---|
+| Cold PSOs (`MTL_SHADER_CACHE_SIZE=0`, every helper compiles its MSM/NTT pipelines), 2 proofs | **17.07 / 17.24** | 10.63 / 10.70 | 33.45 (first, incl. the server's own cold STARK PSOs) / 28.09 | Setup 20.83 s instead of 4.54 s. In a real install only the first helper after a new metallib or a cleared shader cache pays this (B5: later helpers 0.92-1.08 s of G1 MSMs); the worker's warm-up does not run a Groth16 |
+| First Groth16 in a new server, warm shader cache | 7.51-7.82 (8.54 for the first helper of a newly built binary) | 1.20-1.54 | 19.52 (shrink/wrap provers built lazily on the first Groth16: +0.7 s of STARK) | |
+| Warm (later Groth16s in the server) | 7.43-7.65 | 1.10-1.28 | 17.67-17.70 | |
+
+### Against PLAN §6 W5's goal (not met)
+
+Goal: "solve + prove 13.3 s → under 3 s; total Groth16 under 5 s with a warm persistent server". Measured:
+solve + prove ("Generating proof") **5.70-6.09 s**, gnark phase **7.43-7.82 s**: the "under 5 s" target is
+**not met**. Where the 7.5 s go (warm, 2^28): process start and arming ~0.05 s, reads 1.65 s, gnark's solve
+3.4 s (GC-throttled under the helper's 12 GiB heap cap; B5: 1.76 s without the cap at +2.6 GiB group
+peak), computeH 0.39 s, G1 then G2 MSMs 1.9-2.0 s serially, assembly and vk check ~0.3 s. B4's warm
+in-process prover (4.2 s, not re-measured) is the only placement under 5 s and holds 32 GiB after the proof
+(B5), so it is not shipped. W6 leads are in B5's note (overlap G1/G2, solve without the GC throttle where
+memory allows, a warm or prestarted helper).
+
+### Memory (G-MEM; GPU-resident is the binding metric)
+
+| Setting | Prover | Helper GPU-resident peak | Helper lifetime peak `phys_footprint` | Group bound | Server during gnark | Server GPU-resident peak in the request (zkop-mix 200 / 3202) | Server `phys_footprint` lifetime max (200 / 3202) |
+|---|---|---|---|---|---|---|---|
+| 2^28 (28.08 GiB) | Metal helper | **4.29 GiB in all 15 Metal proofs** (all settings) | 15.25-15.62 GiB | **20.28-20.65 GiB** (10 proofs) | 5.02-5.06 GiB; GPU-resident 4.10-4.21 GiB after the release (9.2-9.8 → 4.1-4.2 GiB in 5-14 ms) | 14.82 / 16.52 GiB | 16.68-16.77 / 19.98-20.01 GiB |
+| 2^28 | CPU gnark | — | 14.44-14.67 GiB | 19.47-19.70 GiB | 5.03-5.04 GiB | 14.80 GiB | 16.66 GiB |
+| 16 GiB | Metal helper (opt-in) | 4.29 GiB | 15.30-15.62 GiB | **20.41-20.83 GiB** (5 proofs) | 5.10-5.27 GiB (10.4-10.6 → 4.2-4.3 GiB in <1 ms) | 13.16 / 13.38 GiB | 15.07 / 15.54 GiB |
+| 16 GiB | CPU gnark (default) | — | 13.04-14.21 GiB | 18.24-19.30 GiB | 5.08-5.20 GiB | 13.16 GiB | 15.06 GiB |
+
+Against zk-miner's admission figures (ZS3): 2^28 server + helper 21.75 GiB, highest measured Metal bound
+20.65 GiB (**1.10 GiB** margin; B5's worst case 21.19 GiB stands). 2^27 20.25 GiB: the Metal helper at the
+16 GiB budget measures **20.41-20.83 GiB, above it**, so the 24 GB tier's CPU default (18.24-19.30 GiB)
+stays right (PLAN E-W5-B5-2 as proposed). A real 24 GB Mac is not simulated (host 36 GB; only the GPU
+budget is).
+
+### G-BUD
+
+- 24 GB-tier budget (`--budget 16G`): Metal opt-in 3 + 2 proofs and CPU default 3 proofs pass, all verified;
+  memguard no action.
+- 16 GB budget (10.7 GiB, `--budget 11489037516`): **clean refusal at Setup**, no panic in the server,
+  nothing allocated: "Metal GPU working-set budget 10.69 GiB (11489037516 bytes) is below the SP1 Metal
+  prover's minimum of 14.00 GiB: Macs with 16 GB of memory are not supported (24 GB or more is required)".
+
+### Determinism (fixed-randomness mode, 20×)
+
+B4's byte oracle (`gnark-ffi` test `metal_proofs_with_fixed_blinding_equal_cpu_gnark`, feature
+`groth16-fixed-blinding`) on the **helper's entry** (`ProveGroth16Bn254WithR1cs` + stripped circuit + the Metal
+hooks, gnark's solver, `GOMEMLIMIT=12GiB`, as the helper proves): 2 witnesses (the circuit's shipped witness
+and a real zkop-mix wrap witness) × 4 fixed blindings × **20 repeats = 160/160 proofs byte-equal** (`raw_proof`,
+`encoded_proof`, public inputs) to CPU gnark's references, so the 20 runs of each case are byte-identical
+(4 processes × `SP1_B4_REPEAT=5`, 276-278 s each, peak footprint 17.91-17.99 GB). Positive control
+(`SP1_B4_CONTROL=swap-blinding`): fails with "raw_proof differs". With real randomness the proofs differ by
+design and every one of the 15 product-path Metal proofs above verified (node verifier; on-chain seal
+accepted, altered seal rejected).
+
+### Through the zk-miner worker
+
+- **Worker path, zkop-mix(3202)** (`sp1-sdk` test `metal_worker_zkop_mix_compressed_and_groth16`, new in B6:
+  `benchmark_program`'s compressed + Groth16 wrap measurement plus the job path's Groth16 checks). 2^28:
+  `stark_secs` 18.34 / 18.94 / 18.42 / 18.94 s, Groth16 34.13 / 33.88 / 34.09 / 33.80 s, **wrap 14.86-15.79 s**;
+  16 GiB, Metal opt-in: `stark_secs` 23.56 / 24.14 s, Groth16 39.81 / 39.29 s, wrap 15.15 / 16.25 s. Every proof
+  verified, Groth16 public values equal the execution's, 356-byte seal accepted, Metal prover asserted from
+  the server log per proof. Group bound 20.33-20.65 GiB (2^28), 20.56-20.77 GiB (16 GiB).
+- **Real `zkminer benchmark`** (dispatcher → worker → server; W4b gate's worker `eb3a0e7e…` and dispatcher
+  in a scratch kit HOME, SP1 only, this item's server as the bundled `sp1-gpu-server-metal`, the gate's
+  `clean.sh` environment, `ZKMINER_SP1_METAL=1` for the run): rc 0, 210.9 s, the worker chose 2^28. zkop-mix
+  `stark_secs` 18.58 / 18.58 / 18.66 s, **median 18.58 s = 2.69 MzkOP/s** (W4b gate 18.52 s). **Groth16 wrap
+  15.61 s** (chacha-mix, by difference; the W4b gate measured **22.15 s** with CPU gnark: **−6.54 s, −30 %**);
+  its gnark phase about 7.9 s, Generating proof 6.18 s, helper GPU-resident 4.29 GiB, lifetime 15.51 GiB, the
+  Metal prover armed once, one GPU proof checked, no CPU fallback. Sampled peaks: SP1 group 20.50 GiB,
+  server 20.43 GiB (its lifetime max 21.16 GiB, in the STARK programs), wired 20.71 GiB, no swap growth.
