@@ -20,6 +20,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use sp1_gpu_sys::metal::alloc;
 use sp1_gpu_sys::metal::bn254_host::{FP, FR};
 use sp1_gpu_sys::metal::msm::{
     groth16_msm_g1, groth16_msm_g2, msm_slices, Curve, HostInputs, MsmOptions,
@@ -496,6 +497,33 @@ fn hooks_match_gnark() {
         assert_eq!(unsafe { f(out.as_mut_ptr().cast(), std::ptr::null(), std::ptr::null(), 0) }, 0);
         assert!(out.iter().all(|&w| w == 0));
     }
+}
+
+#[test]
+fn refused_registrations_fall_back_to_copies_and_are_not_kept() {
+    // W6 G16 (E-W5-8 c): where Metal refuses the caller's pages, the hook copies them, and the
+    // registration without a buffer does not outlive the call (it kept the pages from being
+    // registered again).
+    let c = Curve::G1;
+    let n = 2000;
+    let pts = random_points(c, n, 6);
+    let mut rng = Rng(17);
+    let s = mont_scalars(&witness_like(&mut rng, n));
+    let want = gnark_msm(c, &pts, &s, "g1_refused");
+    let before = alloc::stats().counters.unbacked_registrations;
+    // The points' registration refused (the next buffer creation fails, as a nil from Metal);
+    // their copy and the scalars' registration then succeed.
+    alloc::inject_buffer_failures(1);
+    let got = msm_ok(c, &pts, &s, &MsmOptions::default(), HostInputs::NoCopy);
+    alloc::inject_buffer_failures(0);
+    assert_eq!(got, want, "refused points, copied");
+    assert_eq!(alloc::stats().counters.unbacked_registrations - before, 1);
+    let (ptr, bytes) = (pts.as_ptr() as usize, pts.len() as u64 * 4);
+    // SAFETY: the vector outlives its registration, which ends here.
+    assert_eq!(unsafe { alloc::register_host(ptr, bytes) }, Ok(true), "points still registered");
+    alloc::unregister_host(ptr).unwrap();
+    // And the registered path is unchanged after it.
+    assert_eq!(msm_ok(c, &pts, &s, &MsmOptions::default(), HostInputs::NoCopy), want);
 }
 
 // ---------------------------------------------------------------------------------------------

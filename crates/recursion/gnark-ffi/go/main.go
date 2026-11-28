@@ -210,6 +210,16 @@ func SetGroth16G2MsmOnGpu(onGpu C.int) {
 	sp1.SetG2MsmOnGpu(onGpu != 0)
 }
 
+// SetGroth16GpuSetupWait registers the host's wait for a GPU setup it runs on another thread (a C
+// function pointer, void(void), returning once the hooks above are registered or will not be; 0
+// unregisters it). The Metal Groth16 helper's prover waits on it before it decides whether it
+// proves on the GPU (macOS only; see sp1/prove_groth16_isolated_gpu.go).
+//
+//export SetGroth16GpuSetupWait
+func SetGroth16GpuSetupWait(wait C.uintptr_t) {
+	sp1.SetGpuSetupWait(uintptr(wait))
+}
+
 // SetGroth16GpuR1csSolver registers the host's GPU R1CS solver for the Groth16 prover (C function
 // pointers for sp1_r1cs_solver_create, _solve and _destroy; zeros unregister it). It solves where
 // SetGroth16R1csPrepDir names its circuit data.
