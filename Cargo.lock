@@ -8414,6 +8414,7 @@ dependencies = [
  "sp1-gpu-groth16",
  "sp1-gpu-host-alloc",
  "sp1-gpu-plonk",
+ "sp1-gpu-sys",
  "sp1-hypercube",
  "sp1-primitives 6.8.1",
  "sp1-recursion-compiler",

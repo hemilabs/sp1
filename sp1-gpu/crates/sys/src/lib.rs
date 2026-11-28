@@ -90,6 +90,48 @@ pub fn r1cs_solver_entry_points() -> Option<(usize, usize, usize)> {
         None
     }
 }
+
+/// The Metal backend's entry points for gnark's GPU Groth16 prover (docs/metal-port/PLAN.md W5),
+/// as C function pointers in the shapes of [`groth16_entry_points`] and
+/// [`r1cs_solver_entry_points`]: B3's computeH, B2's G1/G2 MSMs, B1's R1CS solver.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct MetalGroth16EntryPoints {
+    pub compute_h: usize,
+    pub msm_g1: usize,
+    pub msm_g2: usize,
+    pub r1cs_create: usize,
+    pub r1cs_solve: usize,
+    pub r1cs_destroy: usize,
+    /// Frees computeH's cached domain tables.
+    pub release_tables: extern "C" fn(),
+    /// The Metal allocator's peak GPU-resident bytes since process start (G-MEM).
+    pub peak_gpu_resident_bytes: fn() -> u64,
+}
+
+/// [`MetalGroth16EntryPoints`] of this build. Not registered with gnark by default:
+/// [`groth16_entry_points`] stays `None` on Metal until B5 arms it; B4's test
+/// (`sp1-recursion-gnark-ffi/tests/metal_groth16.rs`) registers these itself.
+#[cfg(metal_backend)]
+pub fn metal_groth16_entry_points() -> Option<MetalGroth16EntryPoints> {
+    Some(MetalGroth16EntryPoints {
+        compute_h: metal::groth16_h::sp1_groth16_compute_h as *const () as usize,
+        msm_g1: metal::msm::groth16_msm_g1 as *const () as usize,
+        msm_g2: metal::msm::groth16_msm_g2 as *const () as usize,
+        r1cs_create: metal::r1cs::sp1_r1cs_solver_create as *const () as usize,
+        r1cs_solve: metal::r1cs::sp1_r1cs_solver_solve as *const () as usize,
+        r1cs_destroy: metal::r1cs::sp1_r1cs_solver_destroy as *const () as usize,
+        release_tables: metal::groth16_h::sp1_groth16_release,
+        peak_gpu_resident_bytes: || metal::alloc::stats().peak_resident_bytes,
+    })
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_groth16_entry_points() -> Option<MetalGroth16EntryPoints> {
+    None
+}
+
 /// The most threads one threadgroup of kernel `ptr` (a getter's pointer) may have on this device,
 /// for callers that size their blocks to it (docs/metal-port/PLAN.md X4).
 ///

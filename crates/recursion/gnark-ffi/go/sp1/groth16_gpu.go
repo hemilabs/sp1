@@ -628,6 +628,10 @@ func proveGroth16Gpu(circuit *groth16Circuit, pk *groth16_bn254.ProvingKey, full
 	if _, err := _s.SetRandom(); err != nil {
 		return nil, err
 	}
+	// A no-op except in the macOS test builds of groth16_blinding_fixed.go.
+	if err := overrideBlinding(&_r, &_s); err != nil {
+		return nil, err
+	}
 	_kr.Mul(&_r, &_s).Neg(&_kr)
 
 	_r.BigInt(&r)
