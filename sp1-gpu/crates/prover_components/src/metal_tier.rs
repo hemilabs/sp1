@@ -77,7 +77,9 @@ pub struct MetalTier {
     pub recompute_gkr: bool,
     /// Whether the compress prover gets its own stream (`SP1_GPU_RECURSION_STREAM` overrides).
     pub separate_recursion_stream: bool,
-    /// Whether the GPU Groth16 prover may be used (none exists on Metal before W5).
+    /// Whether gnark's GPU Groth16 prover runs on the Metal entry points by default (W5 B5:
+    /// `metal_groth16`'s helper placement; false keeps gnark's CPU prover). `SP1_METAL_GROTH16`
+    /// overrides it.
     pub groth16_gpu: bool,
     /// Core workers (upstream 4, CUDA up to 8).
     pub num_core_workers: usize,
@@ -107,8 +109,8 @@ pub struct MetalTier {
     pub pool_cache_bytes: Option<u64>,
 }
 
-/// The Metal tier table, smallest first. Every tier has `trace_buffers <= 2`, single stream, no
-/// GPU Groth16 and the memory-saving flags on: the X4 starting defaults.
+/// The Metal tier table, smallest first. Every tier has `trace_buffers <= 2`, single stream and the
+/// memory-saving flags on (the X4 starting defaults), and the Metal GPU Groth16 prover (W5 B5).
 pub const METAL_TIERS: [MetalTier; 3] = [
     MetalTier {
         name: "24 GB (minimum target)",
@@ -121,7 +123,9 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         drop_ldes: true,
         recompute_gkr: true,
         separate_recursion_stream: false,
-        groth16_gpu: false,
+        // W5 B5: gnark's GPU prover on the Metal entry points, in the Groth16 helper
+        // (`metal_groth16`; `SP1_METAL_GROTH16=cpu` reverts to gnark's CPU prover).
+        groth16_gpu: true,
         num_core_workers: 1,
         core_buffer_size: 1,
         num_recursion_prover_workers: 1,
@@ -162,7 +166,9 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         drop_ldes: true,
         recompute_gkr: true,
         separate_recursion_stream: false,
-        groth16_gpu: false,
+        // W5 B5: gnark's GPU prover on the Metal entry points, in the Groth16 helper
+        // (`metal_groth16`; `SP1_METAL_GROTH16=cpu` reverts to gnark's CPU prover).
+        groth16_gpu: true,
         num_core_workers: 1,
         core_buffer_size: 2,
         num_recursion_prover_workers: 2,
@@ -201,7 +207,9 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         drop_ldes: true,
         recompute_gkr: true,
         separate_recursion_stream: false,
-        groth16_gpu: false,
+        // W5 B5: gnark's GPU prover on the Metal entry points, in the Groth16 helper
+        // (`metal_groth16`; `SP1_METAL_GROTH16=cpu` reverts to gnark's CPU prover).
+        groth16_gpu: true,
         num_core_workers: 1,
         core_buffer_size: 2,
         num_recursion_prover_workers: 2,
@@ -459,7 +467,9 @@ mod tests {
             assert!(tier.trace_buffers >= 1 && tier.trace_buffers <= 2, "{tier:?}");
             assert!(tier.lazy_shrink_wrap_buffers, "{tier:?}");
             assert!(tier.drop_ldes && tier.recompute_gkr, "{tier:?}");
-            assert!(!tier.separate_recursion_stream && !tier.groth16_gpu, "{tier:?}");
+            assert!(!tier.separate_recursion_stream, "{tier:?}");
+            // W5 B5 closed the X4 Groth16 deviation: every tier proves Groth16 on Metal.
+            assert!(tier.groth16_gpu, "{tier:?}");
             assert_eq!(tier.num_core_workers, 1, "{tier:?}");
             assert!((1..=2).contains(&tier.num_recursion_prover_workers), "{tier:?}");
             assert_eq!(tier.trace_chunk_slots, 2, "{tier:?}");

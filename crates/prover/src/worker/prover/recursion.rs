@@ -1209,10 +1209,19 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 // (unless SP1_GROTH16_GPU=0, as `groth16_gpu.go`'s useGpuProver reads it) its
                 // quotient and G1 MSMs run on this GPU, and the G2 MSM too with
                 // SP1_GROTH16_G2_ON_CPU=0: not "gnark CPU".
+                // Metal (sp1-gpu docs/metal-port/PLAN.md W5 B5): the helper itself arms gnark's GPU
+                // prover on the Metal entry points (sp1-gpu-prover's `metal_groth16`).
+                #[cfg(target_os = "macos")]
+                let metal_helper = sp1_recursion_gnark_ffi::metal_helper::helper_uses_gpu()
+                    && override_env.as_deref() != Some("0");
+                #[cfg(not(target_os = "macos"))]
+                let metal_helper = false;
                 tracing::info!(
                     "Groth16 prover: {} ({reason})",
                     if gpu {
                         "GPU helper"
+                    } else if metal_helper {
+                        "gnark with the Metal GPU hooks, in its helper"
                     } else if sp1_recursion_gnark_ffi::ffi::groth16_gpu_hooks_registered()
                         && override_env.as_deref() != Some("0")
                     {

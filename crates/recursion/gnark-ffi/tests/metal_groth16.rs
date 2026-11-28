@@ -15,14 +15,22 @@
 //!   program's public values and vkey hash, and rejected once altered.
 //!
 //! Both check, from gnark-ffi's own log (fd 1, captured per proof), that the proof is the GPU
-//! prover's (`Verifying the GPU proof took`), that it solved on the GPU R1CS solver and that it
-//! did not fall back to gnark's CPU prover, and count the calls of each Metal entry point.
+//! prover's (`Verifying the GPU proof took`), that it solved on the GPU R1CS solver (on gnark's
+//! solver without `SP1_B4_PREP`) and that it did not fall back to gnark's CPU prover, and count
+//! the calls of each Metal entry point.
+//!
+//! `SP1_B4_ENTRY=with-r1cs` (B5) proves through the Groth16 helper's entry instead
+//! (`ffi::prove_groth16_bn254_with_r1cs`, gnark-ffi's `ProveGroth16Bn254WithR1cs`, with the
+//! stripped circuit `SP1_B4_R1CS`, by default the cached one beside the circuit), which the Metal
+//! server's Groth16 helper uses once it has armed the GPU prover; without `SP1_B4_PREP` it solves
+//! with gnark's solver, as the helper does by default.
 //!
 //! `#[ignore]`: they need the GPU, the installed Groth16 circuit (never downloaded) and ~20 GB of
 //! memory. Run them alone under exclusive `gpu-run`:
 //!
 //! ```text
-//! SP1_B4_PREP=<r1cs_solve_plan prep-circuit-prod output for the circuit>
+//! SP1_B4_PREP=<r1cs_solve_plan prep-circuit-prod output for the circuit>  # optional (B5)
+//! SP1_B4_ENTRY=with-r1cs         # optional (B5): the helper's entry; SP1_B4_R1CS=<stripped>
 //! SP1_B4_CASES='<name>=<witness.json>:<reference dir>;...'  # reference: <dir>/<blinding>.json
 //! SP1_B4_BLINDINGS='<name>=<r>,<s>;...'                     # as given to gnark_ref
 //! SP1_B4_CAPTURE=<dir with witness.json, capture.txt>       # the real-witness seal check
@@ -189,10 +197,6 @@ unsafe extern "C" fn r1cs_destroy(h: *mut c_void) {
     f(h)
 }
 
-fn env_path(key: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(key).unwrap_or_else(|| panic!("{key} must be set")))
-}
-
 fn circuit_dir() -> PathBuf {
     std::env::var_os("SP1_B4_CIRCUIT").map(PathBuf::from).unwrap_or_else(|| {
         let version = include_str!("../../../../SP1_CIRCUIT_VERSION").trim();
@@ -203,7 +207,8 @@ fn circuit_dir() -> PathBuf {
 }
 
 /// Registers the counting wrappers of the Metal entry points with gnark-ffi, the solver's circuit
-/// data (`SP1_B4_PREP`) for the circuit, and the G2 MSM on Metal (unless `SP1_GROTH16_G2_ON_CPU`).
+/// data (`SP1_B4_PREP`, if set: else gnark solves) for the circuit, and the G2 MSM on Metal (unless
+/// `SP1_GROTH16_G2_ON_CPU`).
 fn register(build_dir: &Path) {
     let points = sp1_gpu_sys::metal_groth16_entry_points()
         .expect("this sp1-gpu-sys build is not the Metal backend (SP1_GPU_BACKEND)");
@@ -220,9 +225,45 @@ fn register(build_dir: &Path) {
         r1cs_solve as *const () as usize,
         r1cs_destroy as *const () as usize,
     );
-    let prep = env_path("SP1_B4_PREP");
-    assert!(prep.join("circuit_meta.txt").is_file(), "no solver data in {}", prep.display());
-    ffi::set_groth16_r1cs_prep_dir(build_dir.to_str().unwrap(), Some(prep.to_str().unwrap()));
+    match std::env::var_os("SP1_B4_PREP").map(PathBuf::from) {
+        Some(prep) => {
+            assert!(
+                prep.join("circuit_meta.txt").is_file(),
+                "no solver data in {}",
+                prep.display()
+            );
+            ffi::set_groth16_r1cs_prep_dir(
+                build_dir.to_str().unwrap(),
+                Some(prep.to_str().unwrap()),
+            );
+        }
+        None => ffi::set_groth16_r1cs_prep_dir(build_dir.to_str().unwrap(), None),
+    }
+}
+
+/// Whether the proofs solve on the GPU R1CS solver (`SP1_B4_PREP` set).
+fn gpu_solve() -> bool {
+    std::env::var_os("SP1_B4_PREP").is_some()
+}
+
+/// `SP1_B4_ENTRY=with-r1cs`: the stripped circuit the helper's entry reads (`SP1_B4_R1CS`, else
+/// the cached one beside the circuit); `None` for gnark-ffi's in-process entry.
+fn with_r1cs(build_dir: &Path) -> Option<PathBuf> {
+    match std::env::var("SP1_B4_ENTRY").as_deref() {
+        Ok("with-r1cs") => {}
+        Ok("") | Err(_) => return None,
+        Ok(other) => panic!("SP1_B4_ENTRY={other:?}: only with-r1cs"),
+    }
+    let path = std::env::var_os("SP1_B4_R1CS").map(PathBuf::from).unwrap_or_else(|| {
+        let hash = hex::encode(Groth16Bn254Prover::get_vkey_hash(build_dir));
+        build_dir
+            .parent()
+            .unwrap()
+            .join(format!("sp1_groth16_r1cs_v1_{hash}"))
+            .join("groth16_circuit_stripped.bin")
+    });
+    assert!(path.is_file(), "no stripped circuit at {}", path.display());
+    Some(path)
 }
 
 fn snapshot() -> [usize; 6] {
@@ -246,8 +287,16 @@ fn prove(build_dir: &Path, witness: &Path, log_dir: &Path, tag: &str) -> Groth16
         let saved = libc::dup(1);
         assert!(saved >= 0);
         assert!(libc::dup2(file.as_raw_fd(), 1) >= 0);
-        let proof = std::panic::catch_unwind(|| {
-            ffi::prove_groth16_bn254(build_dir.to_str().unwrap(), witness.to_str().unwrap())
+        let proof = std::panic::catch_unwind(|| match with_r1cs(build_dir) {
+            Some(r1cs) => ffi::prove_groth16_bn254_with_r1cs(
+                build_dir.to_str().unwrap(),
+                r1cs.to_str().unwrap(),
+                witness.to_str().unwrap(),
+            )
+            .unwrap_or_else(|e| panic!("{tag}: {e}")),
+            None => {
+                ffi::prove_groth16_bn254(build_dir.to_str().unwrap(), witness.to_str().unwrap())
+            }
         });
         libc::dup2(saved, 1);
         libc::close(saved);
@@ -262,12 +311,19 @@ fn prove(build_dir: &Path, witness: &Path, log_dir: &Path, tag: &str) -> Groth16
         assert!(!log.contains(marker), "{tag}: gnark-ffi fell back ({marker:?}); see {log_path:?}");
     }
     assert!(log.contains("Verifying the GPU proof took"), "{tag}: not the GPU prover's proof");
-    assert!(log.contains("GPU R1CS solve took"), "{tag}: not solved on the GPU R1CS solver");
+    assert_eq!(
+        log.contains("GPU R1CS solve took"),
+        gpu_solve(),
+        "{tag}: solved on the GPU R1CS solver unless SP1_B4_PREP is unset"
+    );
+    if with_r1cs(build_dir).is_some() {
+        assert!(log.contains("Reading R1CS ("), "{tag}: not the helper's entry");
+    }
     let g2_on_cpu = std::env::var("SP1_GROTH16_G2_ON_CPU").is_ok_and(|v| v != "0");
     assert_eq!(delta[0], 1, "{tag}: computeH calls");
     assert_eq!(delta[1], 4, "{tag}: G1 MSM calls (A, B1, Z, K)");
     assert_eq!(delta[2], usize::from(!g2_on_cpu), "{tag}: G2 MSM calls");
-    assert_eq!(delta[4], 1, "{tag}: GPU R1CS solves");
+    assert_eq!(delta[4], usize::from(gpu_solve()), "{tag}: GPU R1CS solves");
     let timing: Vec<&str> = log
         .lines()
         .filter(|l| {

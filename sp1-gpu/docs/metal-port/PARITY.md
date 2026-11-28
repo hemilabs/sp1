@@ -526,6 +526,20 @@ is in §2 "Added at the W3b gate".
 | Static threadgroup memory | `bp_cached_interpolate_kernel_duplex` 208 B and the GKR finalize 212 B of shared staging | 0 B, and 16 B (the last-threadgroup flag) for the 3 device-round variants; `challenger_replay_duplex` 0 B, `_batch` 208 B (one array) | none |
 | M2 / M1-class validation | n/a | the old form passes on the M5 (it never showed the M2 fault); the M2 verdict is pending the owner's run of `scratch/sp1/W5/SB1/m2pack` | owner hardware (E-W4b-6) |
 
+### B5 (`notes/B5.md`, W5; Metal GPU Groth16 integration)
+
+Closes: §1 "GPU Groth16 (`groth16_gpu`)" (W1 row), "Groth16 prover on Metal (S11)" (V2), "Groth16 CPU prover placement on Metal" (V6, re-decided for the Metal prover), §2 "Hybrid device-cache releaser" (V2 review), and PAR10.
+
+| Feature | CUDA / HIP | Metal (B5) | Parity item |
+|---|---|---|---|
+| GPU Groth16 prover and placement | CUDA: `sp1-gpu-groth16` (sppark) in `groth16_gpu_helper` above 16 GB; HIP 16 GB: gnark-ffi's GPU prover in process with GPU hooks | gnark-ffi's GPU prover (B4's assembly) on the Metal hooks **in the server's Groth16 helper process**, every tier (tier `groth16_gpu = true`). In-process measured: 36.54 GiB group peak, 32 GiB held after (memguard STOP); helper: 19.81 GiB at 2^28, server 5.0 GiB after. `SP1_METAL_GROTH16=in-process` / `=cpu` (revert to the CPU helper) | none (placement deviation by measurement) |
+| Worker config `groth16_gpu` (sppark helper eligibility) | above 16 GB, 16 GB CUDA cards | false on Metal: `groth16_gpu_helper` has no Metal build; the tier's `groth16_gpu` places the Metal prover instead | none |
+| GPU R1CS solver in the Groth16 proof | HIP in process: on by default where `r1cs_solve_plan` data exists | armed in the helper (`r1cs_solver_entry_points()` returns B1's solver) but used only with `SP1_GPU_R1CS_SOLVER=gpu` and already-built data (never built by the helper); gnark's solve was faster and 4 GB smaller in the helper (7.14 s / 17.75 GB vs 6.75 s / 21.68 GB) | W6 lead (B5 note) |
+| Groth16 helper Go heap (`GOMEMLIMIT`) | CPU helper rule: available − 2 GiB below 18 GiB available | Metal GPU helper: at most 12 GiB (Metal buffers come on top): group peak 22.07-22.45 → 19.81 GiB at 2^28, +1.6 s; user `GOMEMLIMIT` wins | none |
+| Allocator cache in the Groth16 helper | n/a | 1 GiB (`SP1_METAL_POOL_CACHE_BYTES` overrides): peak GPU-resident 5.74 → 4.61 GB per proof, no time change | none |
+| Helper cold start | prestarted GPU helper (CUDA) | first helper proof of a new binary compiles the MSM PSOs: G1 MSMs 8.67 s instead of 0.92 s, once (OS shader cache) | O8 (archives) |
+| 24 GB-tier Groth16 group peak | n/a | 19.84-20.58 GiB at the 16 GiB budget (CPU helper 18.21-19.21); zk-miner's 2^27 admission figure is 20.25 GiB | ZS3 (re-measure in the worker, B6) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

@@ -1,8 +1,8 @@
 //! A real SP1 Groth16 wrap witness for the Metal Groth16 prover's tests (sp1-gpu
 //! docs/metal-port/PLAN.md W5 B4, notes/B4.md): one Groth16 proof of a guest through the Metal
-//! `sp1-gpu-server` (core, compress, shrink and wrap on Metal; gnark's CPU prover in the server's
-//! CPU helper, `groth16_gpu = false` until B5), with the helper wrapped so that the gnark witness
-//! JSON it is handed is kept. The circuit's shipped `groth16_witness.json` is a dummy (its vk root is
+//! `sp1-gpu-server` (core, compress, shrink and wrap on Metal; gnark's prover in the server's
+//! Groth16 helper: its CPU prover before B5, the Metal GPU prover since), with the helper wrapped
+//! so that the gnark witness JSON it is handed is kept. The circuit's shipped `groth16_witness.json` is a dummy (its vk root is
 //! not this SP1 version's), so only such a witness lets B4 check a Metal proof's on-chain seal with
 //! `sp1_verifier::Groth16Verifier::verify`, the server's verifier path.
 //!

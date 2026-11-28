@@ -69,8 +69,8 @@ fn abi_coverage() {
         "getters_live: 177",
         "runtime_fns: 49",
         "runtime_statics: 4",
-        "entry_points: 7",
-        "off_path_entry_points: 45",
+        "entry_points: 10",
+        "off_path_entry_points: 42",
     ] {
         assert!(out.contains(line), "missing `{line}` in:\n{out}");
     }

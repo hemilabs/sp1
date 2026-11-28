@@ -2,8 +2,9 @@
 //! Groth16 proof with every STARK on the Metal shard prover, as the server builds it by default
 //! (`try_cuda_worker_builder_with_machine`): core, compress, **shrink and the BN254 wrap STARK**
 //! (instead of the CPU wrap STARK of V2's bring-up hybrid, which `SP1_METAL_HYBRID` selects and
-//! these tests refuse). The Groth16 proof itself is gnark's CPU prover (`groth16_gpu = false` on
-//! Metal until W5).
+//! these tests refuse). The Groth16 proof itself is gnark's prover in the server's Groth16 helper:
+//! since W5 B5 on the Metal entry points (the Metal tier's `groth16_gpu`), with
+//! `SP1_METAL_GROTH16=cpu` gnark's CPU prover.
 //!
 //! Byte equality of the shrink and wrap proofs with the CPU prover in the deterministic-grind mode
 //! is checked in-process by T2′ (`sp1-gpu/tools/metal/t2p/t2p.sh shrinkwrap-metal`); this test
@@ -22,6 +23,8 @@
 //! SP1_V5_SERVER_LOG=<file this test's stderr goes to>  # optional, with RUST_LOG=info: asserts
 //!                                                     # the wrap ran on Metal (below)
 //! SP1_V5_PAUSE_SECS=<s>                               # optional: idle time after each Groth16
+//! SP1_B5_GROTH16=gpu|cpu                              # optional, with SP1_V5_SERVER_LOG: asserts
+//!                                                     # which gnark prover made each proof (B5)
 //! cargo test --release -p sp1-cuda --test metal_wrap -- --ignored --test-threads=1 2>> <file>
 //! ```
 //!
@@ -70,6 +73,20 @@ fn wrap_trace_allocation() -> String {
         assert_ne!(constant(other), wrap, "{other} equals WRAP_TRACE_ALLOCATION");
     }
     wrap
+}
+
+/// The server's log (`SP1_V5_SERVER_LOG`, which the Groth16 helper's output joins): how many
+/// times a helper armed the Metal GPU prover, gnark-ffi checked a GPU proof (`Verifying the GPU
+/// proof took`), and fell back to its CPU prover (`proving on the CPU`). W5 B5.
+fn metal_groth16_markers(log: &std::path::Path) -> [usize; 3] {
+    let text = std::fs::read(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
+    let text = String::from_utf8_lossy(&text);
+    [
+        "Groth16 helper: the GPU prover is armed",
+        "Verifying the GPU proof took",
+        "proving on the CPU",
+    ]
+    .map(|marker| text.matches(marker).count())
 }
 
 /// The server's log lines (in `SP1_V5_SERVER_LOG`) of the Metal releaser that freed the Metal wrap
@@ -173,6 +190,15 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
     let repeat = std::env::var("SP1_V5_REPEAT").map_or(2, |v| v.parse().unwrap());
     let pause = std::env::var("SP1_V5_PAUSE_SECS").map_or(0, |v| v.parse::<u64>().unwrap());
     let server_log = std::env::var_os("SP1_V5_SERVER_LOG").map(PathBuf::from);
+    let expect_groth16 = std::env::var("SP1_B5_GROTH16").ok();
+    assert!(
+        matches!(expect_groth16.as_deref(), None | Some("gpu" | "cpu")),
+        "SP1_B5_GROTH16 is gpu or cpu"
+    );
+    assert!(
+        expect_groth16.is_none() || server_log.is_some(),
+        "SP1_B5_GROTH16 needs SP1_V5_SERVER_LOG"
+    );
     if server_log.is_none() {
         eprintln!("V5: SP1_V5_SERVER_LOG unset: the Metal wrap is not checked in the server's log");
     }
@@ -186,6 +212,7 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
         let vkey_hash = pk.verifying_key().bytes32();
         for run in 0..repeat {
             let releases_before = server_log.as_deref().map(metal_wrap_buffer_releases);
+            let groth16_before = server_log.as_deref().map(metal_groth16_markers);
             let t = Instant::now();
             let compressed = prover
                 .prove_with_mode(&pk, stdin(input), SP1Context::default(), ProofMode::Compressed)
@@ -247,6 +274,20 @@ fn metal_server_groth16_with_metal_wrap_verifies() {
                     log.display()
                 );
                 eprintln!("V5: run {run}: the server freed the Metal wrap prover's trace buffer");
+            }
+            if let (Some(expect), Some(log), Some(before)) =
+                (expect_groth16.as_deref(), server_log.as_deref(), groth16_before)
+            {
+                let after = metal_groth16_markers(log);
+                let delta: Vec<usize> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+                let want = if expect == "gpu" { [1, 1, 0] } else { [0, 0, 0] };
+                assert_eq!(
+                    delta, want,
+                    "run {run}: helper armed / GPU proof checked / CPU fallback counts for this \
+                     Groth16 proof in {} (SP1_B5_GROTH16={expect})",
+                    log.display()
+                );
+                eprintln!("B5: run {run}: the Groth16 proof was made by gnark's {expect} prover");
             }
             if pause > 0 {
                 eprintln!("V5: run {run}: idle {pause} s");

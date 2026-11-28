@@ -43,6 +43,51 @@ pub(crate) fn failure_is_final(code: i32) -> bool {
 /// Whether this binary called [`run_groth16_cpu_helper_if_requested`] and so can be its own helper.
 static SELF_HOSTED: AtomicBool = AtomicBool::new(false);
 
+/// In the helper: arms the registered GPU setup if the prover asked for it ([`HELPER_GPU_ENV`]),
+/// and where the circuit's GPU R1CS solver data is already built (never here: it takes ~16 GB)
+/// and `SP1_GPU_R1CS_SOLVER=gpu` asks for it, names it for the solve. Returns whether the GPU
+/// prover is armed. A failure is logged and leaves gnark's CPU prover (the helper's own fallback
+/// too, when a GPU proof fails or does not verify).
+#[cfg(target_os = "macos")]
+fn arm_gpu_if_asked(build_dir: &Path) -> bool {
+    use crate::metal_helper::HELPER_GPU_ENV;
+    if std::env::var(HELPER_GPU_ENV).as_deref() != Ok("1") {
+        return false;
+    }
+    let Some(setup) = crate::metal_helper::gpu_setup() else {
+        tracing::warn!(
+            "{HELPER_GPU_ENV}=1, but this binary registers no GPU prover; proving with gnark's \
+             CPU prover"
+        );
+        return false;
+    };
+    match setup(build_dir) {
+        Ok(what) => {
+            let solver = if std::env::var("SP1_GPU_R1CS_SOLVER").as_deref() == Ok("gpu")
+                && crate::ffi::groth16_gpu_r1cs_solver_registered()
+            {
+                match (build_dir.to_str(), Groth16Bn254Prover::built_prep_circuit_dir(build_dir)) {
+                    (Some(data_dir), Some(prep)) => {
+                        crate::ffi::set_groth16_r1cs_prep_dir(data_dir, prep.to_str());
+                        format!("the GPU R1CS solver with {}", prep.display())
+                    }
+                    _ => "gnark's solver (no built GPU R1CS solver data)".to_string(),
+                }
+            } else {
+                "gnark's solver".to_string()
+            };
+            tracing::info!(
+                "Groth16 helper: the GPU prover is armed ({what}); solving with {solver}"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("Groth16 helper: the GPU prover is not armed ({e}); proving with gnark's CPU prover");
+            false
+        }
+    }
+}
+
 /// Whether this binary can be its own Groth16 CPU helper, which marks a prover host for
 /// `groth16_queue`.
 pub(crate) fn self_hosted() -> bool {
@@ -127,6 +172,10 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
         return prepare(&args.build_dir);
     }
     let stripped = Groth16Bn254Prover::ensure_stripped_r1cs(&args.build_dir);
+    // Metal: the GPU prover, where the prover asked for it; `ProveGroth16WithR1cs` then proves on
+    // it with the R1CS read below (`go/sp1/prove_groth16_isolated_gpu.go`).
+    #[cfg(target_os = "macos")]
+    arm_gpu_if_asked(&args.build_dir);
     let (Some(witness_json), Some(out)) = (args.witness_json, args.out) else {
         unreachable!("clap requires both without --prepare");
     };
