@@ -67,9 +67,13 @@ func ProveGroth16WithR1cs(dataDir string, r1csPath string, witnessPath string) (
 	fmt.Printf("Generating witness took %s\n", time.Since(start))
 
 	start = time.Now()
-	proof, err := groth16.Prove(r1cs, pk, witness)
-	if err != nil {
-		panic(err)
+	// On macOS, the GPU prover where this helper registered GPU hooks; nil everywhere else.
+	proof := proveWithR1csOnGpu(dataDir, r1cs, pk, witness)
+	if proof == nil {
+		proof, err = groth16.Prove(r1cs, pk, witness)
+		if err != nil {
+			panic(err)
+		}
 	}
 	fmt.Printf("Generating proof took %s\n", time.Since(start))
 

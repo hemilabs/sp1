@@ -38,13 +38,16 @@ pub mod basefold;
 pub mod challenger;
 pub mod dft;
 pub mod dft_bn254;
-// Metal arm (docs/metal-port/PLAN.md H3, E-W0-8): no GPU Groth16 module on Metal until W5.
+// Metal arm (docs/metal-port/PLAN.md H3, W5): the Metal Groth16 entry points live in `metal`.
 #[cfg(any(hip_backend, sycl_backend))]
 pub mod groth16;
 
 /// The Groth16 prover's GPU entry points (see [`groth16`]) as function pointers for gnark's prover:
-/// computeH, the G1 MSM and the G2 MSM. None where this build has none (CUDA, and Metal until W5:
-/// Metal arm, docs/metal-port/PLAN.md H3, E-W0-8).
+/// computeH, the G1 MSM and the G2 MSM. None where this build has none (CUDA).
+///
+/// Metal arm (docs/metal-port/PLAN.md H3, W5 B5): B3's computeH and B2's MSMs
+/// ([`metal_groth16_entry_points`]). Where gnark-ffi uses them on Metal (in the Groth16 helper by
+/// default, or in the server) is `sp1-gpu-prover`'s choice (`metal_groth16`), not this.
 pub fn groth16_entry_points() -> Option<(usize, usize, usize)> {
     #[cfg(any(hip_backend, sycl_backend))]
     {
@@ -54,7 +57,11 @@ pub fn groth16_entry_points() -> Option<(usize, usize, usize)> {
             groth16::sp1_groth16_msm_g2 as *const () as usize,
         ))
     }
-    #[cfg(not(any(hip_backend, sycl_backend)))]
+    #[cfg(metal_backend)]
+    {
+        metal_groth16_entry_points().map(|e| (e.compute_h, e.msm_g1, e.msm_g2))
+    }
+    #[cfg(not(any(hip_backend, sycl_backend, metal_backend)))]
     {
         None
     }
@@ -62,21 +69,22 @@ pub fn groth16_entry_points() -> Option<(usize, usize, usize)> {
 
 /// Frees the device tables gnark's Groth16 prover keeps between proofs through
 /// [`groth16_entry_points`] (the quotient's domain twiddles and coset powers); the next proof
-/// computes them again. Metal arm (docs/metal-port/PLAN.md H3, E-W0-8): nothing to free on Metal.
+/// computes them again. Metal arm (docs/metal-port/PLAN.md H3, W5 B5): B3's computeH tables.
 pub fn release_groth16_tables() {
     #[cfg(any(hip_backend, sycl_backend))]
     // SAFETY: takes nothing; serialized with the Groth16 entry points by their own lock.
     unsafe {
         groth16::sp1_groth16_release()
     };
+    #[cfg(metal_backend)]
+    metal::groth16_h::sp1_groth16_release();
 }
 
 /// The GPU R1CS solver's entry points (see [`r1cs`]) as function pointers for gnark's Groth16
 /// prover, which solves the circuit with them: create, solve and destroy. None where gnark's prover
-/// has no GPU entry points ([`groth16_entry_points`]) or this build has no solver (SYCL, and Metal
-/// until W5: Metal arm, docs/metal-port/PLAN.md H3, E-W0-8).
+/// has no GPU entry points ([`groth16_entry_points`]) or this build has no solver (SYCL).
+/// Metal arm (docs/metal-port/PLAN.md H3, W5 B5): B1's solver ([`metal_groth16_entry_points`]).
 pub fn r1cs_solver_entry_points() -> Option<(usize, usize, usize)> {
-    // Metal arm (docs/metal-port/PLAN.md H3, E-W0-8): the `not(hip_backend)` branch, `None`.
     #[cfg(hip_backend)]
     {
         Some((
@@ -85,7 +93,11 @@ pub fn r1cs_solver_entry_points() -> Option<(usize, usize, usize)> {
             r1cs::sp1_r1cs_solver_destroy as *const () as usize,
         ))
     }
-    #[cfg(not(hip_backend))]
+    #[cfg(metal_backend)]
+    {
+        metal_groth16_entry_points().map(|e| (e.r1cs_create, e.r1cs_solve, e.r1cs_destroy))
+    }
+    #[cfg(not(any(hip_backend, metal_backend)))]
     {
         None
     }
@@ -109,8 +121,8 @@ pub struct MetalGroth16EntryPoints {
     pub peak_gpu_resident_bytes: fn() -> u64,
 }
 
-/// [`MetalGroth16EntryPoints`] of this build. Not registered with gnark by default:
-/// [`groth16_entry_points`] stays `None` on Metal until B5 arms it; B4's test
+/// [`MetalGroth16EntryPoints`] of this build, which [`groth16_entry_points`] and
+/// [`r1cs_solver_entry_points`] return on Metal (B5); B4's test
 /// (`sp1-recursion-gnark-ffi/tests/metal_groth16.rs`) registers these itself.
 #[cfg(metal_backend)]
 pub fn metal_groth16_entry_points() -> Option<MetalGroth16EntryPoints> {

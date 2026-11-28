@@ -145,7 +145,7 @@ pub fn check_gpu_sizing() -> Result<(), MetalSizingError> {
 /// `None` without a Metal device. The final wrap's choices read it: they give back the core
 /// shards' recycled event buffers below 64 GiB (so always on a Mac below 96 GB), limit the CPU
 /// Groth16 helper's Go heap below 18 GiB, and check the host memory of a forced GPU wrap and of
-/// prestarting its helper (never chosen on Metal: `groth16_gpu` is false).
+/// prestarting its helper (never chosen on Metal: there is no `groth16_gpu_helper`).
 pub fn metal_host_memory_available() -> Option<u64> {
     let (free, total) = cuda_memory_info().ok()?;
     let by_budget = free as u64;
@@ -590,16 +590,32 @@ pub async fn try_cuda_worker_builder_with_machine(
         );
     }
 
+    // Metal (docs/metal-port/PLAN.md W5 B5): gnark's GPU prover on the Metal entry points, in the
+    // Groth16 helper by default, in this process with `SP1_METAL_GROTH16=in-process`, or gnark's
+    // CPU prover with `SP1_METAL_GROTH16=cpu` (`metal_groth16`), not HIP's in-process registration
+    // below.
+    #[cfg(target_os = "macos")]
+    let metal_groth16_armed = match &metal {
+        Some(tier) => {
+            crate::metal_groth16::arm_for_server(tier.groth16_gpu);
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let metal_groth16_armed = false;
     // gnark's Groth16 prover runs its quotient polynomial and MSMs on this GPU where the build has
     // them (HIP and SYCL; SP1_GROTH16_GPU=0 keeps them on the CPU).
-    if let Some((compute_h, msm_g1, msm_g2)) = sp1_gpu_cudart::sys::groth16_entry_points() {
+    if let Some((compute_h, msm_g1, msm_g2)) =
+        sp1_gpu_cudart::sys::groth16_entry_points().filter(|_| !metal_groth16_armed)
+    {
         let total = cuda_memory_info().map_or(0, |(_, total)| total as u64);
         sp1_recursion_gnark_ffi::ffi::set_groth16_gpu_hooks(compute_h, msm_g1, msm_g2, total);
         // On an RX 9070 XT the GPU's G2 MSM, after the G1 MSMs, beats the CPU's alongside them: a
         // Groth16 wrap of an RSP block took 7.2 s instead of 8.1.
         //
-        // Metal arm (docs/metal-port/PLAN.md H3, V1′): not reached; `groth16_entry_points()` is
-        // `None` on Metal until W5 (gnark's CPU prover, S11).
+        // Metal arm (docs/metal-port/PLAN.md H3, W5 B5): not reached; Metal registers its
+        // entry points in `metal_groth16` above.
         if sp1_gpu_cudart::sys::BACKEND == "hip" {
             sp1_recursion_gnark_ffi::ffi::set_groth16_g2_msm_on_gpu(true);
         }
@@ -883,12 +899,14 @@ pub async fn try_cuda_worker_builder_with_machine(
     // `gpu_memory_gb() > 20` is a total above 16 GiB on any backend (20 GB cards included, which
     // stream too); this adds the CUDA cards of 15-16 GiB.
     //
-    // Metal arm (docs/metal-port/PLAN.md H3, V1′): the Metal tier's `groth16_gpu` (false until
-    // W5's Metal Groth16 passes; X4), not CUDA's memory rule, which chose true on this Mac (E8).
+    // Metal arm (docs/metal-port/PLAN.md H3, W5 B5): false. This setting picks CUDA's
+    // `groth16_gpu_helper` (sp1-gpu-groth16's sppark prover, a `compile_error!` on macOS), which
+    // has no Metal build; the Metal tier's `groth16_gpu` instead places gnark's GPU prover on the
+    // Metal entry points (`metal_groth16`, armed above), which `prove_isolated` uses.
     let cuda_16gb_card = sp1_gpu_cudart::sys::BACKEND == "cuda"
         && cuda_memory_info().is_ok_and(|(_, total)| total >= 15 << 30);
     let groth16_gpu = match metal {
-        Some(tier) => tier.groth16_gpu,
+        Some(_) => false,
         None => gpu_memory_gb() > 20 || cuda_16gb_card,
     };
     // The shrink prover keeps its proving key between proofs only where the card has the memory

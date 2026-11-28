@@ -1209,10 +1209,42 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 // (unless SP1_GROTH16_GPU=0, as `groth16_gpu.go`'s useGpuProver reads it) its
                 // quotient and G1 MSMs run on this GPU, and the G2 MSM too with
                 // SP1_GROTH16_G2_ON_CPU=0: not "gnark CPU".
+                // Metal (sp1-gpu docs/metal-port/PLAN.md W5 B5): the helper itself arms gnark's GPU
+                // prover on the Metal entry points (sp1-gpu-prover's `metal_groth16`).
+                // Its reason is not `use_gpu`'s (which is about sppark's GPU helper): the
+                // placement is sp1-gpu-prover's (`SP1_METAL_GROTH16`, the Metal tier), recorded in
+                // `metal_helper::placement`, and this proof's helper plan (`helper_prover`: also
+                // SP1_GROTH16_GPU and the room left on the GPU), which `prove_isolated` makes
+                // again when it starts the helper.
+                #[cfg(target_os = "macos")]
+                let (metal_helper, metal_reason) = match (
+                    sp1_recursion_gnark_ffi::metal_helper::placement(),
+                    sp1_recursion_gnark_ffi::metal_helper::helper_prover(),
+                ) {
+                    (Some(why), sp1_recursion_gnark_ffi::metal_helper::HelperProver::Gpu(_)) => {
+                        (true, Some(why.to_string()))
+                    }
+                    (
+                        Some(why),
+                        sp1_recursion_gnark_ffi::metal_helper::HelperProver::CpuBecause(now),
+                    ) => (false, Some(format!("{why}; this proof: {now}"))),
+                    (Some(why), sp1_recursion_gnark_ffi::metal_helper::HelperProver::Cpu) => {
+                        (false, Some(why.to_string()))
+                    }
+                    (None, _) => (false, None),
+                };
+                #[cfg(not(target_os = "macos"))]
+                let (metal_helper, metal_reason) = (false, None::<String>);
+                let shown_reason: &str = match &metal_reason {
+                    Some(why) if !gpu => why,
+                    _ => &reason,
+                };
                 tracing::info!(
-                    "Groth16 prover: {} ({reason})",
+                    "Groth16 prover: {} ({shown_reason})",
                     if gpu {
                         "GPU helper"
+                    } else if metal_helper {
+                        "gnark with the Metal GPU hooks, in its helper"
                     } else if sp1_recursion_gnark_ffi::ffi::groth16_gpu_hooks_registered()
                         && override_env.as_deref() != Some("0")
                     {

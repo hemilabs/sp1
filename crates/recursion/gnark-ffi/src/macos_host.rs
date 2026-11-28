@@ -200,6 +200,23 @@ pub(crate) fn executable_path() -> Option<PathBuf> {
 /// for, the Metal prover's shared GPU buffers included. `None` if the call fails.
 #[cfg(feature = "native")]
 pub(crate) fn phys_footprint() -> Option<u64> {
+    let info = rusage()?;
+    (info.phys_footprint > 0).then_some(info.phys_footprint)
+}
+
+/// This process's `ri_lifetime_max_phys_footprint` (`proc_pid_rusage`, `RUSAGE_INFO_V4`): the
+/// highest [`phys_footprint`] it has had, including peaks shorter than any sampler's period (the
+/// Metal Groth16 helper's MSMs: sp1-gpu docs/metal-port/notes/B5.md). `None` if the call fails.
+#[cfg(feature = "native")]
+pub(crate) fn lifetime_max_phys_footprint() -> Option<u64> {
+    // `ri_lifetime_max_phys_footprint` is the 29th `u64` after the UUID (V3), so `rest[20]`.
+    let max = rusage()?.rest[20];
+    (max > 0).then_some(max)
+}
+
+/// `proc_pid_rusage(getpid(), RUSAGE_INFO_V4)`, or `None` if it fails.
+#[cfg(feature = "native")]
+fn rusage() -> Option<RusageInfo> {
     let mut info = RusageInfo { uuid: [0; 16], before: [0; 7], phys_footprint: 0, rest: [0; 64] };
     // SAFETY: `info` is larger than `rusage_info_v4`, which the call writes.
     let rc = unsafe {
@@ -209,7 +226,7 @@ pub(crate) fn phys_footprint() -> Option<u64> {
             (&mut info as *mut RusageInfo).cast(),
         )
     };
-    (rc == 0 && info.phys_footprint > 0).then_some(info.phys_footprint)
+    (rc == 0).then_some(info)
 }
 
 #[cfg(test)]
@@ -301,6 +318,9 @@ mod tests {
         let most = (SIZE as u64) * 9 / 10;
         assert!(with >= before + most, "{before} -> {with}");
         assert!(after + most <= with, "{with} -> {after} after the unmap");
+        // The lifetime maximum keeps the peak after the unmap (B5: read from the right field).
+        let max = lifetime_max_phys_footprint().expect("ri_lifetime_max_phys_footprint");
+        assert!(max >= with && max >= after + most, "lifetime max {max}, peak {with}, now {after}");
     }
 
     /// A UUID, and the same on every call.

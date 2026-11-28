@@ -23,6 +23,9 @@ mod groth16_queue;
 #[cfg(feature = "native")]
 mod host_lock;
 pub mod host_memory;
+// The Metal GPU Groth16 helper's switches (sp1-gpu docs/metal-port/PLAN.md W5 B5): macOS only.
+#[cfg(target_os = "macos")]
+pub mod metal_helper;
 // macOS host queries for the final wrap (docs/metal-port/PLAN.md V2, S10).
 #[cfg(target_os = "macos")]
 mod macos_host;

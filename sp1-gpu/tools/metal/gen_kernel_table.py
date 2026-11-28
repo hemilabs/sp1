@@ -108,8 +108,11 @@ EXPECTED = {
     "getters_live": 177,
     "runtime_fns": 49,
     "runtime_statics": 4,
-    "entry_points": 7,
-    "off_path_entry_points": 45,
+    # W5 B5: B1's GPU R1CS solver (`sys/src/r1cs.rs`: create, solve, destroy) is on the server
+    # path since `r1cs_solver_entry_points()` returns it on Metal: 7 + 3 entry points, 45 - 3 off
+    # the path.
+    "entry_points": 10,
+    "off_path_entry_points": 42,
 }
 
 # "The server path" is the set of crates that are in the server's normal-dependency graph *and*
@@ -162,6 +165,9 @@ OWNERS.update({n: "H1d (symbol), H3 (value)" for n in
                ("zerocheck_coop_smem_cap", "logup_gkr_device_rounds")})
 OWNERS.update({n: "H1d (symbol), H3/I4b (value)" for n in
                ("jagged_fold_metadata_block_dim", "jagged_fold_metadata_section_size")})
+# W5: B1's GPU R1CS solver, on the server path since B5 armed it (`sys/src/metal/r1cs.rs`).
+OWNERS.update({n: "B1 (symbol and body), B5 (armed)" for n in
+               ("sp1_r1cs_solver_create", "sp1_r1cs_solver_solve", "sp1_r1cs_solver_destroy")})
 # Wave of the owners that must be done at the W1 -> W2 gate (everything above).
 W1_OWNERS_PREFIXES = ("H1a", "H1b", "H1c", "H1d")
 # Owners of the off-path entry points, by the crate that references them, in wave order: a

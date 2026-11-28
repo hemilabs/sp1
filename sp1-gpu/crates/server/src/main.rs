@@ -130,6 +130,10 @@ fn wants_restart_without_malloc_large_cache(
 fn main() {
     #[cfg(target_os = "macos")]
     restart_without_malloc_large_cache();
+    // Metal (docs/metal-port/PLAN.md W5 B5): a helper started from this binary arms the Metal GPU
+    // Groth16 prover when its server asks for it. Records a function only.
+    #[cfg(target_os = "macos")]
+    sp1_gpu_prover::metal_groth16::register_helper_setup();
     // First, before the runtime or CUDA start: when started as its own Groth16 CPU helper, prove
     // and exit here. See `sp1_recursion_gnark_ffi::run_groth16_cpu_helper_if_requested`.
     sp1_recursion_gnark_ffi::run_groth16_cpu_helper_if_requested();

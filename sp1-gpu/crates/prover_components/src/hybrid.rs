@@ -181,6 +181,8 @@ pub async fn try_metal_hybrid_worker_builder_with_machine(
 fn register_final_wrap_hooks() {
     sp1_recursion_gnark_ffi::device_caches::set_releaser(|| {
         sp1_gpu_cudart::release_device_caches(true);
+        // As the builder's releaser (W5 B5; a no-op unless a GPU R1CS solver is registered).
+        sp1_recursion_gnark_ffi::ffi::release_groth16_gpu_r1cs_solver();
         sp1_gpu_cudart::sys::release_groth16_tables();
         // SAFETY: takes nothing; waits for the device and frees blocks no one holds.
         unsafe { sp1_gpu_cudart::sys::runtime::cuda_release_cached_memory() };
