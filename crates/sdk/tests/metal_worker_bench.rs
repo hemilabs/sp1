@@ -29,9 +29,16 @@
 //! cargo test --release -p sp1-sdk --features blocking,cuda --test metal_worker_bench \
 //!     -- --ignored --nocapture
 //! ```
+//!
+//! W5 B6 adds `metal_worker_zkop_mix_compressed_and_groth16`: the worker's wrap measurement
+//! (`benchmark_program` with `measure_wrap`: the compressed proof, then a Groth16 proof of the same
+//! program and input, wrap = Groth16 − compressed) on `zkop-mix`, with the checks the worker's job
+//! path makes on a Groth16 proof (`prove_job`: the public values are the executed ones, `verify`)
+//! plus the on-chain seal check. Its knobs are listed on the test.
 #![cfg(all(target_os = "macos", target_arch = "aarch64", feature = "blocking", feature = "cuda"))]
 
 use sp1_sdk::blocking::{Elf, ProveRequest, Prover, ProverClient, SP1Stdin};
+use sp1_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -252,6 +259,185 @@ fn metal_worker_zkop_mix_benchmark() {
     }
     // `drop_on_runtime`: the key and client drops spawn on tokio (the server's Destroy, and the
     // end of the server), which panics outside a runtime.
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("a tokio runtime");
+    rt.block_on(async move {
+        drop(keys);
+        drop(prover);
+    });
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+/// The server's log (`SP1_B6_SERVER_LOG`, the file this test's stderr goes to; the server and its
+/// Groth16 helper inherit it): how many times a helper armed the Metal GPU prover, gnark-ffi
+/// checked a GPU proof, and fell back to its CPU prover (the markers of sp1-cuda's `metal_wrap`).
+fn metal_groth16_markers(log: &std::path::Path) -> [usize; 3] {
+    let text = std::fs::read(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
+    let text = String::from_utf8_lossy(&text);
+    [
+        "Groth16 helper: the GPU prover is armed",
+        "Verifying the GPU proof took",
+        "proving on the CPU",
+    ]
+    .map(|marker| text.matches(marker).count())
+}
+
+/// The wrap time the worker reports for one program (`benchmark_program`): Groth16 − compressed,
+/// or none when the Groth16 run was faster than its own STARK (noise, not a measurement).
+fn wrap_by_difference(stark_secs: f64, groth16_secs: f64) -> Option<f64> {
+    (groth16_secs >= stark_secs).then_some(groth16_secs - stark_secs)
+}
+
+#[test]
+fn the_wrap_is_the_workers_difference() {
+    assert_eq!(wrap_by_difference(18.5, 33.0), Some(14.5));
+    assert_eq!(wrap_by_difference(2.0, 2.0), Some(0.0));
+    assert_eq!(wrap_by_difference(18.5, 18.4), None);
+}
+
+/// W5 B6: zkop-mix compressed and Groth16 through the Metal server as the zk-miner worker drives
+/// it (zk-miner `crates/zkminer-prove-sp1/src/main.rs` at `sp1-metal-int` `ecf86537`):
+/// - `benchmark_program` with `measure_wrap`: execute (untimed), `setup` (untimed, key kept),
+///   the timed `compressed()` proof and `verify`, then the timed `groth16()` proof of the same
+///   program and input and `verify`; the wrap is the difference;
+/// - the job path's checks on the Groth16 proof (`prove_job`): its public values are the ones the
+///   execution committed, it verifies, and it is a real (non-mock) Groth16 proof; plus the seal a
+///   contract verifies (`bytes()`, 356 bytes) accepted by `Groth16Verifier` and rejected with a
+///   flipped byte.
+///
+/// Knobs: `SP1_B6_INPUT` (zkop-mix input, default 3202: the scored 50,007,139-cycle proof),
+/// `SP1_B6_REPEAT` (rounds in this server, default 1), `SP1_B6_WARMUP` (default 1: one discarded
+/// zkop-mix(200) compressed proof first, as `measure_zkop_mix`; 0 makes the first round the
+/// server's first proof), `SP1_B6_SERVER_LOG` with `SP1_B6_GROTH16=gpu|cpu` (asserts per round
+/// which gnark prover made the proof, from the server's log; needs `RUST_LOG=info`), and
+/// `SP1_V8_SERVER`, `SP1_V8_HOME`, `SP1_V8_ELF_DIR`, `SP1_GROTH16_CIRCUIT_PATH` as above (the
+/// installed circuit under the developer's HOME by default; never downloaded).
+#[test]
+#[ignore = "needs the Metal sp1-gpu-server (SP1_V8_SERVER), the GPU and the Groth16 circuit"]
+fn metal_worker_zkop_mix_compressed_and_groth16() {
+    if std::env::var_os("SP1_GROTH16_CIRCUIT_PATH").is_none() {
+        std::env::set_var(
+            "SP1_GROTH16_CIRCUIT_PATH",
+            env_path("HOME").join(".sp1/circuits/groth16"),
+        );
+    }
+    let real_home = install_server();
+    let dir = std::env::var_os("SP1_V8_ELF_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| real_home.join("zkminer/fixtures/sp1/elf"));
+    let bytes = std::fs::read(dir.join("zkop-mix-sp1-guest")).expect("zkop-mix-sp1-guest");
+    let elf: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    let input: u32 =
+        std::env::var("SP1_B6_INPUT").map_or(ZKOP_MIX_ITERATIONS, |v| v.parse().unwrap());
+    let repeat: usize = std::env::var("SP1_B6_REPEAT").map_or(1, |v| v.parse().unwrap());
+    let warmup = std::env::var("SP1_B6_WARMUP").map_or(true, |v| v != "0");
+    let server_log = std::env::var_os("SP1_B6_SERVER_LOG").map(PathBuf::from);
+    let expect = std::env::var("SP1_B6_GROTH16").ok();
+    assert!(
+        matches!(expect.as_deref(), None | Some("gpu" | "cpu")),
+        "SP1_B6_GROTH16 is gpu or cpu"
+    );
+    assert!(expect.is_none() || server_log.is_some(), "SP1_B6_GROTH16 needs SP1_B6_SERVER_LOG");
+
+    let t = Instant::now();
+    let prover = ProverClient::builder().cuda().build();
+    eprintln!(
+        "B6: server start (ProverClient::builder().cuda().build()) {:.3} s",
+        t.elapsed().as_secs_f64()
+    );
+    let mut keys = Vec::new();
+    let stdin_of = |iterations: u32| {
+        let mut stdin = SP1Stdin::new();
+        stdin.write_slice(&iterations.to_le_bytes());
+        stdin
+    };
+    if warmup {
+        keys.push(prover.setup(Elf::from(elf)).expect("setup"));
+        let pk = keys.last().expect("just pushed");
+        let t = Instant::now();
+        let proof = prover
+            .prove(pk, stdin_of(ZKOP_MIX_WARMUP_ITERATIONS))
+            .compressed()
+            .run()
+            .expect("warm-up prove failed");
+        prover.verify(&proof, pk.verifying_key(), None).expect("warm-up verification FAILED");
+        eprintln!(
+            "B6: warm-up zkop-mix({ZKOP_MIX_WARMUP_ITERATIONS}) compressed {:.3} s, verified",
+            t.elapsed().as_secs_f64()
+        );
+    }
+    for round in 0..repeat {
+        let stdin = stdin_of(input);
+        let t = Instant::now();
+        let (public_values, report) =
+            prover.execute(Elf::from(elf), stdin.clone()).run().expect("execute failed");
+        let execute_secs = t.elapsed().as_secs_f64();
+        let cycles = report.total_instruction_count();
+        let t = Instant::now();
+        keys.push(prover.setup(Elf::from(elf)).expect("setup"));
+        let pk = keys.last().expect("just pushed");
+        let setup_secs = t.elapsed().as_secs_f64();
+
+        let t = Instant::now();
+        let compressed = prover.prove(pk, stdin.clone()).compressed().run().expect("prove failed");
+        let stark_secs = t.elapsed().as_secs_f64();
+        prover.verify(&compressed, pk.verifying_key(), None).expect("proof verification FAILED");
+
+        let markers_before = server_log.as_deref().map(metal_groth16_markers);
+        let t = Instant::now();
+        let proof = prover.prove(pk, stdin).groth16().run().expect("Groth16 prove failed");
+        let groth16_secs = t.elapsed().as_secs_f64();
+        assert_eq!(
+            proof.public_values.to_vec(),
+            public_values.to_vec(),
+            "the Groth16 proof is not of this input (its public values differ from the execution's)"
+        );
+        let t = Instant::now();
+        prover.verify(&proof, pk.verifying_key(), None).expect("Groth16 verification FAILED");
+        let verify_secs = t.elapsed().as_secs_f64();
+        let sp1_sdk::SP1Proof::Groth16(groth16) = &proof.proof else {
+            panic!("expected a Groth16 proof, got {}", proof.proof)
+        };
+        assert!(!groth16.encoded_proof.is_empty(), "expected a real (non-mock) Groth16 proof");
+        let seal = proof.bytes();
+        assert_eq!(seal.len(), 4 + 32 * 8 + 3 * 32, "the on-chain seal's length");
+        assert_eq!(seal[..4], groth16.groth16_vkey_hash[..4], "the seal's verifier selector");
+        let vkey_hash = sp1_sdk::HashableKey::bytes32(pk.verifying_key());
+        let values = proof.public_values.as_slice();
+        Groth16Verifier::verify(&seal, values, &vkey_hash, &GROTH16_VK_BYTES)
+            .expect("the on-chain seal is accepted by the CPU verifier");
+        let mut altered = seal.clone();
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
+        assert!(
+            Groth16Verifier::verify(&altered, values, &vkey_hash, &GROTH16_VK_BYTES).is_err(),
+            "a seal with a flipped byte must be rejected"
+        );
+        let wrap = wrap_by_difference(stark_secs, groth16_secs)
+            .map_or("none (Groth16 faster than its STARK)".to_string(), |w| format!("{w:.3} s"));
+        eprintln!(
+            "B6: round {round}: zkop-mix({input}) {cycles} cycles; stark_secs {stark_secs:.3} s; \
+             Groth16 {groth16_secs:.3} s (client); wrap by difference {wrap}; execute \
+             {execute_secs:.3} s, setup {setup_secs:.3} s (untimed); both verified (Groth16 in \
+             {verify_secs:.3} s), public values equal the execution's, {}-byte seal accepted \
+             (vkey hash {vkey_hash}), altered seal rejected",
+            seal.len()
+        );
+        if let (Some(expect), Some(log), Some(before)) =
+            (expect.as_deref(), server_log.as_deref(), markers_before)
+        {
+            let after = metal_groth16_markers(log);
+            let delta: Vec<usize> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+            let want = if expect == "gpu" { [1, 1, 0] } else { [0, 0, 0] };
+            assert_eq!(
+                delta,
+                want,
+                "round {round}: helper armed / GPU proof checked / CPU fallback counts for this \
+                 Groth16 proof in {} (SP1_B6_GROTH16={expect})",
+                log.display()
+            );
+            eprintln!("B6: round {round}: the Groth16 proof was made by gnark's {expect} prover");
+        }
+    }
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("a tokio runtime");
     rt.block_on(async move {
         drop(keys);
