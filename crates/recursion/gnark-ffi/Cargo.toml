@@ -55,6 +55,12 @@ ark-ff = { version = "0.5", default-features = false, features = ["parallel"] }
 ark-serialize = { version = "0.5", default-features = false }
 sp1-verifier = { workspace = true, features = ["std"] }
 
+# B4's Metal Groth16 test (tests/metal_groth16.rs) proves with the Metal entry points of sp1-gpu-sys
+# (B1's solver, B2's MSMs, B3's computeH). A workspace crate, macOS only; its `cuda`-feature edge
+# back to this crate is off, so there is no cycle.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sp1-gpu-sys = { workspace = true }
+
 [[example]]
 name = "groth16_concurrent_witnesses"
 required-features = ["native", "cuda"]
@@ -133,6 +139,10 @@ required-features = ["native", "cuda"]
 native = ["dep:bindgen", "dep:clap", "dep:libloading", "dep:libc", "dep:tracing-subscriber"]
 groth16-cuda = []
 cuda = ["sp1-gpu-groth16/cuda", "dep:sp1-gpu-plonk", "sp1-gpu-plonk/cuda", "dep:sp1-gpu-host-alloc"]
+# Test builds on macOS only (sp1-gpu docs/metal-port/PLAN.md W5 B4): the GPU Groth16 prover takes
+# its blinding scalars from SP1_GROTH16_FIXED_BLINDING (go/sp1/groth16_blinding_fixed.go), so that
+# its proofs can be compared byte for byte with gnark's CPU prover. Never in a product build.
+groth16-fixed-blinding = ["native"]
 
 [lints]
 workspace = true
