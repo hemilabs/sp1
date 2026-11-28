@@ -73,3 +73,7 @@ pub mod r1cs;
 // T3: the zerocheck struct-layout probes of `layout_check.cu` (only the `ffi_layout` test calls
 // them); they panic as not ported until the MSL zerocheck structs exist (I3a/I3b).
 pub mod layout_probes;
+
+// B2: the BN254 G1/G2 MSM of the Metal Groth16 prover (W5) and its host-side point arithmetic.
+pub mod bn254_host;
+pub mod msm;
