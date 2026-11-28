@@ -82,7 +82,10 @@ fn arm_gpu_if_asked(build_dir: &Path) -> bool {
             true
         }
         Err(e) => {
-            tracing::warn!("Groth16 helper: the GPU prover is not armed ({e}); proving with gnark's CPU prover");
+            tracing::warn!(
+                "Groth16 helper: the GPU prover is not armed ({e}); proving with gnark's CPU \
+                 prover"
+            );
             false
         }
     }
@@ -221,6 +224,15 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
     if let Err(e) = std::fs::write(&out, bytes) {
         tracing::error!("failed to write {}: {e}", out.display());
         return EXIT_CANNOT_WRITE;
+    }
+    // The helper's whole-life peak, for admission figures: a sampler misses its short peaks (the
+    // Metal GPU prover's MSMs by ~1.2 GiB at 1-s samples; sp1-gpu docs/metal-port/notes/B5.md).
+    #[cfg(target_os = "macos")]
+    if let Some(peak) = crate::macos_host::lifetime_max_phys_footprint() {
+        tracing::info!(
+            "Groth16 helper: lifetime peak phys_footprint {:.2} GiB",
+            peak as f64 / (1u64 << 30) as f64
+        );
     }
     0
 }

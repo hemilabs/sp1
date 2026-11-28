@@ -1,5 +1,6 @@
-//! H0: a Metal build of sp1-gpu-sys reports the Metal backend, has no Groth16/R1CS GPU entry
-//! points, and embeds a kernel library for the minimum macOS that loads and runs on this Mac's GPU.
+//! H0: a Metal build of sp1-gpu-sys reports the Metal backend, embeds a kernel library for the
+//! minimum macOS that loads and runs on this Mac's GPU, and (since W5 B5) hands gnark's Groth16
+//! prover the Metal Groth16/R1CS GPU entry points.
 //!
 //! Run it under `gpu-run --light` (it allocates 4 KiB on the GPU).
 #![cfg(all(target_os = "macos", metal_backend))]
@@ -8,12 +9,19 @@ use metal::{Device, MTLResourceOptions, MTLSize};
 use sp1_gpu_sys::metal::{buildinfo_value, METALLIB, METALLIB_BUILDINFO, METAL_MACOS_MIN};
 
 #[test]
-fn backend_is_metal_without_gpu_groth16() {
+fn backend_is_metal_with_gpu_groth16() {
     assert_eq!(sp1_gpu_sys::BACKEND, "metal");
     assert!(!sp1_gpu_sys::is_hip_backend());
-    // Until W5 the server uses the CPU gnark helper on Metal (PLAN section 3.0).
-    assert!(sp1_gpu_sys::groth16_entry_points().is_none());
-    assert!(sp1_gpu_sys::r1cs_solver_entry_points().is_none());
+    // Since W5 B5 the Groth16 hooks are the Metal entry points (B1 solver, B2 MSMs, B3 computeH).
+    let metal = sp1_gpu_sys::metal_groth16_entry_points().expect("Metal Groth16 entry points");
+    assert_eq!(
+        sp1_gpu_sys::groth16_entry_points(),
+        Some((metal.compute_h, metal.msm_g1, metal.msm_g2))
+    );
+    assert_eq!(
+        sp1_gpu_sys::r1cs_solver_entry_points(),
+        Some((metal.r1cs_create, metal.r1cs_solve, metal.r1cs_destroy))
+    );
 }
 
 #[test]

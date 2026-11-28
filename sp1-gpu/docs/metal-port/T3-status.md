@@ -320,7 +320,7 @@ A test is listed under the first unported kernel it reached. Porting that kernel
 | test:metal_audit | `aot_archive_from_build_archive_py_is_hit` | ignored |  | 0.0 | - |
 | test:metal_audit | `oversized_threadgroup_control_is_flagged` | pass |  | 0.1 | light |
 | test:metal_audit | `pipelines_respect_threadgroup_limits` | pass |  | 0.0 | light |
-| test:metal_backend | `backend_is_metal_without_gpu_groth16` | pass |  | 0.0 | light |
+| test:metal_backend | `backend_is_metal_with_gpu_groth16` (renamed by B5) | pass |  | 0.0 | light |
 | test:metal_backend | `embedded_library_runs_on_the_gpu` | pass |  | 0.0 | light |
 | test:metal_backend | `library_targets_the_minimum_macos` | pass |  | 0.0 | light |
 | test:metal_basefold | `batch_flattened_matches_cuda` | pass |  | 0.1 | light |

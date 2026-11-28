@@ -67,10 +67,10 @@ pub fn metal_groth16_mode(value: Option<&str>, tier_gpu: bool) -> (MetalGroth16M
 
 /// Registers the Metal entry points as gnark's GPU Groth16 hooks in this process: computeH, the
 /// G1 and G2 MSMs (the G2 MSM on the GPU: B4 measured 0.7 s there against 3.4 s on the CPU
-/// beside the G1 MSMs, gnark-ffi's default on this Mac) and the GPU R1CS solver (used only where
-/// its circuit data is named for the circuit). Returns what it registered, for the log, or why it
-/// could not (not the Metal backend).
-pub fn arm_gnark_gpu_prover() -> Result<String, String> {
+/// beside the G1 MSMs, gnark-ffi's default on this Mac) and, with `solver`, the GPU R1CS solver
+/// (used only where its circuit data is named for the circuit). Returns what it registered, for
+/// the log, or why it could not (not the Metal backend).
+pub fn arm_gnark_gpu_prover(solver: bool) -> Result<String, String> {
     let entry = sp1_gpu_cudart::sys::metal_groth16_entry_points()
         .ok_or_else(|| "this sp1-gpu-sys build is not the Metal backend".to_string())?;
     // The budget, which gnark-ffi reads as the GPU's memory: below 64 GiB it destroys the GPU
@@ -83,15 +83,57 @@ pub fn arm_gnark_gpu_prover() -> Result<String, String> {
         total,
     );
     sp1_recursion_gnark_ffi::ffi::set_groth16_g2_msm_on_gpu(true);
-    sp1_recursion_gnark_ffi::ffi::set_groth16_gpu_r1cs_solver(
-        entry.r1cs_create,
-        entry.r1cs_solve,
-        entry.r1cs_destroy,
-    );
+    if solver {
+        sp1_recursion_gnark_ffi::ffi::set_groth16_gpu_r1cs_solver(
+            entry.r1cs_create,
+            entry.r1cs_solve,
+            entry.r1cs_destroy,
+        );
+    }
     Ok(format!(
-        "Metal computeH, G1/G2 MSMs and R1CS solver, budget {:.2} GiB",
+        "Metal computeH, G1/G2 MSMs{}, budget {:.2} GiB",
+        if solver { " and R1CS solver" } else { "" },
         total as f64 / (1u64 << 30) as f64
     ))
+}
+
+/// Whether `SP1_GPU_R1CS_SOLVER` asks for the GPU R1CS solver (`gpu`). In process, gnark-ffi
+/// solves on the GPU by default on a Mac where the solver is registered, and builds its circuit
+/// data (~16 GB at its peak) where `r1cs_solve_plan` is on `PATH`
+/// (`groth16_bn254.rs` `in_process_prep_circuit_dir`): the in-process placement registers the
+/// solver only when asked. The helper registers it always and uses it only when asked and its data
+/// is built already (`cpu_helper.rs`).
+fn gpu_r1cs_solver_asked() -> bool {
+    std::env::var("SP1_GPU_R1CS_SOLVER").as_deref() == Ok("gpu")
+}
+
+/// The least of the working-set budget a Metal GPU helper is started with: its peak GPU-resident
+/// bytes with the 1 GiB cache were 4.61 GB (4.29 GiB), plus the pipelines and margin.
+pub const HELPER_MIN_GPU_BUDGET: u64 = 6 << 30;
+
+/// The working-set budget for the next Metal GPU helper ([`sp1_recursion_gnark_ffi::metal_helper::
+/// HelperGpuBudget`]): what this server leaves free of its own (the budget less its allocator's
+/// bytes in use and the host reserve, `cuda_mem_get_info`), so that the two processes'
+/// GPU-resident memory together stays within the one budget; or why that is below
+/// [`HELPER_MIN_GPU_BUDGET`].
+fn helper_gpu_budget() -> Result<u64, String> {
+    let (free, total) = sp1_gpu_cudart::cuda_memory_info()
+        .map_err(|e| format!("the Metal budget is unknown ({e:?})"))?;
+    helper_gpu_budget_from(free as u64, total as u64)
+}
+
+fn helper_gpu_budget_from(free: u64, total: u64) -> Result<u64, String> {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    if free < HELPER_MIN_GPU_BUDGET {
+        return Err(format!(
+            "{:.2} GiB of this server's {:.2} GiB Metal budget is free, and the Metal GPU helper \
+             needs {:.0} GiB",
+            gib(free),
+            gib(total),
+            gib(HELPER_MIN_GPU_BUDGET)
+        ));
+    }
+    Ok(free)
 }
 
 /// The Metal allocator's cache cap in the Groth16 helper, unless `SP1_METAL_POOL_CACHE_BYTES` is
@@ -104,7 +146,7 @@ pub const HELPER_POOL_CACHE_BYTES: u64 = 1 << 30;
 /// once and exits), then gnark's hooks.
 fn helper_gpu_setup(_build_dir: &Path) -> Result<String, String> {
     sp1_gpu_cudart::sys::metal_set_pool_cache_default(Some(HELPER_POOL_CACHE_BYTES));
-    arm_gnark_gpu_prover()
+    arm_gnark_gpu_prover(true)
 }
 
 /// Lets a Groth16 helper started from this binary arm the Metal GPU prover when its server asks
@@ -124,7 +166,7 @@ pub(crate) fn arm_for_server(tier_gpu: bool) -> MetalGroth16Mode {
     let value = std::env::var(METAL_GROTH16_ENV).ok();
     let (mode, why) = metal_groth16_mode(value.as_deref(), tier_gpu);
     let mode = match mode {
-        MetalGroth16Mode::InProcess => match arm_gnark_gpu_prover() {
+        MetalGroth16Mode::InProcess => match arm_gnark_gpu_prover(gpu_r1cs_solver_asked()) {
             Ok(what) => {
                 tracing::info!(
                     "Groth16 on Metal: gnark's GPU prover in this process ({why}): {what}"
@@ -138,6 +180,7 @@ pub(crate) fn arm_for_server(tier_gpu: bool) -> MetalGroth16Mode {
         },
         MetalGroth16Mode::Helper => {
             tracing::info!("Groth16 on Metal: gnark's GPU prover in the Groth16 helper ({why})");
+            sp1_recursion_gnark_ffi::metal_helper::set_helper_gpu_budget(helper_gpu_budget);
             MetalGroth16Mode::Helper
         }
         MetalGroth16Mode::Cpu => {
@@ -152,6 +195,16 @@ pub(crate) fn arm_for_server(tier_gpu: bool) -> MetalGroth16Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helper_gets_what_the_server_leaves_of_the_budget() {
+        const GIB: u64 = 1 << 30;
+        // 2^28 tier after V6's release: 28.08 GiB budget, 4.21 GiB in use, 2 GiB host reserve.
+        assert_eq!(helper_gpu_budget_from(21 * GIB, 28 * GIB), Ok(21 * GIB));
+        assert_eq!(helper_gpu_budget_from(6 * GIB, 16 * GIB), Ok(6 * GIB));
+        let refused = helper_gpu_budget_from(6 * GIB - 1, 16 * GIB).unwrap_err();
+        assert!(refused.contains("needs 6 GiB"), "{refused}");
+    }
 
     #[test]
     fn the_tier_decides_unless_the_variable_says_otherwise() {

@@ -13,7 +13,6 @@ mod koalabear;
 mod cpu_helper;
 pub mod device_caches;
 pub mod ffi;
-// The Metal GPU Groth16 helper's switches (sp1-gpu docs/metal-port/PLAN.md W5 B5): macOS only.
 #[cfg(feature = "native")]
 mod gpu_cache;
 #[cfg(feature = "native")]
@@ -24,6 +23,7 @@ mod groth16_queue;
 #[cfg(feature = "native")]
 mod host_lock;
 pub mod host_memory;
+// The Metal GPU Groth16 helper's switches (sp1-gpu docs/metal-port/PLAN.md W5 B5): macOS only.
 #[cfg(target_os = "macos")]
 pub mod metal_helper;
 // macOS host queries for the final wrap (docs/metal-port/PLAN.md V2, S10).

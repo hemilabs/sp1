@@ -1211,13 +1211,20 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 // SP1_GROTH16_G2_ON_CPU=0: not "gnark CPU".
                 // Metal (sp1-gpu docs/metal-port/PLAN.md W5 B5): the helper itself arms gnark's GPU
                 // prover on the Metal entry points (sp1-gpu-prover's `metal_groth16`).
+                // Its reason is not `use_gpu`'s (which is about sppark's GPU helper): the
+                // placement is sp1-gpu-prover's (`SP1_METAL_GROTH16`, the Metal tier).
                 #[cfg(target_os = "macos")]
                 let metal_helper = sp1_recursion_gnark_ffi::metal_helper::helper_uses_gpu()
-                    && override_env.as_deref() != Some("0");
+                    && !matches!(override_env.as_deref(), Some("0" | "false"));
                 #[cfg(not(target_os = "macos"))]
                 let metal_helper = false;
+                let shown_reason: &str = if metal_helper && !gpu {
+                    "the Metal Groth16 placement (SP1_METAL_GROTH16, the Metal tier's groth16_gpu)"
+                } else {
+                    &reason
+                };
                 tracing::info!(
-                    "Groth16 prover: {} ({reason})",
+                    "Groth16 prover: {} ({shown_reason})",
                     if gpu {
                         "GPU helper"
                     } else if metal_helper {

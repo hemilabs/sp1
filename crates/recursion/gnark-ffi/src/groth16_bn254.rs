@@ -152,14 +152,62 @@ fn cpu_helper_heap_limit(available: Option<u64>) -> Option<u64> {
     Some(available.saturating_sub(CPU_HELPER_NON_HEAP_BYTES).max(CPU_HELPER_MIN_HEAP_LIMIT))
 }
 
-/// The Go heap limit of the Metal GPU helper (sp1-gpu docs/metal-port/PLAN.md W5 B5): at most
-/// [`CPU_HELPER_MIN_HEAP_LIMIT`]. Its Metal buffers (up to ~4.6 GB GPU-resident) come on top of
-/// the heap, and without this cap the server group peaked at 22.07-22.45 GiB at the 2^28 tier
-/// against 19.27 GiB for the CPU helper; with it 19.83 GiB, at +1.6 s per proof (gnark's solve;
-/// notes/B5.md). `GOMEMLIMIT` set by the user still wins.
+/// The Go heap limit of the Metal GPU helper (sp1-gpu docs/metal-port/PLAN.md W5 B5) that has
+/// `available` bytes to use: [`CPU_HELPER_MIN_HEAP_LIMIT`] (12 GiB), or none where at least
+/// [`METAL_GPU_HELPER_UNCAPPED_AVAILABLE`] is available. Its Metal buffers (up to ~4.6 GB
+/// GPU-resident) come on top of the heap: with gnark-ffi's CPU rule (14 GiB at the 2^28 tier on a
+/// 36 GB Mac) the helper's lifetime peak `phys_footprint` was 17.35-17.41 GiB, with 12 GiB
+/// 15.86-16.00 GiB, at +1.6 s per proof (gnark's solve; notes/B5.md). `GOMEMLIMIT` set by the
+/// user still wins.
 #[cfg(all(feature = "native", target_os = "macos"))]
-fn metal_gpu_helper_heap_limit(cpu_limit: Option<u64>) -> u64 {
-    cpu_limit.map_or(CPU_HELPER_MIN_HEAP_LIMIT, |limit| limit.min(CPU_HELPER_MIN_HEAP_LIMIT))
+fn metal_gpu_helper_heap_limit(available: Option<u64>) -> Option<u64> {
+    let roomy = available.is_some_and(|available| available >= METAL_GPU_HELPER_UNCAPPED_AVAILABLE);
+    (!roomy).then_some(CPU_HELPER_MIN_HEAP_LIMIT)
+}
+
+/// The available memory from which the Metal GPU helper's Go heap is not limited: its uncapped
+/// lifetime peak (17.41 GiB measured) plus margin, so the 64 GB+ Macs, not the 24 GB or 36 GB
+/// tiers (whose measured availability at the wrap is 4-16 GiB).
+#[cfg(all(feature = "native", target_os = "macos"))]
+const METAL_GPU_HELPER_UNCAPPED_AVAILABLE: u64 = 24 << 30;
+
+/// What the Metal GPU helper uses beyond its Go heap limit: its Metal buffers and runtime
+/// (lifetime peak 15.86-16.00 GiB at a 12 GiB heap; notes/B5.md).
+#[cfg(all(feature = "native", target_os = "macos"))]
+const METAL_GPU_HELPER_NON_HEAP_BYTES: u64 = 4 << 30;
+
+/// Sets the Metal GPU helper's Go heap limit ([`metal_gpu_helper_heap_limit`]) on its command,
+/// given `available` bytes, and logs it.
+#[cfg(all(feature = "native", target_os = "macos"))]
+fn limit_metal_gpu_helper_heap(cmd: &mut std::process::Command, available: Option<u64>) {
+    let limit = metal_gpu_helper_heap_limit(available);
+    let available = available.unwrap_or(0);
+    let Some(limit) = limit else {
+        tracing::info!(
+            "{} GiB of memory is available: the Groth16 GPU (Metal) helper's Go heap is not \
+             limited",
+            available >> 30
+        );
+        return;
+    };
+    let needs = limit + METAL_GPU_HELPER_NON_HEAP_BYTES;
+    if available < needs {
+        tracing::warn!(
+            "only {} GiB of memory is reported available, and the Groth16 GPU (Metal) helper needs \
+             ~{} GiB (a {} GiB Go heap and its Metal buffers)",
+            available >> 30,
+            needs >> 30,
+            limit >> 30
+        );
+    }
+    tracing::info!(
+        "{} GiB of memory is available: limiting the Groth16 GPU (Metal) helper's Go heap to {} \
+         GiB (its Metal buffers come on top, ~{} GiB in all)",
+        available >> 30,
+        limit >> 30,
+        needs >> 30
+    );
+    cmd.env("GOMEMLIMIT", format!("{}MiB", limit >> 20));
 }
 
 #[cfg(all(test, feature = "native", target_os = "macos"))]
@@ -167,14 +215,19 @@ mod metal_gpu_helper_heap_tests {
     use super::*;
 
     #[test]
-    fn the_metal_gpu_helper_heap_is_at_most_12_gib() {
+    fn the_metal_gpu_helper_heap_is_12_gib_unless_memory_is_plentiful() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(metal_gpu_helper_heap_limit(None), 12 * GIB);
-        assert_eq!(metal_gpu_helper_heap_limit(Some(14 * GIB)), 12 * GIB);
-        assert_eq!(metal_gpu_helper_heap_limit(Some(12 * GIB)), 12 * GIB);
-        // The CPU rule never goes below 12 GiB; whatever it says, this is no more.
-        assert_eq!(metal_gpu_helper_heap_limit(cpu_helper_heap_limit(Some(GIB))), 12 * GIB);
-        assert_eq!(metal_gpu_helper_heap_limit(cpu_helper_heap_limit(Some(64 * GIB))), 12 * GIB);
+        assert_eq!(metal_gpu_helper_heap_limit(None), Some(12 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(GIB)), Some(12 * GIB));
+        // The CPU rule would give 14 GiB here (the 2^28 tier of a 36 GB Mac).
+        assert_eq!(cpu_helper_heap_limit(Some(16 * GIB)), Some(14 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(16 * GIB)), Some(12 * GIB));
+        // The CPU rule leaves the heap alone from 18 GiB; the Metal helper's buffers need more.
+        assert_eq!(cpu_helper_heap_limit(Some(20 * GIB)), None);
+        assert_eq!(metal_gpu_helper_heap_limit(Some(20 * GIB)), Some(12 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(24 * GIB - 1)), Some(12 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(24 * GIB)), None);
+        assert_eq!(metal_gpu_helper_heap_limit(Some(64 * GIB)), None);
     }
 }
 
@@ -733,20 +786,40 @@ impl Groth16Bn254Prover {
         let scratch =
             crate::gpu_cache::proof_tempdir(Some(&std::env::temp_dir()), "sp1_groth16_cpu_")?;
         let out_path = scratch.path().join("proof.json");
+        // Metal: whether the helper arms the GPU prover its binary registered (`cpu_helper`), and
+        // with which working-set budget (sp1-gpu docs/metal-port/PLAN.md W5 B5).
         #[cfg(target_os = "macos")]
-        let kind = if crate::metal_helper::helper_uses_gpu() { "GPU (Metal)" } else { "CPU" };
+        let metal_gpu = match crate::metal_helper::helper_prover() {
+            crate::metal_helper::HelperProver::Cpu => None,
+            crate::metal_helper::HelperProver::CpuBecause(why) => {
+                tracing::info!(
+                    "Groth16: the helper proves with gnark's CPU prover this time ({why}), not the \
+                     Metal GPU prover"
+                );
+                None
+            }
+            crate::metal_helper::HelperProver::Gpu(budget) => Some(budget),
+        };
+        #[cfg(target_os = "macos")]
+        let kind = if metal_gpu.is_some() { "GPU (Metal)" } else { "CPU" };
         #[cfg(not(target_os = "macos"))]
         let kind = "CPU";
         let what = format!("Groth16 {kind} helper {}", helper.program.display());
         for attempt in 1..=2 {
             let mut cmd = helper.command();
-            // Metal: the helper arms the GPU prover its binary registered (`cpu_helper`), where
-            // this prover asked for it (sp1-gpu docs/metal-port/PLAN.md W5 B5).
             #[cfg(target_os = "macos")]
-            if crate::metal_helper::helper_uses_gpu() {
-                cmd.env(crate::metal_helper::HELPER_GPU_ENV, "1");
-            } else {
-                cmd.env_remove(crate::metal_helper::HELPER_GPU_ENV);
+            match metal_gpu {
+                Some(budget) => {
+                    cmd.env(crate::metal_helper::HELPER_GPU_ENV, "1");
+                    // What this server leaves of its budget: the two processes' GPU-resident
+                    // memory together stays within it.
+                    if let Some(budget) = budget {
+                        cmd.env("SP1_METAL_MAX_WORKING_SET_BYTES", budget.to_string());
+                    }
+                }
+                None => {
+                    cmd.env_remove(crate::metal_helper::HELPER_GPU_ENV);
+                }
             }
             cmd.arg("--build-dir")
                 .arg(build_dir)
@@ -756,34 +829,34 @@ impl Groth16Bn254Prover {
                 .arg(&out_path);
             if std::env::var_os("GOMEMLIMIT").is_none() {
                 let available = memory_available();
-                let limit = cpu_helper_heap_limit(available);
                 #[cfg(target_os = "macos")]
-                let limit = if crate::metal_helper::helper_uses_gpu() {
-                    let limit = metal_gpu_helper_heap_limit(limit);
-                    tracing::info!(
-                        "limiting the Metal GPU Groth16 helper's Go heap to {} GiB",
-                        limit >> 30
-                    );
-                    Some(limit)
-                } else {
-                    limit
-                };
-                if let Some(limit) = limit {
-                    let available = available.unwrap_or(0);
-                    if available < limit + CPU_HELPER_NON_HEAP_BYTES {
-                        tracing::warn!(
-                            "only {} GiB of memory is available, and the Groth16 CPU helper needs \
-                             ~13 GiB however its heap is limited; it will likely be OOM-killed",
-                            available >> 30
+                let metal = metal_gpu.is_some();
+                #[cfg(target_os = "macos")]
+                if metal {
+                    limit_metal_gpu_helper_heap(&mut cmd, available);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let metal = false;
+                if !metal {
+                    if let Some(limit) = cpu_helper_heap_limit(available) {
+                        let available = available.unwrap_or(0);
+                        if available < limit + CPU_HELPER_NON_HEAP_BYTES {
+                            tracing::warn!(
+                                "only {} GiB of memory is available, and the Groth16 CPU \
+                                     helper needs ~13 GiB however its heap is limited; it will \
+                                     likely be OOM-killed",
+                                available >> 30
+                            );
+                        }
+                        tracing::info!(
+                            "{} GiB of memory is available and the Groth16 CPU helper peaks \
+                                 at ~16 GiB: limiting its Go heap to {} GiB, which makes it up to \
+                                 ~20% slower",
+                            available >> 30,
+                            limit >> 30
                         );
+                        cmd.env("GOMEMLIMIT", format!("{}MiB", limit >> 20));
                     }
-                    tracing::info!(
-                        "{} GiB of memory is available and the Groth16 CPU helper peaks at ~16 \
-                         GiB: limiting its Go heap to {} GiB, which makes it up to ~20% slower",
-                        available >> 30,
-                        limit >> 30
-                    );
-                    cmd.env("GOMEMLIMIT", format!("{}MiB", limit >> 20));
                 }
             }
             tracing::info!("Proving Groth16 with the {what}");

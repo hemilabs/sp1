@@ -110,7 +110,8 @@ pub struct MetalTier {
 }
 
 /// The Metal tier table, smallest first. Every tier has `trace_buffers <= 2`, single stream and the
-/// memory-saving flags on (the X4 starting defaults), and the Metal GPU Groth16 prover (W5 B5).
+/// memory-saving flags on (the X4 starting defaults); the tiers from 32 GB have the Metal GPU
+/// Groth16 prover (W5 B5), the 24 GB tier not yet (see its `groth16_gpu`).
 pub const METAL_TIERS: [MetalTier; 3] = [
     MetalTier {
         name: "24 GB (minimum target)",
@@ -123,9 +124,12 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         drop_ldes: true,
         recompute_gkr: true,
         separate_recursion_stream: false,
-        // W5 B5: gnark's GPU prover on the Metal entry points, in the Groth16 helper
-        // (`metal_groth16`; `SP1_METAL_GROTH16=cpu` reverts to gnark's CPU prover).
-        groth16_gpu: true,
+        // W5 B5 fix round 1: still gnark's CPU prover here. At this tier's budget (16 GiB) the
+        // server + Metal GPU helper group peaks at 20.96-21.60 GiB (helper lifetime maximum +
+        // server), against 18.14-19.28 GiB for the CPU helper and zk-miner's 20.25 GiB 2^27
+        // admission figure (notes/B5.md). Until ZS3 raises that figure (or B6 re-measures),
+        // `SP1_METAL_GROTH16=helper` opts in.
+        groth16_gpu: false,
         num_core_workers: 1,
         core_buffer_size: 1,
         num_recursion_prover_workers: 1,
@@ -468,8 +472,9 @@ mod tests {
             assert!(tier.lazy_shrink_wrap_buffers, "{tier:?}");
             assert!(tier.drop_ldes && tier.recompute_gkr, "{tier:?}");
             assert!(!tier.separate_recursion_stream, "{tier:?}");
-            // W5 B5 closed the X4 Groth16 deviation: every tier proves Groth16 on Metal.
-            assert!(tier.groth16_gpu, "{tier:?}");
+            // W5 B5 closed the X4 Groth16 deviation from the 32 GB tier; the 24 GB tier keeps
+            // gnark's CPU prover until zk-miner's 2^27 admission figure admits the GPU helper.
+            assert_eq!(tier.groth16_gpu, !tier.name.starts_with("24 GB"), "{tier:?}");
             assert_eq!(tier.num_core_workers, 1, "{tier:?}");
             assert!((1..=2).contains(&tier.num_recursion_prover_workers), "{tier:?}");
             assert_eq!(tier.trace_chunk_slots, 2, "{tier:?}");
