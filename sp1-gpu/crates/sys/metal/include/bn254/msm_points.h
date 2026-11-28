@@ -33,14 +33,14 @@
 //   always_inline (its G12 R17 finding: wrong G2 window sums with out-of-line point additions in
 //   these loops); SP1's bn254 headers are always_inline by default (B0).
 //
-// Every function of the MSM point TUs is always_inline in EVERY build setting, risc0's rule for
-// its window TU (msm_window.metal, risc0 G12): the pragma below also covers the bn254 headers,
-// which this header includes first, so T1's compiler-inlining G-IR settings (auto-*:
+// Every function the MSM point kernels call is always_inline in EVERY build setting, risc0's
+// rule for its window TU (msm_window.metal, risc0 G12): the pragma below also covers the bn254
+// headers, which this header includes first, so T1's compiler-inlining G-IR settings (auto-*:
 // `-DBN254_FN='inline ...'`) do not relax them here. No loop of these kernels calls a function,
 // so the R17 call-in-loop shape cannot occur. Measured reason (notes/B2.md): with the field
 // operations left to the compiler at -Oz (the auto-Oz variant, before this pragma), the G1
 // MSMs of the G-DET stress gave wrong results in 2 of 30 and 1 of 30 repetitions under
-// concurrent GPU load (the R17 defect; production O2 was 0 of 1,000).
+// concurrent GPU load (the R17 defect; 3 of 200 each on a rerun; production O2 was 0 of 1,000).
 #pragma once
 
 #pragma clang attribute push(__attribute__((always_inline)), apply_to = function)
@@ -128,6 +128,11 @@ BN254_FN void msm_bucket_piece(constant MsmArgs& a, uint32_t pc, uint32_t wl) {
   reinterpret_cast<device Xyzz<F>*>(a.pieces)[out] = acc;
   a.piece_bucket[out] = b;
 }
+
+// The kernels themselves stay outside the always_inline region: marked always_inline, their
+// linked -O0 bodies differed from their TUs' IR (ir_scan --scan-metallib, lib-O0), while
+// everything they call is always_inline from the region above.
+#pragma clang attribute pop
 
 template <class F>
 [[max_total_threads_per_threadgroup(256)]]
@@ -320,5 +325,3 @@ kernel void bn254_msm_window_reduce(constant MsmArgs& a [[buffer(0)]],
   if (tid == 0)
     reinterpret_cast<device Xyzz<F>*>(a.wsum)[w] = acc;
 }
-
-#pragma clang attribute pop
