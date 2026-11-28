@@ -87,6 +87,10 @@ func init() {
 	gpuHooks.g2OnGpu = -1
 }
 
+// beforeGpuMsms, where set, runs after computeH and before the MSMs. Only the Metal Groth16 helper
+// sets it (prove_groth16_isolated_gpu.go, darwin); nil everywhere else.
+var beforeGpuMsms func()
+
 // SetG2MsmOnGpu records where the host's GPU is known to run the G2 MSM faster (onGpu) or slower
 // than the CPU does alongside the G1 MSMs, in place of g2MsmOnCpu's default.
 func SetG2MsmOnGpu(onGpu bool) {
@@ -653,6 +657,10 @@ func proveGroth16Gpu(circuit *groth16Circuit, pk *groth16_bn254.ProvingKey, full
 			fmt.Printf("CPU msm B2 (%d) took %s\n", len(wireValuesB), time.Since(t))
 			chBs <- err
 		}()
+	}
+
+	if beforeGpuMsms != nil {
+		beforeGpuMsms()
 	}
 
 	// The G1 MSMs, one after the other on the GPU.

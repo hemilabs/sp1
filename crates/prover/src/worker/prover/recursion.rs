@@ -1212,16 +1212,32 @@ impl<A: ArtifactClient, C: SP1ProverComponents> SP1RecursionProver<A, C> {
                 // Metal (sp1-gpu docs/metal-port/PLAN.md W5 B5): the helper itself arms gnark's GPU
                 // prover on the Metal entry points (sp1-gpu-prover's `metal_groth16`).
                 // Its reason is not `use_gpu`'s (which is about sppark's GPU helper): the
-                // placement is sp1-gpu-prover's (`SP1_METAL_GROTH16`, the Metal tier).
+                // placement is sp1-gpu-prover's (`SP1_METAL_GROTH16`, the Metal tier), recorded in
+                // `metal_helper::placement`, and this proof's helper plan (`helper_prover`: also
+                // SP1_GROTH16_GPU and the room left on the GPU), which `prove_isolated` makes
+                // again when it starts the helper.
                 #[cfg(target_os = "macos")]
-                let metal_helper = sp1_recursion_gnark_ffi::metal_helper::helper_uses_gpu()
-                    && !matches!(override_env.as_deref(), Some("0" | "false"));
+                let (metal_helper, metal_reason) = match (
+                    sp1_recursion_gnark_ffi::metal_helper::placement(),
+                    sp1_recursion_gnark_ffi::metal_helper::helper_prover(),
+                ) {
+                    (Some(why), sp1_recursion_gnark_ffi::metal_helper::HelperProver::Gpu(_)) => {
+                        (true, Some(why.to_string()))
+                    }
+                    (
+                        Some(why),
+                        sp1_recursion_gnark_ffi::metal_helper::HelperProver::CpuBecause(now),
+                    ) => (false, Some(format!("{why}; this proof: {now}"))),
+                    (Some(why), sp1_recursion_gnark_ffi::metal_helper::HelperProver::Cpu) => {
+                        (false, Some(why.to_string()))
+                    }
+                    (None, _) => (false, None),
+                };
                 #[cfg(not(target_os = "macos"))]
-                let metal_helper = false;
-                let shown_reason: &str = if metal_helper && !gpu {
-                    "the Metal Groth16 placement (SP1_METAL_GROTH16, the Metal tier's groth16_gpu)"
-                } else {
-                    &reason
+                let (metal_helper, metal_reason) = (false, None::<String>);
+                let shown_reason: &str = match &metal_reason {
+                    Some(why) if !gpu => why,
+                    _ => &reason,
                 };
                 tracing::info!(
                     "Groth16 prover: {} ({shown_reason})",

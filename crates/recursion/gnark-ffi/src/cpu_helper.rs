@@ -178,7 +178,7 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
     // Metal: the GPU prover, where the prover asked for it; `ProveGroth16WithR1cs` then proves on
     // it with the R1CS read below (`go/sp1/prove_groth16_isolated_gpu.go`).
     #[cfg(target_os = "macos")]
-    arm_gpu_if_asked(&args.build_dir);
+    let armed = arm_gpu_if_asked(&args.build_dir);
     let (Some(witness_json), Some(out)) = (args.witness_json, args.out) else {
         unreachable!("clap requires both without --prepare");
     };
@@ -227,12 +227,22 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
     }
     // The helper's whole-life peak, for admission figures: a sampler misses its short peaks (the
     // Metal GPU prover's MSMs by ~1.2 GiB at 1-s samples; sp1-gpu docs/metal-port/notes/B5.md).
+    // With the GPU prover armed, also its peak GPU-resident bytes (the Metal allocator's), whose
+    // sum with the server's stays within the server's budget only as of the helper's start.
     #[cfg(target_os = "macos")]
     if let Some(peak) = crate::macos_host::lifetime_max_phys_footprint() {
-        tracing::info!(
-            "Groth16 helper: lifetime peak phys_footprint {:.2} GiB",
-            peak as f64 / (1u64 << 30) as f64
-        );
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        match crate::metal_helper::gpu_peak_resident().filter(|_| armed) {
+            Some(resident) => tracing::info!(
+                "Groth16 helper: lifetime peak phys_footprint {:.2} GiB, peak GPU-resident {:.2} \
+                 GiB",
+                gib(peak),
+                gib(resident)
+            ),
+            None => {
+                tracing::info!("Groth16 helper: lifetime peak phys_footprint {:.2} GiB", gib(peak))
+            }
+        }
     }
     0
 }

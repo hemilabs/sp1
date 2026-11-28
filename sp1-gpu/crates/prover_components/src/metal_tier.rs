@@ -124,10 +124,12 @@ pub const METAL_TIERS: [MetalTier; 3] = [
         drop_ldes: true,
         recompute_gkr: true,
         separate_recursion_stream: false,
-        // W5 B5 fix round 1: still gnark's CPU prover here. At this tier's budget (16 GiB) the
-        // server + Metal GPU helper group peaks at 20.96-21.60 GiB (helper lifetime maximum +
-        // server), against 18.14-19.28 GiB for the CPU helper and zk-miner's 20.25 GiB 2^27
-        // admission figure (notes/B5.md). Until ZS3 raises that figure (or B6 re-measures),
+        // W5 B5: still gnark's CPU prover here. At this tier's budget (16 GiB) the server +
+        // Metal GPU helper group bound (helper lifetime maximum + server) is 20.43-20.58 GiB
+        // measured, up to 21.19 GiB worst case (fix round 2: the helper's highest lifetime peak
+        // in 53 proofs plus the server's highest footprint meanwhile), against zk-miner's
+        // 20.25 GiB 2^27 admission figure; the CPU helper's is 18.14-20.11 GiB (notes/B5.md,
+        // PLAN erratum E-W5-B5-2, proposed). Until ZS3 raises that figure (or B6 re-measures),
         // `SP1_METAL_GROTH16=helper` opts in.
         groth16_gpu: false,
         num_core_workers: 1,

@@ -50,9 +50,44 @@ pub fn helper_uses_gpu() -> bool {
     HELPER_USES_GPU.load(Ordering::Acquire)
 }
 
+/// Why this prover's Groth16 proofs are placed where they are (the Metal server's
+/// `SP1_METAL_GROTH16` or its tier's `groth16_gpu`), for its "Groth16 prover:" log line, which
+/// otherwise gives the HIP/SYCL card reason. Only the first registration counts.
+static PLACEMENT: OnceLock<String> = OnceLock::new();
+
+/// Records why this prover places its Groth16 proofs as it does ([`placement`]).
+pub fn set_placement(why: String) {
+    let _ = PLACEMENT.set(why);
+}
+
+/// Why this prover places its Groth16 proofs as it does, where it said ([`set_placement`]).
+pub fn placement() -> Option<&'static str> {
+    PLACEMENT.get().map(String::as_str)
+}
+
+/// The GPU-resident bytes at their peak in this process (the Metal allocator's), which a GPU
+/// helper logs at exit beside its lifetime peak `phys_footprint`.
+pub type GpuPeakResident = fn() -> u64;
+
+static GPU_PEAK_RESIDENT: OnceLock<GpuPeakResident> = OnceLock::new();
+
+/// Registers [`GpuPeakResident`]. Only the first registration counts.
+pub fn set_gpu_peak_resident(peak: GpuPeakResident) {
+    let _ = GPU_PEAK_RESIDENT.set(peak);
+}
+
+/// This process's peak GPU-resident bytes, where [`set_gpu_peak_resident`] registered how to
+/// read them.
+pub fn gpu_peak_resident() -> Option<u64> {
+    GPU_PEAK_RESIDENT.get().map(|peak| peak())
+}
+
 /// What gives a GPU helper its working-set budget (`SP1_METAL_MAX_WORKING_SET_BYTES` on its
-/// command), from what the prover itself still holds on the GPU, or why no GPU helper fits beside
-/// it now. Without one, a GPU helper takes its prover's own budget from the environment.
+/// command), from what the prover itself still holds on the GPU when the helper starts, or why no
+/// GPU helper fits beside it now. Without one, a GPU helper takes its prover's own budget from the
+/// environment. It is read once per proof: what the prover allocates on the GPU while its helper
+/// proves (another request's shards, in a server that takes several) is not taken from the
+/// helper's budget.
 pub type HelperGpuBudget = fn() -> Result<u64, String>;
 
 static HELPER_GPU_BUDGET: OnceLock<HelperGpuBudget> = OnceLock::new();

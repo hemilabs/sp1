@@ -114,8 +114,12 @@ pub const HELPER_MIN_GPU_BUDGET: u64 = 6 << 30;
 /// The working-set budget for the next Metal GPU helper ([`sp1_recursion_gnark_ffi::metal_helper::
 /// HelperGpuBudget`]): what this server leaves free of its own (the budget less its allocator's
 /// bytes in use and the host reserve, `cuda_mem_get_info`), so that the two processes'
-/// GPU-resident memory together stays within the one budget; or why that is below
-/// [`HELPER_MIN_GPU_BUDGET`].
+/// GPU-resident memory together stays within the one budget as of the helper's start; or why that
+/// is below [`HELPER_MIN_GPU_BUDGET`]. Read once per proof: what this server allocates while its
+/// helper proves (another request's core shards, in a server that takes several; the final-wrap
+/// slot serializes only final wraps) is not taken from the helper's budget, so the bound holds
+/// only while the server allocates nothing more during the helper's proof (as in every measured
+/// run: the server sat at 5.03-5.34 GiB `phys_footprint` meanwhile).
 fn helper_gpu_budget() -> Result<u64, String> {
     let (free, total) = sp1_gpu_cudart::cuda_memory_info()
         .map_err(|e| format!("the Metal budget is unknown ({e:?})"))?;
@@ -156,6 +160,11 @@ fn helper_gpu_setup(_build_dir: &Path) -> Result<String, String> {
 pub fn register_helper_setup() {
     if sp1_gpu_cudart::sys::BACKEND == "metal" {
         sp1_recursion_gnark_ffi::metal_helper::set_gpu_setup(helper_gpu_setup);
+        if let Some(entry) = sp1_gpu_cudart::sys::metal_groth16_entry_points() {
+            sp1_recursion_gnark_ffi::metal_helper::set_gpu_peak_resident(
+                entry.peak_gpu_resident_bytes,
+            );
+        }
     }
 }
 
@@ -164,7 +173,7 @@ pub fn register_helper_setup() {
 /// neither. Returns the placement.
 pub(crate) fn arm_for_server(tier_gpu: bool) -> MetalGroth16Mode {
     let value = std::env::var(METAL_GROTH16_ENV).ok();
-    let (mode, why) = metal_groth16_mode(value.as_deref(), tier_gpu);
+    let (mode, mut why) = metal_groth16_mode(value.as_deref(), tier_gpu);
     let mode = match mode {
         MetalGroth16Mode::InProcess => match arm_gnark_gpu_prover(gpu_r1cs_solver_asked()) {
             Ok(what) => {
@@ -175,6 +184,7 @@ pub(crate) fn arm_for_server(tier_gpu: bool) -> MetalGroth16Mode {
             }
             Err(e) => {
                 tracing::warn!("Groth16 on Metal: not in process ({e}); gnark's CPU helper");
+                why = format!("{why}, but not in process: {e}");
                 MetalGroth16Mode::Cpu
             }
         },
@@ -189,6 +199,7 @@ pub(crate) fn arm_for_server(tier_gpu: bool) -> MetalGroth16Mode {
         }
     };
     sp1_recursion_gnark_ffi::metal_helper::set_helper_uses_gpu(mode == MetalGroth16Mode::Helper);
+    sp1_recursion_gnark_ffi::metal_helper::set_placement(why);
     mode
 }
 

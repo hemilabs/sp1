@@ -12,6 +12,9 @@ package sp1
 
 import (
 	"fmt"
+	"os"
+	"runtime/debug"
+	"time"
 
 	"github.com/consensys/gnark/backend/groth16"
 	"github.com/consensys/gnark/backend/witness"
@@ -37,5 +40,23 @@ func proveWithR1csOnGpu(dataDir string, r1cs constraint.ConstraintSystem, pk gro
 		return nil
 	}
 	circuit := &groth16Circuit{dataDir: dataDir, meta: meta, r1cs: bn}
+	if os.Getenv(helperFreeOsMemoryEnv) != "0" {
+		beforeGpuMsms = returnFreedHeapToOs
+		defer func() { beforeGpuMsms = nil }()
+	}
 	return proveGroth16OnGpu(circuit, pk, fullWitness)
+}
+
+// helperFreeOsMemoryEnv set to 0 keeps the helper from returning its freed Go heap to the OS
+// before the MSMs (returnFreedHeapToOs), for measurement.
+const helperFreeOsMemoryEnv = "SP1_METAL_GROTH16_FREE_OS_MEMORY"
+
+// returnFreedHeapToOs collects garbage and returns the freed Go heap to the OS before the MSMs,
+// where the Metal buffers come on top of the Go heap: under the helper's GOMEMLIMIT Go otherwise
+// keeps the solver's freed pages, up to the limit, and the helper's footprint peaked at the limit
+// plus the MSMs' buffers in some runs (sp1-gpu docs/metal-port/notes/B5.md, fix round 2).
+func returnFreedHeapToOs() {
+	start := time.Now()
+	debug.FreeOSMemory()
+	fmt.Printf("Returning the freed Go heap to the OS took %s\n", time.Since(start))
 }
