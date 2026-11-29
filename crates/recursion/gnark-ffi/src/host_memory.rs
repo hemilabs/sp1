@@ -23,30 +23,44 @@ pub fn available() -> Option<u64> {
 pub fn available_on_any_host() -> Option<u64> {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            length: u32,
-            memory_load: u32,
-            total_phys: u64,
-            avail_phys: u64,
-            total_page_file: u64,
-            avail_page_file: u64,
-            total_virtual: u64,
-            avail_virtual: u64,
-            avail_extended_virtual: u64,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
-        }
-        // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call requires.
-        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
-        status.length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        // SAFETY: `status` is a valid MEMORYSTATUSEX for the call to fill in.
-        (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.avail_phys)
+        memory_status().map(|status| status.avail_phys)
     }
     #[cfg(not(windows))]
     available()
+}
+
+/// The host's physical memory on Windows (`GlobalMemoryStatusEx`), in bytes, which sizes the
+/// final-wrap queue there.
+#[cfg(all(windows, feature = "native"))]
+pub(crate) fn total_physical_on_windows() -> Option<u64> {
+    memory_status().map(|status| status.total_phys)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[cfg(windows)]
+fn memory_status() -> Option<MemoryStatusEx> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call requires.
+    let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    status.length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    // SAFETY: `status` is a valid MEMORYSTATUSEX for the call to fill in.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
 /// This process's cgroup v2 path, from `/proc/self/cgroup`.

@@ -13,9 +13,10 @@
 //!   of the SDK, final wraps run unqueued, as upstream SP1's do.
 //! - A slot is a lock file, `.sp1_groth16_slot<i>.lock` under `SP1_GROTH16_QUEUE_DIR` (default
 //!   `/run/lock` where this user can write to it, else `/dev/shm`, else the temp dir). Holding a
-//!   slot means holding an exclusive `flock` on its file, which the kernel releases once every
-//!   process holding the descriptor has exited, however they exit. Helpers spawned through
-//!   `subprocess` inherit the descriptor, so a slot outlives a parent that dies before its helper.
+//!   slot means holding an exclusive lock on its file (`flock`; `LockFileEx` on Windows), which
+//!   the system releases once every process holding the descriptor has exited, however they exit.
+//!   On Unix, helpers spawned through `subprocess` inherit the descriptor, so a slot outlives a
+//!   parent that dies before its helper; on Windows it does not.
 //! - `SP1_GROTH16_SLOTS` sets the number of slots; 0 disables the limit. The default is one slot
 //!   per 48 GiB of host RAM, at least one. Every process on the host must agree on it: a process
 //!   allowed two slots can take slot 1 while a process allowed one holds slot 0.
@@ -29,8 +30,8 @@
 //! - The `SP1_GROTH16_*` names predate PLONK's use of the queue, and govern it too.
 //! - Ordering is not FIFO: waiters poll, and whichever finds a slot free first takes it. With a
 //!   handful of provers per host that is fair enough; ordering by deadline belongs in a scheduler.
-//! - When the queue cannot be used (an unusable directory, persistent lock errors, a non-Unix
-//!   host), proving proceeds without it and says so once. A missed limit risks running out of
+//! - When the queue cannot be used (an unusable directory, persistent lock errors, a host that is
+//!   neither Unix nor Windows), proving proceeds without it and says so once. A missed limit risks running out of
 //!   memory, while refusing to prove loses the job for certain.
 //! - Within one thread, acquiring again inside a final wrap returns at once instead of waiting for
 //!   itself, or retrying a queue that just proved unusable. The guard cannot leave its thread.
@@ -114,11 +115,11 @@ impl Drop for FinalWrapSlot {
     }
 }
 
-/// The descriptor of the slot this thread holds, for a helper process to inherit.
+/// The descriptor of the slot this thread holds, for a helper process to inherit (Unix only).
 pub(crate) fn held_slot_fd() -> Option<i32> {
     match HELD.with(Cell::get) {
-        Held::Slot(fd) => Some(fd),
-        Held::Nothing | Held::Unqueued => None,
+        Held::Slot(fd) if fd >= 0 => Some(fd),
+        Held::Slot(_) | Held::Nothing | Held::Unqueued => None,
     }
 }
 
@@ -184,9 +185,13 @@ fn default_slots(mem_total: Option<u64>) -> usize {
     mem_total.map_or(1, |total| usize::try_from(total / BYTES_PER_DEFAULT_SLOT).unwrap_or(1).max(1))
 }
 
-/// `MemTotal` from `/proc/meminfo`, in bytes. Host RAM, the same for every process on the host,
-/// which the slot count must be.
+/// `MemTotal` from `/proc/meminfo`, in bytes (on Windows, the physical memory the system reports).
+/// Host RAM, the same for every process on the host, which the slot count must be.
 fn mem_total() -> Option<u64> {
+    #[cfg(windows)]
+    if let Some(total) = crate::host_memory::total_physical_on_windows() {
+        return Some(total);
+    }
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     meminfo.lines().find_map(|line| {
         let kb = line.strip_prefix("MemTotal:")?.trim().strip_suffix("kB")?.trim();
@@ -270,8 +275,8 @@ fn raw_fd(_file: &File) -> i32 {
 
 /// Takes one of `slots` slots under `dir`, waiting until one is free, and returns its locked file.
 pub(crate) fn acquire_in(dir: &Path, slots: usize, what: &str) -> Result<File> {
-    if !cfg!(unix) {
-        anyhow::bail!("the host-wide queue needs flock, which this platform does not have");
+    if !cfg!(any(unix, windows)) {
+        anyhow::bail!("the host-wide queue needs file locks, which this platform does not have");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let paths: Vec<PathBuf> =
@@ -350,6 +355,52 @@ fn record_holder(file: &File) {
     let _ = file.set_len(0).and_then(|()| {
         file.write_all(format!("pid {} since {since}\n", std::process::id()).as_bytes())
     });
+}
+
+/// The queue on Windows, which before had no lock and ran every final wrap unqueued.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    #[test]
+    fn one_slot_admits_one_prover_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (dir, active, peak) = (dir.path().to_path_buf(), active.clone(), peak.clone());
+                std::thread::spawn(move || {
+                    let _slot = acquire_in(&dir, 1, "test").unwrap();
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(150));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_held_slot_is_queued_and_hands_no_descriptor_to_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = QueueConfig { dir: dir.path().to_path_buf(), slots: 1 };
+        let slot = acquire_with(&config, "test");
+        assert!(slot.is_queued());
+        assert_eq!(held_slot_fd(), None);
+        drop(slot);
+    }
+
+    #[test]
+    fn the_default_slot_count_reads_the_host_memory() {
+        assert!(mem_total().is_some_and(|total| total > 0));
+    }
 }
 
 #[cfg(all(test, unix))]
