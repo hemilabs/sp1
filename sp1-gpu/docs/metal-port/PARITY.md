@@ -647,6 +647,13 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 |---|---|---|---|
 | `SP1_METAL_PREP_CACHE_COMMIT_ONLY` | none (entries always keep the traces) | Metal-only: entries keep the commitment (vk + tree) only; budget 64 MiB where the full cache is off; **default off** (owner decision, P4; W6 gate: -3.45 % at 16 GiB, peaks unchanged); `SP1_GPU_PREP_CACHE_CODEWORD=1` is ignored in this mode; runtime `BACKEND == "metal"` arm (H3 pattern), `PrepEntry::traces` is an `Option` on every backend (always `Some` off Metal) | none (Metal-only memory option) |
 
+### R1 (`notes/R1.md`, W6b; allocator arena for the residency-set churn)
+
+| Feature | CUDA / HIP / SYCL | Metal (R1) | Parity item |
+|---|---|---|---|
+| Device blocks of 64 MiB and up | one stream-ordered pool allocation each (CUDA mem pool; HIP/SYCL caching allocator, a block per size class) | carved best fit out of 512 MiB shared "chunks" (or a chunk of the block's own size), freed ranges merged, taken in the order of every stream that freed them; `SP1_METAL_POOL_ARENA=auto` (on in the prover's process: `register_metal_pool_cache`; off in the Groth16 helper and in heap mode), `1`/`0` force; `SP1_METAL_ARENA_CHUNK_BYTES`. Empty chunks are released by drains, under budget pressure and after each proof down to the cache cap (`trim_pool`, server) | none (Metal-only: the residency-set commit cost has no CUDA counterpart) |
+| Groth16 group bound (helper peak + server at that time), 2^28 | n/a | 19.46 → 19.61 GiB (median of 6 jobs each), the one memory figure the arena raises (other peaks fall); owner decision, `notes/R1.md` | R1 follow-up (owner decision) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
