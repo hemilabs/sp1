@@ -22,7 +22,8 @@
 //!   that overlaps the input range, are errors too (sppark's per-column LDE would overwrite later
 //!   columns' input; the encoder never aliases them).
 //! - The twiddle tables are synchronous allocations, built on the CPU in place (`ntt_tables.rs`).
-//! - The tile kernel runs with 512 threads, or the pipeline's limit when that is lower.
+//! - The tile kernel runs with 256 threads ([`TILE_THREADS`], O4: 512 in `kb_ntt.cu`), or the
+//!   pipeline's limit when that is lower.
 //! - `SP1_LEGACY_NTT` and the fused LDE (`SP1_GPU_LDE_FUSED`, `ntt/lde_fused.cuh`) are not on
 //!   Metal: the fused LDE is bit-identical to this path and is parity item PAR9; there is no
 //!   legacy sppark path to select.
@@ -45,8 +46,11 @@ use crate::runtime::{CudaRustError, CudaStreamHandle, Dim3};
 pub const KMAX: u32 = 5;
 /// log2 of the threadgroup tile (16 KiB of KoalaBear elements).
 pub const LG_TILE: u32 = 12;
-/// Threads of the tile kernel (its `[[max_total_threads_per_threadgroup]]`).
-pub const TILE_THREADS: u32 = 512;
+/// The tile kernel's `[[max_total_threads_per_threadgroup]]`.
+pub const TILE_MAX_THREADS: u32 = 512;
+/// Threads of a tile launch: 2^(LG_TILE - 4), so a full tile takes the kernel's register rounds
+/// of four stages (O4, Wave 6; `tile_rounds<4>` in ntt.metal). Upstream's `kb_ntt.cu` uses 512.
+pub const TILE_THREADS: u32 = 1 << (LG_TILE - 4);
 /// Threads per threadgroup of the other kernels.
 pub const BLOCK: u32 = 256;
 /// Threadgroups of a grid-stride launch, at most.
@@ -123,7 +127,7 @@ static FIRST: [KernelDesc; 5] = [
     desc("kb_ntt_dif_first_4", FIRST_ARGS, 1024, 0),
     desc("kb_ntt_dif_first_5", FIRST_ARGS, 1024, 0),
 ];
-static TILE: KernelDesc = desc("kb_ntt_dif_tile", TILE_ARGS, TILE_THREADS, 4 << LG_TILE);
+static TILE: KernelDesc = desc("kb_ntt_dif_tile", TILE_ARGS, TILE_MAX_THREADS, 4 << LG_TILE);
 static BITREV: KernelDesc = desc("kb_ntt_bit_reverse", BITREV_ARGS, 1024, 0);
 
 /// Every kernel of the Metal NTT, by library name.
