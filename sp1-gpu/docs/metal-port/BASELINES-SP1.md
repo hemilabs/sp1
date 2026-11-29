@@ -1336,3 +1336,21 @@ randomness on the helper's entry: 2/2 verify with gnark and sp1-verifier, the 35
 accepted by `Groth16Verifier::verify` and the altered seal and public values are rejected. Not re-run at the
 gate: cold PSOs (B6's 17.07 / 17.24 s gnark phase stands), the 20× determinism (B6's 160/160), the 16 GiB Metal
 opt-in and the real `zkminer benchmark` (B6: Groth16 wrap 15.61 s).
+
+## Groth16 after W6 G16 (2026-11-28; item measurements, `notes/G16.md`)
+
+Item measurements of G16, not a gate run. A = `4e7fcea19` (W5 merged), B = `sp1metal/G16` `d303cdfec`; both release
+servers built in `deps/sp1-wt-G16` (Rust 1.100.0, Go 1.26.11). Interleaved A/B under exclusive `gpu-run --huge`,
+memguard running (no action), one heavy process at a time; **not an idle machine** (another W6 agent's server
+between lock holds; 1-minute load 2.5-7.3). Logs `scratch/sp1/W6/G16/logs/`.
+
+| Setting (worker path, zkop-mix(3202); 6 rounds per variant from 3+3 processes) | `stark_secs` A → B | E2E Groth16 job A → B | gnark phase A → B | helper lifetime peak A → B (GiB) | group bound A → B (GiB) |
+|---|---|---|---|---|---|
+| 2^28 (`--no-budget`, `GPU_RUN_SP1_CEILING=0`: 28.08 GiB), Metal helper (default) | 18.787 → 18.663 (−0.7 %, noise) | **33.889 → 31.712** (−6.4 %) | **7.460 → 5.245** (−29.7 %) | 15.27 → 14.41 | 20.32 → **19.46** |
+| 16 GiB budget (24 GB tier), CPU gnark (default) | 23.752 → 23.775 (+0.1 %, noise) | 47.790 → 47.581 | 15.91 → 15.96 | 13.95 → 13.87 | 19.16 → 19.08 |
+| 16 GiB budget, Metal helper opted in (1+1 processes) | 23.715 → 23.768 | 39.32 → 37.02 | 7.56 → 5.22 | 15.50 → 14.16 | 20.49 → **19.37** |
+
+Medians; ranges in the note. Peak GPU-resident of the helper 4.29 GiB in every Metal proof, A and B. Standalone
+helper (B5's protocol, 6+6 interleaved): wall 7.271 → **5.201 s**, solve 3.361 → 1.702 s, "Generating proof" 5.506 →
+3.986 s. Cold PSOs (`MTL_SHADER_CACHE_SIZE=0`): standalone helper 17.29 s → **12.09-12.13 s**. The PLAN W5 goal
+"under 5 s" is still not met (5.25 s warm gnark phase).
