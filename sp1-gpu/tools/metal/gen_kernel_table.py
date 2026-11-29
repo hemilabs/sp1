@@ -103,9 +103,12 @@ EXPECTED = {
     # `cfg(metal_backend)`): 269 declared. Live: 175 (T3's test_cut fix made
     # `riscv_add_lookup_counts_kernel` live again), plus the two X2 getters, which
     # sp1-gpu-challenger references: 177. X5 adds four Metal-only transcript-replay getters that
-    # only tests launch: 273 declared, live unchanged.
-    "getters_declared": 273,
-    "getters_live": 177,
+    # only tests launch: 273 declared, live unchanged. W6 O6 adds the Metal-only FRI codeword fold
+    # (`sys/src/basefold.rs`, reached through `fri_fold_even_odd_kernel()`): 274 declared, 178
+    # live. O6 fix round 1 adds the three query-window kernels (reached through
+    # `fri_window_kernels()`): 277 declared, 181 live.
+    "getters_declared": 277,
+    "getters_live": 181,
     "runtime_fns": 49,
     "runtime_statics": 4,
     # W5 B5: B1's GPU R1CS solver (`sys/src/r1cs.rs`: create, solve, destroy) is on the server
