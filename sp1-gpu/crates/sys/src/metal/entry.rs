@@ -34,8 +34,15 @@ pub const LOGUP_GKR_DEVICE_ROUNDS_ENV: &str = "SP1_METAL_GKR_DEVICE_ROUNDS";
 /// PLAN rule P5): their last-threadgroup finalize relies on device-scope fences across
 /// threadgroups, validated on real hardware only on the M5 family (I2c's tests and mutations, the
 /// E7 `LB-LAST` probe, 2,000/2,000; P1-M14). The owner's O2 pack
-/// (`scratch/sp1/W6/O2/m2pack`) adds the M1-M4 rows.
+/// (`scratch/sp1/W6/O2/m2pack`) adds the M1-M4 rows. Names containing one of
+/// [`DEVICE_ROUNDS_UNVERIFIED_MARKERS`] are left out.
 pub const DEVICE_ROUNDS_VERIFIED_CHIPS: &[&str] = &["Apple M5"];
+
+/// Device-name words that keep a GPU on host rounds although its name starts with one of
+/// [`DEVICE_ROUNDS_VERIFIED_CHIPS`]: `Ultra` parts join two dies (UltraFusion), and device-scope
+/// fences and the last-threadgroup finalize across dies are not validated on real hardware (only
+/// one M5 Max was). Enabling them there is an owner decision after the O2 pack runs on one.
+pub const DEVICE_ROUNDS_UNVERIFIED_MARKERS: &[&str] = &["Ultra"];
 
 /// The value of [`logup_gkr_device_rounds`] for a `SP1_METAL_GKR_DEVICE_ROUNDS` value (`None`:
 /// unset) on a GPU called `device_name` (empty without a device): `Ok(1)` device rounds, `Ok(0)`
@@ -46,7 +53,12 @@ pub fn select_logup_gkr_device_rounds(
 ) -> Result<u32, String> {
     match value.map(str::trim) {
         None | Some("") | Some("auto") => {
-            if DEVICE_ROUNDS_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip)) {
+            let verified =
+                DEVICE_ROUNDS_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip));
+            let excluded = DEVICE_ROUNDS_UNVERIFIED_MARKERS
+                .iter()
+                .any(|marker| device_name.split_whitespace().any(|word| word == *marker));
+            if verified && !excluded {
                 Ok(1)
             } else {
                 Ok(LOGUP_GKR_DEVICE_ROUNDS)

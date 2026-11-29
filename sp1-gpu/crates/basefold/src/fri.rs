@@ -38,6 +38,10 @@ use crate::{
 /// still on the device ([`FriCudaProver::commit_phase_leaves`], item O2).
 type CommittedLeaves<F, Digest> = (Tensor<F, TaskScope>, PendingCommit<Digest>);
 
+/// The FRI query phase's openings: the committed rounds' component openings, then the
+/// commit-phase rounds' openings ([`FriCudaProver::query_openings_batched`], item O2).
+type QueryOpenings<GC> = (Vec<MerkleTreeOpeningAndProof<GC>>, Vec<MerkleTreeOpeningAndProof<GC>>);
+
 /// A round's codeword at the opening: on the device (kept, or encoded again), or in pinned host
 /// memory, whose queried leaves are uploaded when the queries are known.
 enum RoundCodeword {
@@ -364,7 +368,6 @@ where
     /// values and Merkle paths are launched (the committed rounds' codewords, then each
     /// commit-phase round's leaves at the halved indices), then all are read back, in the order
     /// of upstream's round-by-round loop.
-    #[allow(clippy::type_complexity)]
     fn query_openings_batched(
         &self,
         prover_data: &Rounds<&CudaStackedPcsProverData<GC>>,
@@ -373,10 +376,7 @@ where
         commit_phase_data: Vec<MerkleTreeProverData<GC::Digest>>,
         query_indices: &[usize],
         scope: &TaskScope,
-    ) -> Result<
-        (Vec<MerkleTreeOpeningAndProof<GC>>, Vec<MerkleTreeOpeningAndProof<GC>>),
-        BasefoldProverError<SingleLayerMerkleTreeProverError>,
-    > {
+    ) -> Result<QueryOpenings<GC>, BasefoldProverError<SingleLayerMerkleTreeProverError>> {
         let mut component_pending = vec![];
         for (data, codeword) in prover_data.iter().zip(codewords.iter()) {
             let pending = match codeword {
