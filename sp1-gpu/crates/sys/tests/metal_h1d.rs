@@ -228,9 +228,75 @@ fn policy_entry_points_have_the_plan_values() {
         assert_eq!(sp1_gpu_sys::kernels::zerocheck_coop_smem_cap(), 32 * 1024);
         assert_eq!(sp1_gpu_sys::kernels::jagged_fold_metadata_section_size(), 512);
         assert_eq!(sp1_gpu_sys::kernels::jagged_fold_metadata_block_dim(), 256);
-        assert_eq!(sp1_gpu_sys::kernels::logup_gkr_device_rounds(), 0);
+        // O2: device rounds by default on the validated GPUs only (PLAN rule P5). The expected
+        // value is spelled out here, not taken from `select_logup_gkr_device_rounds`, so a wrong
+        // default on this machine fails.
+        let name = sp1_gpu_sys::metal::info::device_name().unwrap_or("");
+        let env = std::env::var(entry::LOGUP_GKR_DEVICE_ROUNDS_ENV).ok();
+        let want = expected_device_rounds(env.as_deref(), name);
+        assert_eq!(sp1_gpu_sys::kernels::logup_gkr_device_rounds(), want, "{name:?} {env:?}");
+        if env.is_none() && name == "Apple M5 Max" {
+            assert_eq!(want, 1, "the validated M5 Max defaults to device rounds");
+        }
     }
     assert_eq!(entry::ZEROCHECK_COOP_SMEM_CAP, 32 * 1024);
+}
+
+/// The O2 default written out independently of `entry`: device rounds on single-die M5 GPUs,
+/// host rounds elsewhere, `1` / `0` override, anything else host rounds.
+fn expected_device_rounds(env: Option<&str>, name: &str) -> u32 {
+    match env.map(str::trim) {
+        Some("1") => 1,
+        None | Some("") | Some("auto") => u32::from(
+            name.starts_with("Apple M5") && !name.split_whitespace().any(|w| w == "Ultra"),
+        ),
+        _ => 0,
+    }
+}
+
+/// O2: LogUp-GKR device rounds are the default only on [`entry::DEVICE_ROUNDS_VERIFIED_CHIPS`]
+/// (the single-die M5 family; `Ultra` parts are left out, [`entry::DEVICE_ROUNDS_UNVERIFIED_MARKERS`]),
+/// host rounds on every other GPU and without one;
+/// `SP1_METAL_GKR_DEVICE_ROUNDS` overrides both ways; an unknown value is an error.
+#[test]
+fn logup_gkr_device_rounds_default_follows_the_verified_chips() {
+    let select = entry::select_logup_gkr_device_rounds;
+    for name in ["Apple M5", "Apple M5 Pro", "Apple M5 Max"] {
+        for value in [None, Some(""), Some("auto"), Some(" auto ")] {
+            assert_eq!(select(value, name), Ok(1), "{name} {value:?}");
+        }
+        assert_eq!(select(Some("0"), name), Ok(0));
+        assert_eq!(select(Some("1"), name), Ok(1));
+    }
+    for name in [
+        "Apple M1",
+        "Apple M2 Max",
+        "Apple M3 Pro",
+        "Apple M4",
+        "Apple M4 Max",
+        "Apple M2 Ultra",
+        "Apple M5 Ultra",
+        "",
+        "AMD",
+    ] {
+        for value in [None, Some(""), Some("auto")] {
+            assert_eq!(select(value, name), Ok(0), "{name} {value:?}");
+        }
+        assert_eq!(select(Some("0"), name), Ok(0));
+        assert_eq!(select(Some("1"), name), Ok(1), "the override enables them on {name:?}");
+    }
+    for bad in ["true", "yes", "2", "device"] {
+        let e = select(Some(bad), "Apple M5 Max").unwrap_err();
+        assert!(e.contains("SP1_METAL_GKR_DEVICE_ROUNDS") && e.contains("auto"), "{e}");
+    }
+    assert_eq!(entry::DEVICE_ROUNDS_VERIFIED_CHIPS, &["Apple M5"]);
+    assert_eq!(entry::DEVICE_ROUNDS_UNVERIFIED_MARKERS, &["Ultra"]);
+    for name in ["Apple M5", "Apple M5 Max", "Apple M5 Ultra", "Apple M1", ""] {
+        for value in [None, Some("auto"), Some("0"), Some("1"), Some("x")] {
+            let got = select(value, name).unwrap_or(0);
+            assert_eq!(got, expected_device_rounds(value, name), "{name} {value:?}");
+        }
+    }
 }
 
 #[test]

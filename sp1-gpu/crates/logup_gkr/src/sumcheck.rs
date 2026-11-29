@@ -1140,9 +1140,17 @@ const DEVICE_ROUNDS_MIN: usize = 3;
 /// round trip does, and an RSP block (21000000) proved compressed in the same time either way
 /// (49.90 s against 49.91 s), with 115,000 fewer stream waits; untested on CUDA, CDNA (64-wide
 /// waves) and Windows, where a wait costs more.
+/// Metal arm (docs/metal-port/PLAN.md H3, item O2): unset, the backend's
+/// `logup_gkr_device_rounds()` decides alone (device rounds by default only on the GPUs where the
+/// finalize's cross-threadgroup fences are validated, `sys/src/metal/entry.rs`; on an M5 Max they
+/// remove ~150 us host round trips that cost more than the ~40 us device finalize); `1` keeps
+/// them, any other value forces host rounds. CUDA, HIP and SYCL keep the opt-in above.
 fn device_rounds_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SP1_GPU_GKR_DEVICE_ROUNDS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("SP1_GPU_GKR_DEVICE_ROUNDS") {
+        Err(_) if sp1_gpu_cudart::sys::BACKEND == "metal" => true,
+        value => value.is_ok_and(|v| v.trim() == "1"),
+    })
 }
 
 /// The last `rounds` rounds of a layer's sumcheck (after the first, whose challenge is
