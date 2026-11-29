@@ -75,6 +75,7 @@ use super::pso::{self, Pipeline};
 use super::residency::{self, Declared};
 use super::status;
 use super::stream::{self, Stream};
+use super::timeline;
 use crate::runtime::{CudaRustError, CudaStreamHandle, Dim3, KernelPtr};
 
 /// The buffer index of the kernel's `Params` struct (PLAN 3.3).
@@ -167,6 +168,21 @@ impl CommandBufferState {
     pub fn launches(&self) -> usize {
         self.page.as_ref().map_or(0, |p| p.used())
     }
+
+    /// O1, `SP1_GPU_KERNEL_PROFILE`: the pass descriptor of the compute encoder for the next
+    /// launch, which samples the GPU timestamp at the encoder's start and end into the command
+    /// buffer's page (creating the page). `None` when the page is full (the launch flushes and
+    /// retries) or the device cannot sample.
+    pub(crate) fn kernel_profile_pass(
+        &mut self,
+        cb: &CommandBufferRef,
+        stream: u64,
+    ) -> Option<metal::ComputePassDescriptor> {
+        let page = self.page.get_or_insert_with(|| new_page(cb, stream));
+        let samples = page.samples.as_ref()?;
+        let slot = page.used();
+        (slot < page.capacity).then(|| timeline::sampled_pass(samples, slot))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -182,6 +198,10 @@ struct FaultPage {
     /// The kernel of each launch, in order; its length is the words in use.
     names: Mutex<Vec<&'static str>>,
     capacity: usize,
+    /// O1, `SP1_GPU_KERNEL_PROFILE` only: two GPU timestamps per launch, and each launch's
+    /// thread count and first parameter bytes (for the timeline's per-dispatch records).
+    samples: Option<metal::CounterSampleBuffer>,
+    launches: Mutex<Vec<timeline::Launch>>,
 }
 
 // SAFETY: Metal buffers and command buffers may be used from any thread; the page's words are
@@ -242,6 +262,12 @@ fn new_page(cb: &CommandBufferRef, stream: u64) -> Arc<FaultPage> {
         stream,
         names: Mutex::new(Vec::with_capacity(64)),
         capacity,
+        samples: if timeline::kernel_profile_enabled() {
+            timeline::new_sample_buffer(capacity)
+        } else {
+            None
+        },
+        launches: Mutex::new(Vec::new()),
     });
     pages().pending.push(Arc::clone(&page));
     page
@@ -298,6 +324,10 @@ pub fn check_faults() -> usize {
         }
         let words = page.words();
         let names = page.names.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(samples) = &page.samples {
+            let launches = page.launches.lock().unwrap_or_else(|e| e.into_inner());
+            timeline::add_dispatches(samples, &names, &launches);
+        }
         for (i, &word) in words.iter().enumerate() {
             if word != 0 {
                 faults += 1;
@@ -666,6 +696,13 @@ pub unsafe fn launch_pipeline(
             enc.dispatch_thread_groups(groups, threads);
             e.dispatched = true;
             names.push(name);
+            if page.samples.is_some() {
+                let t = |d: MTLSize| d.width * d.height * d.depth;
+                page.launches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(timeline::Launch::new(t(groups) * t(threads), params.as_bytes()));
+            }
             *pass.dispatches += 1;
             Ok(Encoded::Done(*pass.dispatches))
         })??;
@@ -809,6 +846,20 @@ pub mod profile {
         /// The allocator's synchronous drains (`cuda_malloc` / `cuda_free` reusing memory that
         /// a stream may still use, H1a's `synchronize` and `synchronize_all`).
         Alloc,
+    }
+
+    impl WaitKind {
+        /// The kind's name in O1's timeline.
+        pub fn label(self) -> &'static str {
+            match self {
+                WaitKind::StreamSync => "stream",
+                WaitKind::DeviceSync => "device",
+                WaitKind::Copy => "copy",
+                WaitKind::Debug => "debug",
+                WaitKind::EventSync => "event",
+                WaitKind::Alloc => "alloc",
+            }
+        }
     }
 
     /// The counters.
@@ -986,11 +1037,22 @@ pub mod profile {
         }
     }
 
-    /// Makes `name` the current stage of the per-stage table.
+    /// Makes `name` the current stage of the per-stage table (and, with `SP1_METAL_TIMELINE`
+    /// on, writes the change to the timeline, O1).
     pub fn set_stage(name: &str) {
         enabled();
-        let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
-        name.clone_into(&mut s.current);
+        {
+            let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+            name.clone_into(&mut s.current);
+        }
+        if super::timeline::timeline_enabled() {
+            super::timeline::stage(name);
+        }
+    }
+
+    /// The current stage (process-wide; O1's timeline records it with each host wait).
+    pub fn current_stage() -> String {
+        STAGES.lock().unwrap_or_else(|e| e.into_inner()).current.clone()
     }
 
     /// The per-stage table (empty unless [`enabled`]).
@@ -1079,6 +1141,8 @@ pub mod profile {
     pub struct HostWait {
         kind: WaitKind,
         start: Instant,
+        /// O1: the start on the timeline's clock (0 when the timeline is off).
+        start_ns: u64,
         outermost: bool,
         _thread: PhantomData<*const ()>,
     }
@@ -1090,7 +1154,12 @@ pub mod profile {
             if outermost {
                 WAITED.with(|w| w.set(false));
             }
-            Self { kind, start: Instant::now(), outermost, _thread: PhantomData }
+            let start_ns = if outermost && super::timeline::timeline_enabled() {
+                super::timeline::now_ns()
+            } else {
+                0
+            };
+            Self { kind, start: Instant::now(), start_ns, outermost, _thread: PhantomData }
         }
     }
 
@@ -1122,6 +1191,9 @@ pub mod profile {
                 WaitKind::Alloc => d.alloc_waits = 1,
             }
             record(d);
+            if self.start_ns != 0 {
+                super::timeline::wait(self.kind.label(), self.start_ns);
+            }
         }
     }
 

@@ -352,6 +352,9 @@ where
         // Generate trace. If the program's preprocessed traces and commitment are cached, the
         // traces are copied on the device instead of being generated and committed again.
         #[cfg(target_os = "macos")]
+        let o1_shard =
+            crate::metal_phases::mark_shard("setup_and_prove", std::any::type_name::<PC::Air>());
+        #[cfg(target_os = "macos")]
         crate::metal_phases::begin("tracegen");
         let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
             self.machine(),
@@ -454,6 +457,8 @@ where
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::mark_shard_end(o1_shard);
 
         // tracing::debug_span!("prove shard with data")
         //     .in_scope(|| self.prove_shard_with_data(shard_data, challenger));
@@ -474,6 +479,9 @@ where
 
         let buffer = self.inner.get_buffer().await;
 
+        #[cfg(target_os = "macos")]
+        let o1_shard =
+            crate::metal_phases::mark_shard("prove_with_pk", std::any::type_name::<PC::Air>());
         #[cfg(target_os = "macos")]
         crate::metal_phases::begin("tracegen");
         let (public_values, chip_set, permit, trace_buffer) = main_tracegen_permit(
@@ -516,6 +524,8 @@ where
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::mark_shard_end(o1_shard);
 
         drop(buffer);
 

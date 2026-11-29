@@ -423,7 +423,13 @@ impl State {
     fn commit_locked(&mut self) {
         if let Some(set) = &self.set {
             let t = Instant::now();
+            // O1: residency set commits are on the SP1_METAL_TIMELINE timeline.
+            let t0 =
+                if super::timeline::timeline_enabled() { super::timeline::now_ns() } else { 0 };
             set.commit();
+            if t0 != 0 {
+                super::timeline::buffer_event("Z", 0, 1, t0);
+            }
             self.stats.commit_ns += t.elapsed().as_nanos() as u64;
             self.stats.commits += 1;
         }

@@ -86,7 +86,7 @@ use metal::{
 };
 
 use super::alloc::{self, StreamKey};
-use super::{launch, residency, status};
+use super::{launch, residency, status, timeline};
 use crate::runtime::{CudaRustError, CudaStreamHandle};
 
 /// The Metal device every stream, buffer and pipeline of this process uses: the process's one
@@ -602,7 +602,15 @@ impl Stream {
                 let oldest = st.in_flight.front().map(|f| (f.value, f.cb.clone()));
                 drop(st);
                 match oldest {
-                    Some((value, cb)) => self.wait_without_lock(value, Some(&cb)),
+                    Some((value, cb)) => {
+                        // O1: the in-flight back-pressure wait (not a counted host wait,
+                        // E-W1b-6) is on the timeline.
+                        let t0 = if timeline::timeline_enabled() { timeline::now_ns() } else { 0 };
+                        self.wait_without_lock(value, Some(&cb));
+                        if t0 != 0 {
+                            timeline::wait("backpressure", t0);
+                        }
+                    }
                     // Nothing in flight, and the whole budget is command buffers that other
                     // threads are creating (only with 48 or more threads opening work on this
                     // stream at once). Each of them is installed, or released, as soon as its
@@ -684,12 +692,21 @@ impl Stream {
     ) -> Result<R, CudaRustError> {
         let mut st = self.lock_open()?;
         let open = st.open.as_mut().expect("lock_open opens a command buffer");
-        if !matches!(open.encoder, Encoder::Compute(_)) {
+        // O1, SP1_GPU_KERNEL_PROFILE: every launch gets an encoder of its own, sampled at its
+        // start and end (Apple GPUs sample counters only at stage boundaries).
+        let sampled = if timeline::kernel_profile_enabled() {
+            autoreleasepool(|| open.launch.kernel_profile_pass(&open.cb, self.id))
+        } else {
+            None
+        };
+        if sampled.is_some() || !matches!(open.encoder, Encoder::Compute(_)) {
             self.end_encoder(open);
-            let enc = autoreleasepool(|| {
-                open.cb
+            let enc = autoreleasepool(|| match &sampled {
+                Some(desc) => open.cb.compute_command_encoder_with_descriptor(desc).to_owned(),
+                None => open
+                    .cb
                     .compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial)
-                    .to_owned()
+                    .to_owned(),
             });
             if self.config.fence_encoders && open.encoders > 0 {
                 enc.wait_for_fence(&self.fence);
@@ -754,6 +771,9 @@ impl Stream {
                 }
                 for hook in COMMIT_HOOKS.read().unwrap_or_else(|e| e.into_inner()).iter() {
                     hook(&open.cb);
+                }
+                if timeline::timeline_enabled() {
+                    timeline::committed(&open.cb, self.id);
                 }
                 open.cb.commit();
                 st.committed = value;

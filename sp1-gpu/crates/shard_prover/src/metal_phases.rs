@@ -83,6 +83,30 @@ pub(crate) fn begin(name: &'static str) {
     s.current = Some((name, Instant::now()));
 }
 
+/// O1: marks the start of a shard proof on the `SP1_METAL_TIMELINE` timeline, with a shard id,
+/// the path (`prove_with_pk`: a key kept between shards; `setup_and_prove`: set up and proved in
+/// one go) and the machine's air type (core `RiscvAir` or a recursion air); returns the id for
+/// [`mark_shard_end`]. Nothing (and id 0) when the timeline is off.
+pub(crate) fn mark_shard(path: &str, air: &str) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if !sp1_gpu_cudart::sys::metal_timeline_enabled() {
+        return 0;
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let base = air.split('<').next().unwrap_or(air);
+    let air = base.rsplit("::").next().unwrap_or(base);
+    sp1_gpu_cudart::sys::metal_timeline_mark(&format!("shard_begin {id} {path} {air}"));
+    id
+}
+
+/// O1: marks the end of shard `id` ([`mark_shard`]); nothing for id 0.
+pub(crate) fn mark_shard_end(id: u64) {
+    if id != 0 {
+        sp1_gpu_cudart::sys::metal_timeline_mark(&format!("shard_end {id}"));
+    }
+}
+
 /// Ends the shard: its phases become [`last_shard_phases`]. Later host waits are counted in the
 /// profile stage `after_shard`, not in the shard's last phase.
 pub(crate) fn finish() {

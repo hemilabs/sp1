@@ -277,6 +277,36 @@ impl MetalProfileTotals {
     }
 }
 
+/// O1 (docs/metal-port/PLAN.md Wave 6): a mark on the `SP1_METAL_TIMELINE` timeline (shard and
+/// proof boundaries), for the crates above `sys`. A no-op when the timeline is off and on macOS
+/// builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_timeline_mark(text: &str) {
+    #[cfg(metal_backend)]
+    metal::timeline::mark(text);
+    #[cfg(not(metal_backend))]
+    let _ = text;
+}
+
+/// O1: true when the `SP1_METAL_TIMELINE` timeline is on (callers skip building mark text
+/// otherwise); false on macOS builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_timeline_enabled() -> bool {
+    #[cfg(metal_backend)]
+    return metal::timeline::timeline_enabled();
+    #[cfg(not(metal_backend))]
+    false
+}
+
+/// O1: writes the `SP1_GPU_KERNEL_PROFILE` profile and the `SP1_METAL_TIMELINE` events now, when
+/// they are on (the server calls it after each proof, since a server stopped by its client never
+/// reaches the atexit writers). A no-op on macOS builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_profile_flush() {
+    #[cfg(metal_backend)]
+    metal::timeline::flush();
+}
+
 /// Z0: the Metal allocator's cache cap when `SP1_METAL_POOL_CACHE_BYTES` is unset, for the rest of
 /// the process (`metal::budget::set_pool_cap_default`; `None` restores half the budget). The
 /// prover's Metal tier sets it; a no-op on macOS builds of the other backends.
