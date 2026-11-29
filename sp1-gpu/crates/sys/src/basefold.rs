@@ -50,18 +50,19 @@ extern "C" {
 }
 
 /// The query-window kernels (powers, partial sums, evaluation), on the Metal backend only
-/// (`None` elsewhere): crates above sp1-gpu-sys cannot see `cfg(metal_backend)`.
+/// (`None` elsewhere): crates above sp1-gpu-sys cannot see `cfg(metal_backend)`. A tuple, not an
+/// array: gen_kernel_table.py reads a `;` before the body as a declaration without one.
 #[cfg(target_os = "macos")]
-pub fn fri_window_kernels() -> Option<[KernelPtr; 3]> {
+pub fn fri_window_kernels() -> Option<(KernelPtr, KernelPtr, KernelPtr)> {
     #[cfg(metal_backend)]
     {
         // SAFETY: getters of the generated kernel table; they only return tagged ids.
         Some(unsafe {
-            [
+            (
                 fri_window_powers_koala_bear_kernel(),
                 fri_window_partial_koala_bear_kernel(),
                 fri_window_eval_koala_bear_kernel(),
-            ]
+            )
         })
     }
     #[cfg(not(metal_backend))]

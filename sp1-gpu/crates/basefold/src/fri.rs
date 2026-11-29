@@ -898,7 +898,7 @@ fn fold_leaves_even_odd(
 /// again at the opening as upstream does: always `None` on CUDA, HIP and SYCL, and on Metal with
 /// `SP1_METAL_FRI_WINDOW_OPEN=0` (read once).
 #[cfg(target_os = "macos")]
-fn metal_window_kernels() -> Option<[KernelPtr; 3]> {
+fn metal_window_kernels() -> Option<(KernelPtr, KernelPtr, KernelPtr)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("SP1_METAL_FRI_WINDOW_OPEN").as_deref() != Ok("0"));
     if on {
@@ -928,7 +928,7 @@ const WINDOW_LOG_FOLD: usize = 2;
 /// `metal/kernels/basefold.metal` for the kernels.
 #[cfg(target_os = "macos")]
 fn open_windows_from_coefficients(
-    kernels: [KernelPtr; 3],
+    kernels: (KernelPtr, KernelPtr, KernelPtr),
     coefficients: slop_tensor::TensorView<'_, Felt, TaskScope>,
     codeword_len: usize,
     window_log: usize,
@@ -950,7 +950,7 @@ fn open_windows_from_coefficients(
 /// while a node would be shorter than a window).
 #[cfg(target_os = "macos")]
 fn open_windows_with_fold(
-    kernels: [KernelPtr; 3],
+    kernels: (KernelPtr, KernelPtr, KernelPtr),
     coefficients: slop_tensor::TensorView<'_, Felt, TaskScope>,
     codeword_len: usize,
     window_log: usize,
@@ -958,7 +958,7 @@ fn open_windows_with_fold(
     indices: &[usize],
     scope: &TaskScope,
 ) -> crate::QueriedLeaves {
-    let [powers_kernel, partial_kernel, eval_kernel] = kernels;
+    let (powers_kernel, partial_kernel, eval_kernel) = kernels;
     let cols = coefficients.sizes()[0];
     let height = coefficients.sizes()[1];
     assert!(height.is_power_of_two() && codeword_len.is_power_of_two() && codeword_len >= height);
