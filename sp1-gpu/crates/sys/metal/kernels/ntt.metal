@@ -159,48 +159,57 @@ struct Tw {
 
 // One butterfly of stage ST: elements r and r + hw, hw = 2^K >> (ST + 1), r the low element of
 // butterfly Q (`kb_ntt.cu`'s r with `r & half == 0`); its twiddle index is
-// ((r & (hw - 1)) << lg_lo) + lo, and r & (hw - 1) = Q % hw.
+// j = ((r & (hw - 1)) << lg_lo) + lo, and r & (hw - 1) = Q % hw.
+//
+// Twiddles (O4, Wave 6): stage ST is level m = s - ST, and lg_lo = s - K + 1, so
+// w_{2^(m+1)}^j = w_{2^(m+1)}^lo * w_{2^(K-ST)}^(Q % hw): the thread's `base` = w_{2^(m+1)}^lo
+// (one table read for the first stage, then squared from stage to stage, since
+// w_{2^m}^lo = (w_{2^(m+1)}^lo)^2) times a root of order 2^(K-ST) <= 32, read from level K-ST-1
+// of the `levels` table (the same address in every thread). The product is the same field
+// element as the table entry kb_ntt.cu reads (the tables are consecutive powers of one root,
+// checked by tests/metal_ntt.rs), so the output is bit-identical; it replaces up to 2^(K-1)
+// scattered table reads per stage (strided reads of `top` for m > CONTIGUOUS_LEVELS) by one.
 template <int K, int ST, int Q, bool DONE = (Q >= (1 << K) / 2)>
 struct Butterflies {
-    static inline __attribute__((always_inline)) void run(thread Regs<K>& v, uint s, uint lg_lo,
-                                                          uint lo, Tw tw);
+    static inline __attribute__((always_inline)) void run(thread Regs<K>& v, kb31_t base, Tw tw);
 };
 
 template <int K, int ST, bool DONE = (ST >= K)>
 struct Stages {
-    static inline __attribute__((always_inline)) void run(thread Regs<K>& v, uint s, uint lg_lo,
-                                                          uint lo, Tw tw) {
-        Butterflies<K, ST, 0>::run(v, s, lg_lo, lo, tw);
+    static inline __attribute__((always_inline)) void run(thread Regs<K>& v, kb31_t base, Tw tw) {
+        Butterflies<K, ST, 0>::run(v, base, tw);
     }
 };
 
 template <int K, int ST>
 struct Stages<K, ST, true> {
-    static inline __attribute__((always_inline)) void run(thread Regs<K>&, uint, uint, uint, Tw) {}
+    static inline __attribute__((always_inline)) void run(thread Regs<K>&, kb31_t, Tw) {}
 };
 
 template <int K, int ST, int Q, bool DONE>
 inline __attribute__((always_inline)) void Butterflies<K, ST, Q, DONE>::run(thread Regs<K>& v,
-                                                                            uint s, uint lg_lo,
-                                                                            uint lo, Tw tw) {
+                                                                            kb31_t base, Tw tw) {
     constexpr int HW = (1 << K) >> (ST + 1);
     constexpr int R = (Q / HW) * (2 * HW) + (Q % HW);
     const kb31_t a = kb31_t(v.w[R]);
     const kb31_t b = kb31_t(v.w[R + HW]);
     v.w[R] = (a + b).val;
     kb31_t d = a - b;
-    const uint j = (uint(Q % HW) << lg_lo) + lo;
-    d *= kbntt::twiddle(tw.top, tw.levels, s - uint(ST), j);
+    if (Q % HW == 0) {
+        d *= base;
+    } else {
+        // w_{2^(K-ST)}^(Q % HW): level K - ST - 1 <= 4 of the contiguous table.
+        d *= base * kbntt::twiddle(tw.top, tw.levels, uint(K - ST - 1), uint(Q % HW));
+    }
     v.w[R + HW] = d.val;
-    Butterflies<K, ST, Q + 1>::run(v, s, lg_lo, lo, tw);
+    Butterflies<K, ST, Q + 1>::run(v, base, tw);
 }
 
-// After the last butterfly of stage ST: stage ST + 1.
+// After the last butterfly of stage ST: stage ST + 1, whose base is this one's square.
 template <int K, int ST, int Q>
 struct Butterflies<K, ST, Q, true> {
-    static inline __attribute__((always_inline)) void run(thread Regs<K>& v, uint s, uint lg_lo,
-                                                          uint lo, Tw tw) {
-        Stages<K, ST + 1>::run(v, s, lg_lo, lo, tw);
+    static inline __attribute__((always_inline)) void run(thread Regs<K>& v, kb31_t base, Tw tw) {
+        Stages<K, ST + 1>::run(v, base * base, tw);
     }
 };
 
@@ -249,6 +258,30 @@ struct Elems<K, I, true> {
                                                                  device const kb31_t*) {}
 };
 
+// Element-wise steps over r < 2^K on threadgroup memory (the tile kernel's register rounds).
+template <int K, int I = 0, bool DONE = (I >= (1 << K))>
+struct TgElems {
+    static inline __attribute__((always_inline)) void load(thread Regs<K>& v,
+                                                           threadgroup const kb31_t* x,
+                                                           uint lg_lo) {
+        v.w[I] = x[I << lg_lo].val;
+        TgElems<K, I + 1>::load(v, x, lg_lo);
+    }
+    static inline __attribute__((always_inline)) void store(thread const Regs<K>& v,
+                                                            threadgroup kb31_t* x, uint lg_lo) {
+        x[I << lg_lo] = kb31_t(v.w[I]);
+        TgElems<K, I + 1>::store(v, x, lg_lo);
+    }
+};
+
+template <int K, int I>
+struct TgElems<K, I, true> {
+    static inline __attribute__((always_inline)) void load(thread Regs<K>&,
+                                                           threadgroup const kb31_t*, uint) {}
+    static inline __attribute__((always_inline)) void store(thread const Regs<K>&,
+                                                            threadgroup kb31_t*, uint) {}
+};
+
 template <int K>
 static inline __attribute__((always_inline)) void dif_pass(constant NttDifPassParams& p,
                                                            uint gid,
@@ -265,7 +298,7 @@ static inline __attribute__((always_inline)) void dif_pass(constant NttDifPassPa
         device kb31_t* x = p.data + (col << p.lg_n) + (ulong(hi) << (p.s + 1)) + lo;
         Regs<K> v;
         Elems<K>::load(v, x, lg_lo);
-        Stages<K, 0>::run(v, p.s, lg_lo, lo, tw);
+        Stages<K, 0>::run(v, kbntt::twiddle(tw.top, tw.levels, p.s, lo), tw);
         Elems<K>::store(v, x, lg_lo);
     }
 }
@@ -324,7 +357,7 @@ static inline __attribute__((always_inline)) void dif_first(constant NttDifFirst
         device kb31_t* x = p.out + (col << p.lg_ext) + lo;
         Regs<K> v;
         Elems<K>::load_coset(v, src, lg_lo, lo, r_in, p.pow_lo, p.pow_hi);
-        Stages<K, 0>::run(v, s, lg_lo, lo, tw);
+        Stages<K, 0>::run(v, kbntt::twiddle(tw.top, tw.levels, s, lo), tw);
         Elems<K>::store(v, x, lg_lo);
     }
 }
@@ -343,8 +376,10 @@ KB_NTT_DIF_FIRST(5)
 
 // ---------------------------------------------------------------------------------------------
 // kb_ntt_dif_tile: the DIF stages with half-sizes 2^(lg_top-1) down to 1 within each tile of
-// 2^lg_top contiguous elements, in threadgroup memory. Launched with at most 512 threads
-// (`TILE_THREADS`); any thread count works.
+// 2^lg_top contiguous elements, in threadgroup memory. Launched with `TILE_THREADS` (256, O4) or
+// the pipeline's limit when that is lower; any thread count up to 512 works. A full tile with
+// 256 threads takes `tile_rounds<4>` (O4: three rounds of four stages in registers), anything
+// else the radix-4 loop of `kb_ntt.cu`.
 // ---------------------------------------------------------------------------------------------
 
 struct NttDifTileParams {
@@ -354,6 +389,47 @@ struct NttDifTileParams {
     device const kb31_t* tw_top;
     device const kb31_t* tw_levels;
 };
+
+// O4 (Wave 6): a full tile (2^12 elements) with 2^(12 - K) threads runs the 12 stages as rounds of
+// K stages in registers, 2^K elements per thread (the dif_pass layout inside the tile: the round
+// with top level s has lg_lo = s - K + 1 and the thread's elements hi 2^(s+1) + r 2^lg_lo + lo),
+// exchanging through threadgroup memory between rounds, with the twiddles of dif_pass (one table
+// read per round, squared per stage, times roots of order <= 2^K). The last round has
+// 12 mod K stages when K does not divide 12 (not instantiated). Same butterflies on the same
+// elements as the radix-4 loop of kb_ntt_dif_tile, so the same output (tests/metal_ntt.rs checks
+// it against p3).
+template <int K>
+static inline __attribute__((always_inline)) void tile_rounds(constant NttDifTileParams& p,
+                                                              threadgroup kb31_t* s, uint tid,
+                                                              uint group, uint groups) {
+    static_assert(kbntt::LG_TILE % K == 0, "whole rounds");
+    constexpr uint THREADS = 1u << (kbntt::LG_TILE - K);
+    constexpr uint TILE = 1u << kbntt::LG_TILE;
+    const Tw tw{p.tw_top, p.tw_levels};
+    // @sp1-loop: one tile per iteration (uniform per threadgroup); registers by template recursion, threadgroup memory
+    for (ulong b = group; b < p.tiles; b += groups) {
+        device kb31_t* x = p.data + b * TILE;
+        // @sp1-loop: tile load, no private array
+        for (uint i = tid; i < TILE; i += THREADS) s[i] = x[i];
+        // @sp1-loop: register rounds (uniform trip count, barriers inside); the 2^K registers by template recursion
+        for (int st = int(kbntt::LG_TILE) - 1; st >= 0; st -= K) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint top_level = uint(st);
+            const uint lg_lo = top_level - uint(K - 1);
+            const uint lo = tid & ((1u << lg_lo) - 1);
+            const uint hi = tid >> lg_lo;
+            threadgroup kb31_t* e = s + (hi << (top_level + 1)) + lo;
+            Regs<K> v;
+            TgElems<K>::load(v, e, lg_lo);
+            Stages<K, 0>::run(v, kbntt::twiddle(p.tw_top, p.tw_levels, top_level, lo), tw);
+            TgElems<K>::store(v, e, lg_lo);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // @sp1-loop: tile store, no private array
+        for (uint i = tid; i < TILE; i += THREADS) x[i] = s[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 
 [[max_total_threads_per_threadgroup(512)]]
 kernel void kb_ntt_dif_tile(constant NttDifTileParams& p [[buffer(0)]],
@@ -365,6 +441,17 @@ kernel void kb_ntt_dif_tile(constant NttDifTileParams& p [[buffer(0)]],
     const uint tile = 1u << p.lg_top;
     device const kb31_t* top = p.tw_top;
     device const kb31_t* levels = p.tw_levels;
+    // O4 (Wave 6): a full tile (2^12 elements) with the host's 512 threads runs the 12 stages as
+    // four rounds of TILE_K = 3 stages in registers, eight elements per thread (the dif_pass
+    // layout inside the tile: round with top level s has lg_lo = s - 2, the thread's elements
+    // hi 2^(s+1) + r 2^lg_lo + lo), exchanging through threadgroup memory between rounds, with the
+    // twiddles of dif_pass (one table read per round, squared per stage, times roots of order <= 8).
+    // Same butterflies on the same elements as the radix-4 loop below, so the same output
+    // (tests/metal_ntt.rs checks it against p3). Any other tile size or thread count takes the loop.
+    if (p.lg_top == kbntt::LG_TILE && threads == (1u << (kbntt::LG_TILE - 4))) {
+        tile_rounds<4>(p, s, tid, group, groups);
+        return;
+    }
     // @sp1-loop: one tile per iteration (uniform per threadgroup); threadgroup memory and scalar kb31_t values only
     for (ulong b = group; b < p.tiles; b += groups) {
         device kb31_t* x = p.data + b * tile;
