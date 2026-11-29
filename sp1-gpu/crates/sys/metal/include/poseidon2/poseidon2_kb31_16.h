@@ -5,19 +5,27 @@
 // compiles) with the constants of `include/poseidon2/poseidon2_kb31_16.cuh`. Both permutations below
 // are bit-exact with `poseidon2::Hasher<poseidon2_kb31_16::KoalaBear>::permute` and with Plonky3's
 // `Poseidon2<KoalaBear, Poseidon2ExternalMatrixGeneral, DiffusionMatrixKoalaBear, 16, 3>` (SP1's
-// `my_kb_16_perm()`): the state is 16 Montgomery words in [0, p), and every intermediate value is the
-// same field element.
+// `my_kb_16_perm()`): the state in and out is 16 Montgomery words in [0, p), and every
+// intermediate value is the same field element.
 //
 // - `permute(s)`: one thread per state (leaf hashing, large Merkle layers).
 // - `quad::permute(x, ctx)`: four SIMD lanes per state; lane j of an aligned quad holds elements
 //   4j..4j+3 (small, latency-bound Merkle layers; later the warp-cooperative challenger).
 //
-// Differences from the CUDA fast path, none visible in the results:
-// - Every value is kept reduced in [0, p) (CUDA keeps some lazily in [0, 2p) or [0, p + 2^16)).
-//   Multiplication is kb31.h's 32-bit Montgomery product (`mul` + `mulhi`, no 64-bit multiply).
-// - The internal layer is CUDA's: s_i' = REDC(S + d'_i s_i) with S the 64-bit sum of the 16 words
-//   and d' = (-2 as 2 (2p - s_0), 1, 2, 4, ..., 2^13, 2^15); with reduced inputs the argument is
-//   below 2^47, so the reduction (kb31_t::monty_reduce, hi < p) returns the reduced value.
+// Differences from the CUDA fast path, none visible in the results (every state word between
+// rounds is the same field element as Plonky3's; only its 32-bit representative may differ):
+// - The one-thread permutation (O4, Wave 6) keeps the state lazily reduced between partial rounds,
+//   in [0, 2p + 2^15 + 16) (below 2^32), and reduces it to [0, p) before the last external
+//   rounds; the external rounds and the quad version keep every value reduced in [0, p).
+// - Its internal layer uses that REDC is linear mod p: s_i' = REDC(S + d'_i s_i) =
+//   REDC(S) + REDC(d'_i s_i), with S the 64-bit sum of the 16 words and
+//   d' = (-2 as 2 (2p - s_0), 1, 2, 4, ..., 2^13, 2^15) (CUDA's form). REDC(S) is computed once per
+//   round, and REDC(2^k s_i) needs no 64-bit add: its words are (s_i << k, s_i >> (32 - k)).
+//   Both are the signed REDC without its final conditional add (`redc_lazy`: hi - u + p).
+// - Its S-box squares lazily (`cube_lz`): x^2 lands in (0, 1.5p), x^3 is reduced.
+// - Its products are one 64-bit multiply split into words (PLAN 4.3: measured faster for this
+//   kernel, O4: 0.712 -> 0.833 G perms/s with the two changes above). The quad version and kb31.h
+//   use the 32-bit `mul` + `mulhi`.
 // - The quad version reads the external round constants from a table the caller provides
 //   (threadgroup memory in the Merkle kernels, as CUDA's KBQUAD_SETUP does).
 //
@@ -88,7 +96,10 @@ constant uint INT_RC[ROUNDS_P] = {
 
 // ---- Field operations on reduced Montgomery words ----
 
-SP1_FN uint add(uint a, uint b) { return kb31_t::add_raw(a, b); }
+// v in [0, 2p) -> v mod p (unsigned min(v, v - p): one subtract and one min).
+SP1_FN uint fsub(uint v) { return metal::min(v, v - P); }
+
+SP1_FN uint add(uint a, uint b) { return fsub(a + b); }
 
 SP1_FN uint cube(uint x) {
     const uint x2 = kb31_t::mul_raw(x, x);
@@ -97,6 +108,24 @@ SP1_FN uint cube(uint x) {
 
 // x * 2^-32 mod p, reduced, for x < p 2^32.
 SP1_FN uint reduce(ulong x) { return kb31_t::monty_reduce(x); }
+
+// (hi 2^32 + lo) 2^-32 mod p for any 64-bit value, lazily: the signed REDC (kb31_t::redc) without
+// its conditional add. u = mulhi(lo MOD^-1, p) < p and the exact quotient is hi - u, so the result
+// hi - u + p lies in (hi, hi + p] (no wrap for hi < 2^32 - p).
+SP1_FN uint redc_lazy(uint lo, uint hi) {
+    const uint u = metal::mulhi(lo * kb31_t::MONTY_MU, P);
+    return hi - u + P;
+}
+
+// x^3 for x < p + 2^16, reduced to [0, p): x^2 lazily in (0, p + x^2 / 2^32] (below 1.5 p), then
+// the reduced product x^2 * x (its high word is below 0.75 p < p, kb31_t::redc's precondition).
+// The products are 64-bit multiplies (see the header comment).
+SP1_FN uint cube_lz(uint x) {
+    const ulong x2w = ulong(x) * ulong(x);
+    const uint x2 = redc_lazy(uint(x2w), uint(x2w >> 32));
+    const ulong x3w = ulong(x2) * ulong(x);
+    return kb31_t::redc(uint(x3w), uint(x3w >> 32));
+}
 
 // Plonky3's 4x4 MDS block (`mdsLightPermutation4x4`): [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]].
 SP1_FN void mds4(thread uint& s0, thread uint& s1, thread uint& s2, thread uint& s3) {
@@ -137,7 +166,10 @@ SP1_FN void ext_layer(thread uint (&s)[WIDTH]) {
 }
 
 // The internal linear layer (DiffusionMatrixKoalaBear): s_i' = 2^-32 (d_i s_i + sum s) with
-// d = (-2, 1, 2, 4, ..., 2^13, 2^15), on the Montgomery words.
+// d = (-2, 1, 2, 4, ..., 2^13, 2^15), on the Montgomery words, as REDC(S) + REDC(d'_i s_i) (see the
+// header comment).
+// In: s_0 in [0, p) (the S-box output), s_1..s_15 in [0, 2^32). Out: s_0 in [0, p + 32),
+// s_1..s_15 in [0, 2p + 2^15 + 16) (below 2^32), the same field elements as the reduced layer's.
 SP1_FN void int_layer(thread uint (&s)[WIDTH]) {
     ulong sum = 0;
 #pragma unroll
@@ -145,26 +177,31 @@ SP1_FN void int_layer(thread uint (&s)[WIDTH]) {
     for (uint i = 0; i < WIDTH; i++) {
         sum += ulong(s[i]);
     }
-    s[0] = reduce(sum + (ulong(2 * P - s[0]) << 1));
-    s[1] = reduce(sum + ulong(s[1]));
+    // S < 16 2^32, so its high word is below 16 and a = REDC(S) + p lies in (0, p + 16).
+    const uint a = redc_lazy(uint(sum), uint(sum >> 32));
+    // -2 s_0 as 2 (2p - s_0) (in (0, 4p], a 33-bit value); s_0' < 2p + 18, reduced once.
+    const uint d0 = 2 * P - s[0];
+    s[0] = fsub(a + redc_lazy(d0 << 1, d0 >> 31));
+    s[1] = a + redc_lazy(s[1], 0u);
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
-    for (uint i = 2; i < WIDTH - 1; i++) {
-        s[i] = reduce(sum + (ulong(s[i]) << (i - 1)));
+    for (uint i = 2; i < WIDTH; i++) {
+        // k = i - 1, and 15 for the last word; s_i 2^k < 2^47 has the words below.
+        const uint k = i == WIDTH - 1 ? 15u : i - 1;
+        s[i] = a + redc_lazy(s[i] << k, s[i] >> (32 - k));
     }
-    s[WIDTH - 1] = reduce(sum + (ulong(s[WIDTH - 1]) << 15));
 }
 
 SP1_FN void ext_round(thread uint (&s)[WIDTH], uint r) {
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
-        s[i] = cube(add(s[i], EXT_RC[r * WIDTH + i]));
+        s[i] = cube_lz(add(s[i], EXT_RC[r * WIDTH + i]));
     }
     ext_layer(s);
 }
 
-// The permutation, in place.
+// The permutation, in place. In and out: 16 words in [0, p).
 SP1_FN void permute(thread uint (&s)[WIDTH]) {
     ext_layer(s);
 #pragma unroll
@@ -175,8 +212,16 @@ SP1_FN void permute(thread uint (&s)[WIDTH]) {
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = 0; r < ROUNDS_P; r++) {
-        s[0] = cube(add(s[0], INT_RC[r]));
+        // s_0 < p + 32 (reduced on entry, then int_layer's bound): s_0 + c < 2p + 32 and the
+        // S-box input below p + 32.
+        s[0] = cube_lz(add(s[0], INT_RC[r]));
         int_layer(s);
+    }
+    // [0, 2p + 2^15 + 16) -> [0, p).
+#pragma unroll
+    // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
+    for (uint i = 0; i < WIDTH; i++) {
+        s[i] = fsub(fsub(s[i]));
     }
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
