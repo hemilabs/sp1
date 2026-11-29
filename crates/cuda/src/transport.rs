@@ -1,8 +1,11 @@
 //! The connection between a [`crate::CudaProver`] and `sp1-gpu-server`.
 //!
 //! A Unix domain socket at [`crate::client::socket_path`] on Unix. Windows has no
-//! `tokio::net::UnixStream`, so there it is a named pipe, `\\.\pipe\sp1-cuda-<id>`. Either way it
-//! is a byte stream carrying the same length-delimited bincode messages.
+//! `tokio::net::UnixStream`, so there it is a named pipe, `\\.\pipe\sp1-cuda-<user>-<id>`. Either
+//! way it is a byte stream carrying the same length-delimited bincode messages.
+//!
+//! Pipe names are machine-wide on Windows, and any process may create one first: a client checks
+//! that the pipe it opened is served by the server it started ([`server_process_id`]).
 
 use std::{io, path::Path};
 
@@ -30,6 +33,22 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     {
         tokio::net::windows::named_pipe::ClientOptions::new().open(path)
     }
+}
+
+/// The id of the process serving the pipe `stream` is connected to.
+#[cfg(windows)]
+pub fn server_process_id(stream: &ClientStream) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetNamedPipeServerProcessId(pipe: *mut std::ffi::c_void, server_pid: *mut u32) -> i32;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `stream` owns a valid pipe handle for the call; `pid` is a local it fills in.
+    if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid)
 }
 
 /// Accepts connections at a server's path.
@@ -92,5 +111,20 @@ impl Listener {
         if let Err(e) = std::fs::remove_file(&self.path) {
             tracing::error!("Failed to remove orphaned socket: {}", e);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// A client can tell which process serves the pipe it opened.
+    #[tokio::test]
+    async fn the_pipe_names_its_server() {
+        let path = std::path::PathBuf::from(format!(
+            r"\\.\pipe\sp1-cuda-transport-test-{}",
+            std::process::id()
+        ));
+        let _listener = super::Listener::bind(&path).unwrap();
+        let client = super::connect(&path).await.unwrap();
+        assert_eq!(super::server_process_id(&client).unwrap(), std::process::id());
     }
 }

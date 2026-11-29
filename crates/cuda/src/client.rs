@@ -168,7 +168,28 @@ impl CudaClientInner {
         let deadline = std::time::Instant::now() + SERVER_START_TIMEOUT;
         loop {
             match Self::connect_once(&socket_path).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    // Pipe names are machine-wide on Windows, and any process may create one
+                    // first: a pipe another process serves would be sent our proofs and answer
+                    // them. Only the server this client just started will do.
+                    #[cfg(windows)]
+                    {
+                        let server = crate::transport::server_process_id(&stream).map_err(|e| {
+                            CudaClientError::new_connect(e, "Could not tell who serves the pipe")
+                        })?;
+                        if Some(server) != child.id() {
+                            return Err(CudaClientError::new_connect(
+                                std::io::Error::other(format!(
+                                    "{} is served by process {server}, not by the \
+                                     `sp1-gpu-server` this client started",
+                                    socket_path.display()
+                                )),
+                                "Refusing to use a pipe another process serves",
+                            ));
+                        }
+                    }
+                    return Ok(stream);
+                }
                 Err(err) => {
                     let exited = matches!(child.try_wait(), Ok(Some(_)));
                     if exited || std::time::Instant::now() >= deadline {
@@ -229,7 +250,9 @@ impl CudaClientInner {
 ///
 /// Named `sp1-cuda-<id>`, or after the server build when `SP1_GPU_SERVER_NAME` names another one
 /// (the server inherits the variable from the client that starts it): servers for different GPU
-/// vendors on one machine number their devices from 0 each, and must not share a socket.
+/// vendors on one machine number their devices from 0 each, and must not share a socket. On
+/// Windows the pipe names the user too (`sp1-cuda-<user>-<id>`): pipe names are machine-wide, and
+/// two users' provers on one machine would otherwise want the same pipe.
 pub fn socket_path(cuda_id: u32) -> PathBuf {
     let base = match std::env::var("SP1_GPU_SERVER_NAME") {
         Ok(name) if !name.is_empty() && name != "sp1-gpu-server" => name,
@@ -241,7 +264,35 @@ pub fn socket_path(cuda_id: u32) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\{base}-{cuda_id}").into()
+        format!(r"\\.\pipe\{base}-{}-{cuda_id}", pipe_user(std::env::var("USERNAME").ok())).into()
+    }
+}
+
+/// The user part of a pipe name: the user's name, kept to characters a pipe name may hold (the
+/// client and the server it starts read the same `USERNAME`), or `user` without one.
+#[cfg(any(windows, test))]
+fn pipe_user(username: Option<String>) -> String {
+    let name: String = username
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        "user".to_string()
+    } else {
+        name
+    }
+}
+
+#[cfg(test)]
+mod pipe_name_tests {
+    #[test]
+    fn the_pipe_names_the_user_in_characters_a_pipe_name_may_hold() {
+        assert_eq!(super::pipe_user(Some("prover".into())), "prover");
+        assert_eq!(super::pipe_user(Some(r"a\b c".into())), "a_b_c");
+        assert_eq!(super::pipe_user(None), "user");
+        assert_eq!(super::pipe_user(Some(String::new())), "user");
     }
 }
 
