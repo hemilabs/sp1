@@ -7,6 +7,12 @@
 //! shrink and wrap programs. The preprocessed traces and their commitment only depend on the
 //! program, so they are kept on the device after the first shard and copied into the next
 //! shard's traces instead.
+//!
+//! On Metal, `SP1_METAL_PREP_CACHE_COMMIT_ONLY=1` (O11, docs/metal-port/notes/O11.md) keeps only
+//! the commitment of each program (the vk and the preprocessed Merkle tree, about 1 MiB for a
+//! normalize program instead of about 205 MiB with its traces): the next shard of the program
+//! generates its preprocessed traces again, as an uncached shard does, but skips the commitment
+//! (the DFT and the leaf hashing of the traces), which only depends on the program too.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -43,6 +49,10 @@ pub(crate) fn prep_cache_budget() -> u64 {
             // working-set budget (PLAN 2.2): 2048 MiB above 24 GiB (36 GB Macs and up), else 0.
             // The caches are emptied under memory pressure, as on CUDA.
             (Ok((_, total)), "metal") if total > 24 << 30 => 2048,
+            // Metal arm (docs/metal-port/PLAN.md H3, O11): below that, commitment-only entries
+            // when `SP1_METAL_PREP_CACHE_COMMIT_ONLY=1` asks for them (default off: an owner
+            // decision, PLAN W6 rule P4).
+            (Ok(_), "metal") if prep_cache_commit_only() => COMMIT_ONLY_DEFAULT_MIB,
             _ => 0,
         };
         let mib = std::env::var("SP1_GPU_PREP_CACHE_MIB")
@@ -51,6 +61,28 @@ pub(crate) fn prep_cache_budget() -> u64 {
             .unwrap_or(default_mib);
         mib << 20
     })
+}
+
+/// The default budget of commitment-only caches where the full caches are off (O11): room for
+/// the commitments of every normalize program of a proof (about 1 MiB each) many times over.
+const COMMIT_ONLY_DEFAULT_MIB: u64 = 64;
+
+/// Whether cached entries keep only the commitment, not the preprocessed traces
+/// (`SP1_METAL_PREP_CACHE_COMMIT_ONLY=1`, Metal only; see the module docs). Off by default and on
+/// every other backend.
+pub(crate) fn prep_cache_commit_only() -> bool {
+    static COMMIT_ONLY: OnceLock<bool> = OnceLock::new();
+    *COMMIT_ONLY.get_or_init(|| {
+        // Metal arm (docs/metal-port/PLAN.md H3, O11): a Metal-only knob; CUDA, HIP and SYCL
+        // always keep the traces.
+        sp1_gpu_cudart::sys::BACKEND == "metal"
+            && parse_commit_only(std::env::var("SP1_METAL_PREP_CACHE_COMMIT_ONLY").ok().as_deref())
+    })
+}
+
+/// `SP1_METAL_PREP_CACHE_COMMIT_ONLY`'s value: `1` or `true` turns commitment-only entries on.
+fn parse_commit_only(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1") | Some("true"))
 }
 
 /// Whether cached entries keep the preprocessed codeword (`SP1_GPU_PREP_CACHE_CODEWORD=1`).
@@ -68,8 +100,10 @@ pub(crate) struct PrepEntry<GC: IopCtx, Air: MachineAir<GC::F>> {
     pub vk: MachineVerifyingKey<GC>,
     /// The commitment's prover data.
     pub shared: Arc<CudaShardProverShared<GC, Air>>,
-    /// The preprocessed part of the traces (see `copy_preprocessed_traces`).
-    pub traces: JaggedTraceMle<Felt, TaskScope>,
+    /// The preprocessed part of the traces (see `copy_preprocessed_traces`), or `None` for a
+    /// commitment-only entry, whose shards generate the traces again
+    /// ([`prep_cache_commit_only`]).
+    pub traces: Option<JaggedTraceMle<Felt, TaskScope>>,
     bytes: u64,
     /// Its bytes, as a cache counts them once it holds the entry. Last, so that it drops after the
     /// device buffers above are freed.
@@ -82,14 +116,14 @@ impl<GC: IopCtx, Air: MachineAir<GC::F>> PrepEntry<GC, Air> {
         initial_global_cumulative_sum: SepticDigest<GC::F>,
         vk: MachineVerifyingKey<GC>,
         shared: Arc<CudaShardProverShared<GC, Air>>,
-        traces: JaggedTraceMle<Felt, TaskScope>,
+        traces: Option<JaggedTraceMle<Felt, TaskScope>>,
     ) -> Self {
         let pcs = &shared.preprocessed_data.pcs_prover_data;
         let tree_bytes =
             pcs.merkle_tree_tcs_data.0.digests.capacity() * std::mem::size_of::<GC::Digest>();
         let codeword_bytes =
             pcs.codeword_mle.as_ref().map_or(0, |c| c.total_len() * std::mem::size_of::<GC::F>());
-        let traces_bytes = preprocessed_traces_bytes(&traces);
+        let traces_bytes = traces.as_ref().map_or(0, preprocessed_traces_bytes);
         tracing::debug!(traces_bytes, tree_bytes, codeword_bytes, "preprocessed data size");
         let bytes = (traces_bytes + tree_bytes + codeword_bytes) as u64;
         Self { program, initial_global_cumulative_sum, vk, shared, traces, bytes, charge: None }
@@ -368,5 +402,17 @@ mod tests {
             assert!(cache.get_or_claim(&program, &sum).await.1.is_some());
         })
         .await;
+    }
+
+    /// `SP1_METAL_PREP_CACHE_COMMIT_ONLY` is off unless set to `1` or `true` (O11).
+    #[test]
+    fn test_commit_only_knob_is_off_by_default() {
+        assert!(!parse_commit_only(None));
+        for off in ["", "0", "false", "no", "2"] {
+            assert!(!parse_commit_only(Some(off)), "{off:?}");
+        }
+        for on in ["1", "true", " 1 "] {
+            assert!(parse_commit_only(Some(on)), "{on:?}");
+        }
     }
 }
