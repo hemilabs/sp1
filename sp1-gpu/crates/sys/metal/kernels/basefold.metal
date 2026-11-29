@@ -237,3 +237,196 @@ template [[host_name("fold_even_odd_koala_bear_base_ext_kernel")]] kernel void
 fold_even_odd<kb31_t, kb31_extension_t>(constant FoldEvenOddParams<kb31_t, kb31_extension_t>& p
                                         [[buffer(0)]],
                                         SP1_GRID_INDEX_ARGS);
+
+// ---------------------------------------------------------------------------------------------
+// Query windows of a dropped codeword, evaluated from the committed coefficients (Metal only; W6
+// row O6, fix round 1). No CUDA kernel: with `drop_ldes`, `prove_trusted_evaluations_basefold`
+// encodes every dropped round again (a coset DFT of all its columns, about 1.3 s of NTT per 2^28
+// proof) only to read the queries' leaves and their truncated Merkle windows. On Metal the windows
+// are computed directly instead; the values are the same field elements, so nothing in the proof
+// changes.
+//
+// A column holds the coefficients a_0..a_{N-1} of p(X) = sum_i a_i X^i (N = 2^n); its codeword is
+// p evaluated at w_M^bitrev_m(i) for i < M = 2^m, m = n + log_blowup (slop `coset_dft` with shift 1,
+// bit-reversed output). The aligned window of W = 2^w leaves starting at s * W is the coset
+// c * <w_W> with c = w_M^bitrev_{m-w}(s), in bit-reversed order: leaf s * W + t is
+// x_t = c * w_W^bitrev_w(t). Writing i = j * W + r,
+//   p(x_t) = sum_{r<W} w_W^(bitrev_w(t) r) * B_r,   B_r = c^r * sum_{j<N/W} a_{jW+r} * C^j,
+// with C = c^W. Three kernels: the powers C_k^j of every window k (fri_window_powers), the sums B
+// (fri_window_partial, split into at most a few chunks of j, summed by the last kernel), and the
+// windows' leaves (fri_window_eval). The host passes c_k, C_k (padded with zeros to a multiple of 8
+// windows) and the W powers of w_W.
+//
+// Products of two Montgomery words a R, b R are summed as 64-bit integers below 2 p^2 (subtracting
+// 2 p^2, a multiple of p, when a sum reaches it), then one Montgomery reduction gives (sum a b) R:
+// the Montgomery word of the exact sum. Each thread sums in a fixed order, so every result is
+// exact and independent of scheduling. No threadgroup memory, no atomics, no SIMD-group operation,
+// no cross-threadgroup ordering, no private array.
+
+// 2 p^2, the bound the 64-bit sums are kept below (2 p^2 < p 2^32, the reduction's precondition).
+constant ulong FRI_WINDOW_SUM_BOUND = 2ul * ulong(kb31_t::MOD) * ulong(kb31_t::MOD);
+
+static KB31_FN ulong fri_window_mac(ulong acc, uint a, uint b) {
+    const ulong prod = (ulong(mulhi(a, b)) << 32) | ulong(a * b);
+    acc += prod;
+    return acc >= FRI_WINDOW_SUM_BOUND ? acc - FRI_WINDOW_SUM_BOUND : acc;
+}
+
+// The Montgomery word of a split sum: the products' low words summed in lo, their high words in
+// hi, so the sum is hi 2^32 + lo; its reduction is hi + lo 2^-32 (mod p). Both must be below
+// p 2^32 (monty_reduce's precondition), true for at most 2^31 products.
+static KB31_FN uint fri_window_split_reduce(ulong lo, ulong hi) {
+    const uint hi_mod = kb31_t::mul_raw(kb31_t::monty_reduce(hi), kb31_t::RR);
+    return kb31_t::add_raw(kb31_t::monty_reduce(lo), hi_mod);
+}
+
+// c_k^e times a split sum (Montgomery words).
+static KB31_FN uint fri_window_twist(ulong lo, ulong hi, const device kb31_t* cosets, ulong k,
+                                     uint e) {
+    const kb31_t c = kb31_t(cosets[k].val);
+    return kb31_t::mul_raw(fri_window_split_reduce(lo, hi), kb31_t::pow(c, e).val);
+}
+
+// powers[j * qpad + k] = bases[k]^j for j < num_powers, k < qpad.
+struct FriWindowPowersParams {
+    const device kb31_t* bases;
+    device kb31_t* powers;
+    uint qpad;
+    ulong num_powers;
+};
+
+// @sp1-kernel fri_window_powers_koala_bear_kernel args=ptr,ptr,u32,u64
+kernel void fri_window_powers_koala_bear_kernel(constant FriWindowPowersParams& p [[buffer(0)]],
+                                                SP1_GRID_INDEX_ARGS) {
+    const ulong qpad = p.qpad;
+    const ulong total = p.num_powers * qpad;
+    const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over (j, k); by-value field values, no private array
+    for (ulong idx = ulong(blockDim.x) * blockIdx.x + threadIdx.x; idx < total; idx += stride) {
+        const ulong j = idx / qpad;
+        const ulong k = idx - j * qpad;
+        const kb31_t base = p.bases[k];
+        p.powers[idx] = kb31_t::pow_u64(base, j);
+    }
+}
+
+// partial[((z * qpad + k) * cols + c) * W + r] = c_k^r * sum_{j in chunk z} a_c[j W + r] * C_k^j.
+// Grid: x over (c, r) (r fastest, so a SIMD group reads 32 consecutive coefficients and the same
+// powers), y over groups of 8 windows, z over chunks of j.
+struct FriWindowPartialParams {
+    const device uint* coeffs;
+    const device uint* powers;
+    const device kb31_t* cosets;
+    device uint* partial;
+    ulong height;
+    ulong chunk_len;
+    uint log_window;
+    uint cols;
+    uint qpad;
+};
+
+// @sp1-kernel fri_window_partial_koala_bear_kernel args=ptr,ptr,ptr,ptr,u64,u64,u32,u32,u32
+kernel void fri_window_partial_koala_bear_kernel(constant FriWindowPartialParams& p [[buffer(0)]],
+                                                 SP1_GRID_INDEX_ARGS) {
+    const uint log_w = p.log_window;
+    const ulong window = 1ul << log_w;
+    const ulong num_j = p.height >> log_w;
+    const ulong qpad = p.qpad;
+    const ulong cols = p.cols;
+    const ulong lanes = cols << log_w;
+    const ulong k0 = ulong(blockIdx.y) * 8;
+    const ulong z = blockIdx.z;
+    const ulong j_begin = z * p.chunk_len;
+    const ulong j_end = min(num_j, j_begin + p.chunk_len);
+    const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over (c, r); eight named 64-bit sums, no private array
+    for (ulong g = ulong(blockDim.x) * blockIdx.x + threadIdx.x; g < lanes; g += stride) {
+        const ulong c = g >> log_w;
+        const ulong r = g & (window - 1);
+        const device uint* a_col = p.coeffs + c * p.height + r;
+        // Split sums (see fri_window_split_reduce): no compare per product.
+        ulong l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0, l5 = 0, l6 = 0, l7 = 0;
+        ulong h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0;
+        // @sp1-loop: over j in the chunk; scalar loads, no private array
+        for (ulong j = j_begin; j < j_end; j++) {
+            const uint a = a_col[j << log_w];
+            // Two 16-byte loads (j * qpad + k0 is a multiple of 8 words).
+            const device uint4* pw = reinterpret_cast<const device uint4*>(p.powers + j * qpad + k0);
+            const uint4 lo4 = pw[0];
+            const uint4 hi4 = pw[1];
+            const uint b0 = lo4.x, b1 = lo4.y, b2 = lo4.z, b3 = lo4.w;
+            const uint b4 = hi4.x, b5 = hi4.y, b6 = hi4.z, b7 = hi4.w;
+            l0 += a * b0; h0 += mulhi(a, b0);
+            l1 += a * b1; h1 += mulhi(a, b1);
+            l2 += a * b2; h2 += mulhi(a, b2);
+            l3 += a * b3; h3 += mulhi(a, b3);
+            l4 += a * b4; h4 += mulhi(a, b4);
+            l5 += a * b5; h5 += mulhi(a, b5);
+            l6 += a * b6; h6 += mulhi(a, b6);
+            l7 += a * b7; h7 += mulhi(a, b7);
+        }
+        device uint* out = p.partial + ((z * qpad + k0) * cols + c) * window + r;
+        const ulong step = cols * window;
+        // The twist c_k^r times the reduced sum (Montgomery words).
+        const uint e = uint(r);
+        out[0] = fri_window_twist(l0, h0, p.cosets, k0, e);
+        out[step] = fri_window_twist(l1, h1, p.cosets, k0 + 1, e);
+        out[2 * step] = fri_window_twist(l2, h2, p.cosets, k0 + 2, e);
+        out[3 * step] = fri_window_twist(l3, h3, p.cosets, k0 + 3, e);
+        out[4 * step] = fri_window_twist(l4, h4, p.cosets, k0 + 4, e);
+        out[5 * step] = fri_window_twist(l5, h5, p.cosets, k0 + 5, e);
+        out[6 * step] = fri_window_twist(l6, h6, p.cosets, k0 + 6, e);
+        out[7 * step] = fri_window_twist(l7, h7, p.cosets, k0 + 7, e);
+    }
+}
+
+// leaves[c * rows + k * W + t] = sum_{r<W} w_W^(bitrev_w(t) r mod W) * B_r with
+// B_r = sum_z partial[z][k][c][r], for k < num_windows, c < cols, t < W (rows = num_windows * W);
+// twiddles[e] = w_W^e for e < W.
+struct FriWindowEvalParams {
+    const device uint* partial;
+    const device uint* twiddles;
+    device kb31_t* leaves;
+    uint log_window;
+    uint cols;
+    uint qpad;
+    uint num_windows;
+    uint num_chunks;
+};
+
+// @sp1-kernel fri_window_eval_koala_bear_kernel args=ptr,ptr,ptr,u32,u32,u32,u32,u32
+kernel void fri_window_eval_koala_bear_kernel(constant FriWindowEvalParams& p [[buffer(0)]],
+                                              SP1_GRID_INDEX_ARGS) {
+    const uint log_w = p.log_window;
+    const ulong window = 1ul << log_w;
+    const uint mask = uint(window) - 1u;
+    const ulong cols = p.cols;
+    const ulong qpad = p.qpad;
+    const ulong rows = ulong(p.num_windows) << log_w;
+    const ulong total = rows * cols;
+    const ulong chunk_step = qpad * cols * window;
+    const uint num_chunks = p.num_chunks;
+    const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over (k, c, t); scalar values, no private array
+    for (ulong idx = ulong(blockDim.x) * blockIdx.x + threadIdx.x; idx < total; idx += stride) {
+        const ulong t = idx & (window - 1);
+        const ulong kc = idx >> log_w;
+        const ulong k = kc / cols;
+        const ulong c = kc - k * cols;
+        const uint rev = log_w == 0 ? 0u : (reverse_bits(uint(t)) >> (32u - log_w));
+        const device uint* b = p.partial + (k * cols + c) * window;
+        ulong acc = 0;
+        uint e = 0;
+        // @sp1-loop: over r < W; scalar values, no private array
+        for (ulong r = 0; r < window; r++) {
+            uint b_r = b[r];
+            // @sp1-loop: over the chunks of j (at most a few), in order
+            for (uint z = 1; z < num_chunks; z++) {
+                b_r = kb31_t::add_raw(b_r, b[z * chunk_step + r]);
+            }
+            acc = fri_window_mac(acc, b_r, p.twiddles[e]);
+            e = (e + rev) & mask;
+        }
+        p.leaves[c * rows + (k << log_w) + t] = kb31_t(kb31_t::monty_reduce(acc));
+    }
+}
