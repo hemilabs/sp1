@@ -68,9 +68,12 @@ func ProveGroth16WithR1cs(dataDir string, r1csPath string, witnessPath string) (
 	proof := proveWithR1csOnGpu(dataDir, &r1cs, r1csPath, pk, witness)
 	if proof == nil {
 		if r1cs == nil {
+			// The GPU prover dropped it after its solve, then failed or did not verify.
+			tR1cs := time.Now()
 			if r1cs, err = readR1cs(r1csPath); err != nil {
 				panic(err)
 			}
+			fmt.Printf("Reading R1CS (%s) again for gnark's CPU prover took %s\n", r1csPath, time.Since(tR1cs))
 		}
 		proof, err = groth16.Prove(r1cs, pk.get(), witness)
 		if err != nil {
