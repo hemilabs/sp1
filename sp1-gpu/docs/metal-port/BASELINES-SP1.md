@@ -1385,3 +1385,10 @@ mid-run: two A and one B at 2^28, one A at 16 GiB) are set aside (all-runs media
 Memory peaks are maxima over every process of the arm (5-6 at 2^28, 4-5 at 16 GiB); A and B overlap
 (run-to-run spread ~0.1-0.3 GiB), no P4 change.
 
+Against the current tip `8cf587e60` (O11 merged; B = `1cd2a607d`), same method and rule, load 2.0-14.6:
+
+| setting | A median (range) | B median (range) | B vs A | host waits/proof A -> B | GPU-resident peak A / B | `phys_footprint` max A / B |
+|---|---|---|---|---|---|---|
+| 2^28 (32-48 GB tier) | 17.805 s (17.703-18.268, n = 9) | **16.627 s** (16.360-16.750, n = 12) | -6.62 % | 13,470 -> 3,572 | 16.96 / 16.84 GiB | 20.32 / 20.25 GiB |
+| 16 GiB (24 GB tier) | 22.135 s (22.088-22.227, n = 9) | **19.865 s** (19.828-19.943, n = 15) | -10.26 % | 26,508 -> 6,963 | 12.89 / 12.86 GiB | 15.24 / 15.23 GiB |
+
