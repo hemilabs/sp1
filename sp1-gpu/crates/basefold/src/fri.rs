@@ -24,13 +24,23 @@ use sp1_gpu_cudart::{
     },
     DeviceBuffer, DeviceMle, DeviceTensor, TaskScope,
 };
-use sp1_gpu_merkle_tree::{CudaTcsProver, MerkleTreeProverData, SingleLayerMerkleTreeProverError};
+use sp1_gpu_merkle_tree::{
+    CudaTcsProver, MerkleTreeProverData, PendingCommit, SingleLayerMerkleTreeProverError,
+};
 use sp1_gpu_utils::{Ext, Felt, JaggedTraceMle, TraceDenseData};
 
 use crate::{
     encode_batch, host_codewords_enabled, CudaDftKoalaBear, CudaStackedPcsProverData,
     DeviceGrindingChallenger, GrindingPowCudaProver, HostCodeword,
 };
+
+/// A FRI commit-phase round's even/odd leaves and their Merkle commitment, launched with the root
+/// still on the device ([`FriCudaProver::commit_phase_leaves`], item O2).
+type CommittedLeaves<F, Digest> = (Tensor<F, TaskScope>, PendingCommit<Digest>);
+
+/// The FRI query phase's openings: the committed rounds' component openings, then the
+/// commit-phase rounds' openings ([`FriCudaProver::query_openings_batched`], item O2).
+type QueryOpenings<GC> = (Vec<MerkleTreeOpeningAndProof<GC>>, Vec<MerkleTreeOpeningAndProof<GC>>);
 
 /// A round's codeword at the opening: on the device (kept, or encoded again), or in pinned host
 /// memory, whose queried leaves are uploaded when the queries are known.
@@ -228,25 +238,14 @@ where
         (batch_mle, batch_codeword, batch_eval_claim)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn commit_phase_round(
+    /// The first half of a FRI commit-phase round (see [`Self::commit_phase_round`]): the even/odd
+    /// leaves of the current codeword and their Merkle commitment, launched but with the root still
+    /// on the device, so that the caller can read the round's other value back in the same host
+    /// wait (item O2).
+    fn commit_phase_leaves(
         &self,
-        current_mle: Mle<GC::EF, TaskScope>,
-        current_codeword: Tensor<GC::F, TaskScope>,
-        challenger: &mut GC::Challenger,
-    ) -> Result<
-        (
-            GC::EF,
-            Mle<GC::EF, TaskScope>,
-            Tensor<GC::F, TaskScope>,
-            GC::Digest,
-            Tensor<GC::F, TaskScope>,
-            MerkleTreeProverData<GC::Digest>,
-        ),
-        SingleLayerMerkleTreeProverError,
-    > {
-        // Perform a single round of the FRI commit phase, returning the commitment, folded
-        // codeword, and folding parameter.
+        current_codeword: &Tensor<GC::F, TaskScope>,
+    ) -> Result<CommittedLeaves<GC::F, GC::Digest>, SingleLayerMerkleTreeProverError> {
         // On CPU, the current codeword is in row-major form, which means that in order to put
         // even and odd entries together all we need to do is rehsape it to multiply the number of
         // columns by 2 and divide the number of rows by 2.
@@ -272,7 +271,33 @@ where
                 .unwrap();
         }
 
-        let (commit, prover_data) = self.tcs_prover.commit_tensors(&leaves)?;
+        let pending = self.tcs_prover.commit_tensors_deferred(&leaves)?;
+        Ok((leaves, pending))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn commit_phase_round(
+        &self,
+        current_mle: Mle<GC::EF, TaskScope>,
+        current_codeword: Tensor<GC::F, TaskScope>,
+        (leaves, pending): CommittedLeaves<GC::F, GC::Digest>,
+        challenger: &mut GC::Challenger,
+    ) -> Result<
+        (
+            GC::EF,
+            Mle<GC::EF, TaskScope>,
+            Tensor<GC::F, TaskScope>,
+            GC::Digest,
+            Tensor<GC::F, TaskScope>,
+            MerkleTreeProverData<GC::Digest>,
+        ),
+        SingleLayerMerkleTreeProverError,
+    > {
+        // Perform a single round of the FRI commit phase, returning the commitment, folded
+        // codeword, and folding parameter. The leaves and their commitment were launched by
+        // [`Self::commit_phase_leaves`].
+        let scope = current_codeword.backend().clone();
+        let (commit, prover_data) = self.tcs_prover.finish_commit(pending);
         // Observe the commitment.
         challenger.observe(commit);
 
@@ -337,6 +362,86 @@ where
         .unwrap();
 
         Ok((beta, folded_mle, folded_codeword, commit, leaves, prover_data))
+    }
+
+    /// The FRI query phase's openings with one host wait (item O2, Metal): every round's opened
+    /// values and Merkle paths are launched (the committed rounds' codewords, then each
+    /// commit-phase round's leaves at the halved indices), then all are read back, in the order
+    /// of upstream's round-by-round loop.
+    fn query_openings_batched(
+        &self,
+        prover_data: &Rounds<&CudaStackedPcsProverData<GC>>,
+        codewords: &[RoundCodeword],
+        commit_phase_values: Vec<Tensor<GC::F, TaskScope>>,
+        commit_phase_data: Vec<MerkleTreeProverData<GC::Digest>>,
+        query_indices: &[usize],
+        scope: &TaskScope,
+    ) -> Result<QueryOpenings<GC>, BasefoldProverError<SingleLayerMerkleTreeProverError>> {
+        let mut component_pending = vec![];
+        for (data, codeword) in prover_data.iter().zip(codewords.iter()) {
+            let pending = match codeword {
+                RoundCodeword::Device(codeword) => (
+                    self.tcs_prover.compute_openings_at_indices_deferred(codeword, query_indices),
+                    self.tcs_prover.prove_openings_at_indices_deferred(
+                        &data.merkle_tree_tcs_data,
+                        codeword,
+                        query_indices,
+                    ),
+                    None,
+                ),
+                RoundCodeword::Host(codeword) => {
+                    let window_log = data.merkle_tree_tcs_data.0.truncated_levels();
+                    let queried = codeword
+                        .upload_windows(query_indices, window_log, scope)
+                        .map_err(|e| BasefoldProverError::TcsCommitError(e.into()))?;
+                    (
+                        self.tcs_prover.compute_openings_at_indices_deferred(
+                            &queried.leaves,
+                            &queried.leaf_rows,
+                        ),
+                        self.tcs_prover.prove_openings_at_windows_deferred(
+                            &data.merkle_tree_tcs_data,
+                            &queried.leaves,
+                            &queried.window_rows,
+                            query_indices,
+                        ),
+                        // The uploaded windows stay alive until their launches are read back.
+                        Some(queried),
+                    )
+                }
+            };
+            component_pending.push(pending);
+        }
+
+        let mut query_pending = vec![];
+        let mut indices = query_indices.to_vec();
+        for (leaves, data) in commit_phase_values.into_iter().zip_eq(commit_phase_data) {
+            for index in indices.iter_mut() {
+                *index >>= 1;
+            }
+            let values = self.tcs_prover.compute_openings_at_indices_deferred(&leaves, &indices);
+            let proof =
+                self.tcs_prover.prove_openings_at_indices_deferred(&data, &leaves, &indices);
+            // The leaves and the tree stay alive until their launches are read back.
+            query_pending.push((values, proof, leaves, data));
+        }
+
+        let mut component_polynomials_query_openings_and_proofs = vec![];
+        for (values, proof, _queried) in component_pending {
+            let proof = proof.map_err(BasefoldProverError::TcsCommitError)?;
+            let values = DeviceTensor::from_raw(values).to_host().unwrap();
+            let proof = self.tcs_prover.finish_openings(proof);
+            component_polynomials_query_openings_and_proofs
+                .push(MerkleTreeOpeningAndProof::<GC> { values, proof });
+        }
+        let mut query_phase_openings_and_proofs = vec![];
+        for (values, proof, _leaves, _data) in query_pending {
+            let proof = proof.map_err(BasefoldProverError::TcsCommitError)?;
+            let values = DeviceTensor::from_raw(values).to_host().unwrap();
+            let proof = self.tcs_prover.finish_openings(proof);
+            query_phase_openings_and_proofs.push(MerkleTreeOpeningAndProof { values, proof });
+        }
+        Ok((component_polynomials_query_openings_and_proofs, query_phase_openings_and_proofs))
     }
 
     fn final_poly(&self, final_codeword: Tensor<GC::F, TaskScope>) -> GC::EF {
@@ -464,15 +569,29 @@ where
         sp1_gpu_cudart::vram_reset_peak();
         #[cfg(target_os = "macos")]
         sp1_gpu_cudart::sys::metal_profile_stage("basefold_commit_phase");
+        // Metal arm (docs/metal-port/PLAN.md H3, item O2): a round's leaves and their Merkle
+        // commitment do not depend on the round's message, so they are launched before the
+        // message's value `g(.., 0)` is read back, and that one host wait covers the root's read
+        // too (one wait per round instead of two). The transcript is unchanged: the challenger
+        // still observes the message, then the commitment, then samples the folding parameter.
+        // CUDA, HIP and SYCL keep upstream's order (read back, then commit).
+        let early_commit = sp1_gpu_cudart::sys::BACKEND == "metal";
         for _ in 0..eval_point.dimension() {
             // Compute claims for `g(X_0, X_1, ..., X_{d-1}, 0)` and `g(X_0, X_1, ..., X_{d-1}, 1)`.
             let last_coord = eval_point.remove_last_coordinate();
-            let zero_values = {
+            let zero_evals = {
                 use sp1_gpu_cudart::DeviceMle;
                 let device_mle = DeviceMle::from(current_mle.clone());
-                let evals = device_mle.fixed_at_zero(&eval_point);
-                evals.to_host_vec().unwrap()
+                device_mle.fixed_at_zero(&eval_point)
             };
+            let mut committed = None;
+            if early_commit {
+                committed = Some(
+                    self.commit_phase_leaves(&current_codeword)
+                        .map_err(BasefoldProverError::CommitPhaseError)?,
+                );
+            }
+            let zero_values = zero_evals.to_host_vec().unwrap();
             let zero_val = zero_values[0];
             let one_val = (current_batched_eval_claim - zero_val) / last_coord + zero_val;
             let uni_poly = [zero_val, one_val];
@@ -482,8 +601,14 @@ where
 
             // Perform a single round of the FRI commit phase, returning the commitment, folded
             // codeword, and folding parameter.
+            let committed = match committed {
+                Some(committed) => committed,
+                None => self
+                    .commit_phase_leaves(&current_codeword)
+                    .map_err(BasefoldProverError::CommitPhaseError)?,
+            };
             let (beta, folded_mle, folded_codeword, commitment, leaves, prover_data) = self
-                .commit_phase_round(current_mle, current_codeword, challenger)
+                .commit_phase_round(current_mle, current_codeword, committed, challenger)
                 .map_err(BasefoldProverError::CommitPhaseError)?;
 
             fri_commitments.push(commitment);
@@ -517,6 +642,39 @@ where
         let query_indices: Vec<usize> = (0..fri_config.num_queries)
             .map(|_| challenger.sample_bits(log_len as usize + fri_config.log_blowup()))
             .collect();
+
+        // Metal arm (docs/metal-port/PLAN.md H3, item O2): the query indices are fixed, so the
+        // openings of every round are launched first and read back after them, in one host wait
+        // (the rest find the stream idle) instead of two per round. Same values in the same order.
+        // CUDA, HIP and SYCL keep upstream's round-by-round reads.
+        if sp1_gpu_cudart::sys::BACKEND == "metal" {
+            let (component_polynomials_query_openings_and_proofs, query_phase_openings_and_proofs) =
+                self.query_openings_batched(
+                    &prover_data,
+                    &codewords,
+                    commit_phase_values,
+                    commit_phase_data,
+                    &query_indices,
+                    &scope,
+                )?;
+            let (cur_mib, peak_mib) = sp1_gpu_cudart::vram_snapshot_mib();
+            tracing::debug!(
+                target: "sp1_gpu_vram",
+                phase = "basefold_prove:query",
+                current_mib = cur_mib,
+                peak_mib = peak_mib,
+                "phase peak"
+            );
+            return Ok(BasefoldProof {
+                univariate_messages,
+                fri_commitments,
+                component_polynomials_query_openings_and_proofs,
+                query_phase_openings_and_proofs,
+                final_poly,
+                pow_witness,
+                batch_grinding_witness,
+            });
+        }
 
         // Open the original polynomials at the query indices.
         let mut component_polynomials_query_openings_and_proofs = vec![];

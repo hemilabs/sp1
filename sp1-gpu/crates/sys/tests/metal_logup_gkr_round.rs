@@ -1834,11 +1834,25 @@ fn run_child(name: &str) -> (bool, String) {
     (out.status.success(), text)
 }
 
-/// `logup_gkr_device_rounds()` is 0 by default on Metal (host rounds) and 1 with
-/// `SP1_METAL_GKR_DEVICE_ROUNDS=1` (I2c's opt-in), read once per process: in child processes.
+/// `logup_gkr_device_rounds()` (read once per process; in child processes): by default 1 on the
+/// GPUs where device rounds are validated (`DEVICE_ROUNDS_VERIFIED_CHIPS`, the single-die M5
+/// family; O2) and
+/// 0 (host rounds) elsewhere; `SP1_METAL_GKR_DEVICE_ROUNDS=1` / `=0` override it both ways (I2c's
+/// opt-in, O2's opt-out); an unknown value gives host rounds with a message.
 #[test]
-fn device_rounds_entry_point_is_opt_in() {
-    for (value, want) in [(None, "0"), (Some("0"), "0"), (Some("true"), "0"), (Some("1"), "1")] {
+fn device_rounds_entry_point_default_and_overrides() {
+    let name = sp1_gpu_sys::metal::info::device_name().unwrap_or("");
+    // Spelled out, not taken from `select_logup_gkr_device_rounds`: single-die M5 GPUs default
+    // to device rounds, every other GPU to host rounds.
+    let m5 = name.starts_with("Apple M5") && !name.split_whitespace().any(|w| w == "Ultra");
+    let default = if m5 { "1" } else { "0" }.to_string();
+    for (value, want) in [
+        (None, default.as_str()),
+        (Some("auto"), default.as_str()),
+        (Some("0"), "0"),
+        (Some("true"), "0"),
+        (Some("1"), "1"),
+    ] {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "child_entry_point", "--ignored", "--nocapture", "--test-threads=1"])
             .env("I2B_CHILD", "1");
@@ -1848,16 +1862,21 @@ fn device_rounds_entry_point_is_opt_in() {
         };
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{text}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}{err}");
         assert!(
             text.contains(&format!("I2c logup_gkr_device_rounds = {want}")),
             "{value:?}: {text}"
         );
+        if value == Some("true") {
+            assert!(err.contains("using host rounds"), "{err}");
+        }
     }
+    println!("O2: {name:?} defaults to logup_gkr_device_rounds = {default}");
 }
 
 #[test]
-#[ignore = "child process of device_rounds_entry_point_is_opt_in"]
+#[ignore = "child process of device_rounds_entry_point_default_and_overrides"]
 fn child_entry_point() {
     assert!(is_child());
     // SAFETY: takes nothing.

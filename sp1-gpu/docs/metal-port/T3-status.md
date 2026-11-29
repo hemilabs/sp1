@@ -599,7 +599,7 @@ A test is listed under the first unported kernel it reached. Porting that kernel
 | test:metal_logup_gkr_round | `device_round_without_a_device_challenge_traps` | pass |  | 0.0 | light |
 | test:metal_logup_gkr_round | `device_rounds_are_identical_across_runs` | pass |  | 0.1 | light |
 | test:metal_logup_gkr_round | `device_rounds_circuit_layers_match_host_rounds` | pass |  | 0.7 | light |
-| test:metal_logup_gkr_round | `device_rounds_entry_point_is_opt_in` | pass |  | 0.0 | light |
+| test:metal_logup_gkr_round | `device_rounds_entry_point_default_and_overrides` | pass |  | 0.0 | light |
 | test:metal_logup_gkr_round | `device_rounds_first_layers_match_host_rounds` | pass |  | 0.7 | light |
 | test:metal_logup_gkr_round | `device_rounds_large_layer_matches_host_rounds` | pass |  | 4.4 | light |
 | test:metal_logup_gkr_round | `device_rounds_one_row_variable_transition_matches_host_rounds` | pass |  | 0.2 | light |
