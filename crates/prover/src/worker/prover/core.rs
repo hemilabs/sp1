@@ -370,6 +370,36 @@ pub fn set_unified_memory_record_turns_cap(cap: usize) {
     let _ = UNIFIED_MEMORY_RECORD_TURNS_CAP.set(cap);
 }
 
+/// [`set_unified_memory_core_stage_gate`]'s gate: how many core workers may be in a shard's core
+/// stage (its record, host tracegen and core proof) at once.
+#[cfg(target_os = "macos")]
+static UNIFIED_MEMORY_CORE_STAGE_GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+/// macOS only: at most `stages` core workers (at least 1) are in a shard's core stage at once: from
+/// the start of the task (download, record, dependencies, host tracegen) until its core proof
+/// releases the prover permit. A worker past that point proves the shard's normalize (lift)
+/// proof outside the gate, so with one more worker than `stages` the next shard's host work runs
+/// while the lift holds the GPU, and no more shard records or core traces are alive at once than
+/// with `stages` workers (docs/metal-port/PLAN.md O7, unified memory). The Metal prover sets it
+/// when its core/lift overlap is on; the first call wins. Nothing sets one on other hosts, where
+/// every worker runs its whole task as before.
+#[cfg(target_os = "macos")]
+pub fn set_unified_memory_core_stage_gate(stages: usize) {
+    let _ =
+        UNIFIED_MEMORY_CORE_STAGE_GATE.set(Arc::new(tokio::sync::Semaphore::new(stages.max(1))));
+}
+
+/// A turn of the core-stage gate ([`set_unified_memory_core_stage_gate`]), in arrival order, or
+/// `None` where no gate is set (every host but a Metal prover with the overlap on).
+async fn core_stage_turn() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    #[cfg(target_os = "macos")]
+    if let Some(gate) = UNIFIED_MEMORY_CORE_STAGE_GATE.get() {
+        return Some(gate.clone().acquire_owned().await.expect("core stage gate closed"));
+    }
+    None
+}
+
 /// macOS only: the record gate's default number of turns in this process, as the gate would take
 /// it now when `SP1_WORKER_RECORD_TURNS` is unset.
 #[cfg(target_os = "macos")]
@@ -419,6 +449,10 @@ where
     C: SP1ProverComponents,
 {
     async fn call(&self, input: CoreProvingTask) -> Result<TaskMetadata, TaskError> {
+        // macOS (Metal O7): held until the core proof releases the permit (see
+        // `set_unified_memory_core_stage_gate`); `None` elsewhere.
+        let core_stage = core_stage_turn().await;
+
         // === Phase 1: Tracing ===
         // Keep the record id for reclamation after the proof is uploaded (below).
         let record_artifact = input.record.clone();
@@ -810,6 +844,9 @@ where
         // Release the permit and update the metrics
         let duration = permit.release();
         metrics.increment_permit_time(duration);
+        // The shard's core stage is over: the next shard may start its own while this one's
+        // verification and lift run.
+        drop(core_stage);
 
         let vk_clone = common_input.vk.vk.clone();
         let proof_clone = proof.clone();

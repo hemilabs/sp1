@@ -1392,3 +1392,23 @@ Against the current tip `8cf587e60` (O11 merged; B = `1cd2a607d`), same method a
 | 2^28 (32-48 GB tier) | 17.805 s (17.703-18.268, n = 9) | **16.627 s** (16.360-16.750, n = 12) | -6.62 % | 13,470 -> 3,572 | 16.96 / 16.84 GiB | 20.32 / 20.25 GiB |
 | 16 GiB (24 GB tier) | 22.135 s (22.088-22.227, n = 9) | **19.865 s** (19.828-19.943, n = 15) | -10.26 % | 26,508 -> 6,963 | 12.89 / 12.86 GiB | 15.24 / 15.23 GiB |
 
+
+## O7: core/lift overlap (W6, 2026-11-29)
+
+Interleaved A/B, zkop-mix(3202) compressed `stark_secs` through V8's worker benchmark, one process per run
+under exclusive `gpu-run --huge`, a discarded warm-up process per setting, A and B alternating (ABBAAB...).
+A = `zkminer/metal` `7d2ea5976` (O2 merged), B = `sp1metal/O7` `c662a6ffe` (overlap on in every tier; the
+shipped head turns it on only with the 2^28 settings, so B is the shipped binary at 2^28 and the opt-in
+`SP1_METAL_CORE_OVERLAP=1` elsewhere). Load average 2-15 (other W6 agents); processes whose 3 scored proofs
+spread by more than 5 % are set aside (`notes/O7.md` has every process).
+
+| setting | A median (range) | B median (range) | B vs A | GPU-resident peak A / B | `phys_footprint` max A / B | default |
+|---|---|---|---|---|---|---|
+| 2^28 (32-48 GB tier) | 16.478 s (16.259-16.798, n = 9) | **15.637 s** (15.454-16.065, n = 9) | **-5.10 %** | 16.98 / 16.90 GiB | 20.44 / 20.36 GiB | **on** |
+| 16 GiB (24 GB tier) | 19.982 s (19.916-20.152, n = 6) | 18.570 s (18.331-18.979, n = 9) | -7.07 % | 12.86 / **12.91** GiB | 15.23 / **15.32** GiB | off (owner) |
+| 2^27 on 28 GiB (`SP1_METAL_TIER_SETTINGS=2^27`) | 18.849 s (18.740-22.018, n = 12) | 17.731 s (17.319-18.063, n = 9) | -5.93 % | 13.77 / **14.06** GiB | 16.14 / **16.20** GiB | off (owner) |
+
+The 16 GiB and 2^27 peaks are the allocator's cache after the proof (peak = resident at the proof's
+end), 0.05 / 0.3 GiB more blocks kept with the overlap. Shipped head with its defaults (`218fa3816`),
+one process each: 2^28 15.951 s (overlap on), 16 GiB 19.899 s (off, as A). Worker-path compressed +
+Groth16 at 2^28 with the overlap: verified, Groth16 job 33.69 s (one run).

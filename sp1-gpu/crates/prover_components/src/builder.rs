@@ -14,7 +14,7 @@ use sp1_prover::{
 
 use crate::metal_tier::{
     metal_core_trace_buffer_len, metal_tier_for_env, MetalSizingError, MetalTier, TraceBufferSizes,
-    METAL_TIER_SETTINGS,
+    METAL_TIERS, METAL_TIER_SETTINGS,
 };
 
 /// Default core worker count for the GPU prover (see `cuda_worker_builder_with_machine`).
@@ -242,6 +242,81 @@ pub fn register_metal_pool_cache(tier: &MetalTier) {
     #[cfg(target_os = "macos")]
     if is_metal() {
         sp1_gpu_cudart::sys::metal_set_pool_cache_default(tier.pool_cache_bytes);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = tier;
+}
+
+/// The Metal core/lift overlap switch (docs/metal-port/PLAN.md O7, notes/O7.md).
+pub const METAL_CORE_OVERLAP: &str = "SP1_METAL_CORE_OVERLAP";
+
+/// Whether the Metal core/lift overlap is on, from [`METAL_CORE_OVERLAP`]'s value: `1`/`true`/`on`
+/// turn it on, `0`/`false`/`off` off; unset, empty or anything else gives `default`.
+pub fn metal_core_overlap_setting(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => default,
+    }
+}
+
+/// The Metal core/lift overlap's default for `tier` (O7, notes/O7.md): on with the 32-48 GB
+/// tier's settings (2^28, 4 GiB cache cap), where it measured -5.1 % `stark_secs` with no rise of
+/// the GPU-resident peak or `phys_footprint` (rule P4). Off with the 24 GB tier's settings (2^27,
+/// whether the budget or `SP1_METAL_TIER_SETTINGS=2^27` chose them): there it is faster too
+/// (-7.1 % at the 16 GiB budget, -5.9 % at 2^27 on 28 GiB), but the allocator's cache (half the
+/// budget) ends up holding 0.05 GiB (16 GiB) to 0.3 GiB (28 GiB) more, an owner decision. Off on
+/// the 64 GB+ tier (not measured). `SP1_METAL_CORE_OVERLAP` overrides it either way.
+pub fn metal_core_overlap_default(tier: &MetalTier) -> bool {
+    tier.name == METAL_TIERS[1].name
+}
+
+/// With the Metal core/lift overlap on (O7), the core worker count, one more than the tier's,
+/// or `None` (overlap off, or `SP1_WORKER_NUM_CORE_WORKERS` set: that count stands, without the
+/// gate). The extra worker starts the next shard (download, record, dependencies, host tracegen)
+/// while the previous shard's normalize (lift) proof holds the GPU; sp1-prover's core-stage gate
+/// ([`register_metal_core_overlap`]) keeps the tier's count of shards in their core stage at
+/// once, so no more records or core traces are alive together than without it.
+pub fn metal_core_overlap_workers(
+    tier: &MetalTier,
+    is_set: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let on = metal_core_overlap_setting(
+        std::env::var(METAL_CORE_OVERLAP).ok().as_deref(),
+        metal_core_overlap_default(tier),
+    );
+    core_overlap_workers(tier, on, is_set("SP1_WORKER_NUM_CORE_WORKERS"))
+}
+
+/// [`metal_core_overlap_workers`] for an overlap setting `on` and whether the worker count is
+/// `explicit` (`SP1_WORKER_NUM_CORE_WORKERS` set).
+fn core_overlap_workers(tier: &MetalTier, on: bool, explicit: bool) -> Option<usize> {
+    (on && !explicit).then_some(tier.num_core_workers + 1)
+}
+
+/// On Metal with the core/lift overlap on ([`metal_core_overlap_workers`]), sets sp1-prover's
+/// core-stage gate to the tier's core worker count. Called by
+/// [`try_cuda_worker_builder_with_machine`] (not the hybrid's); does nothing on CUDA, HIP and
+/// SYCL.
+pub fn register_metal_core_overlap(tier: &MetalTier) {
+    #[cfg(target_os = "macos")]
+    if is_metal() {
+        if let Some(workers) = metal_core_overlap_workers(tier, |n| std::env::var_os(n).is_some()) {
+            sp1_prover::worker::set_unified_memory_core_stage_gate(tier.num_core_workers);
+            tracing::info!(
+                target: "sp1_gpu_prover",
+                "Metal core/lift overlap ({METAL_CORE_OVERLAP}): {workers} core workers, {} in \
+                 the core stage at once",
+                tier.num_core_workers
+            );
+        } else {
+            tracing::info!(
+                target: "sp1_gpu_prover",
+                "Metal core/lift overlap ({METAL_CORE_OVERLAP}) off (or the core worker count set): \
+                 the tier's {} core worker(s) unless SP1_WORKER_NUM_CORE_WORKERS says otherwise",
+                tier.num_core_workers
+            );
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = tier;
@@ -575,6 +650,7 @@ pub async fn try_cuda_worker_builder_with_machine(
     if let Some(tier) = &metal {
         register_metal_record_turns(tier);
         register_metal_pool_cache(tier);
+        register_metal_core_overlap(tier);
         // Z0: the settings this server runs with, for the client that chose them.
         let budget = cuda_memory_info().map_or(0, |(_, total)| total as u64);
         tracing::info!(
@@ -953,7 +1029,12 @@ pub async fn try_cuda_worker_builder_with_machine(
             // only where its variable is unset. Upstream's 4 core workers, 8 recursion provers and
             // buffers of 4 and 8 have no backpressure on one unified memory pool.
             if let Some(tier) = metal {
-                apply_metal_worker_config(config, &tier, |name| std::env::var_os(name).is_some());
+                let is_set = |name: &str| std::env::var_os(name).is_some();
+                apply_metal_worker_config(config, &tier, is_set);
+                // O7: one more core worker than the tier's, behind the core-stage gate.
+                if let Some(workers) = metal_core_overlap_workers(&tier, is_set) {
+                    config.prover_config.core_prover_config.num_core_workers = workers;
+                }
             }
         })
         .with_core_air_prover(core_prover, prover_permits.clone())
@@ -1016,5 +1097,37 @@ mod tests {
         assert_eq!(n("1"), Some(1));
         assert_eq!(n(" 2 "), Some(2));
         assert_eq!(n("4"), Some(4));
+    }
+
+    #[test]
+    fn the_metal_core_overlap_setting_reads_on_and_off() {
+        for default in [false, true] {
+            let s = |v: Option<&str>| metal_core_overlap_setting(v, default);
+            assert_eq!(s(None), default);
+            assert_eq!(s(Some("")), default);
+            assert_eq!(s(Some("2")), default);
+            assert!(s(Some("1")) && s(Some("true")) && s(Some(" ON ")));
+            assert!(!s(Some("0")) && !s(Some("false")) && !s(Some("Off")));
+        }
+    }
+
+    #[test]
+    fn the_metal_core_overlap_is_on_by_default_only_with_the_2p28_settings() {
+        // O7 (notes/O7.md): measured within the memory figures only there (rule P4).
+        let [small, mid, high] = crate::metal_tier::METAL_TIERS;
+        assert_eq!(mid.element_threshold, 1 << 28);
+        assert!(metal_core_overlap_default(&mid));
+        assert!(!metal_core_overlap_default(&small));
+        assert!(!metal_core_overlap_default(&high));
+    }
+
+    #[test]
+    fn the_metal_core_overlap_adds_one_worker_behind_the_gate() {
+        for tier in crate::metal_tier::METAL_TIERS {
+            assert_eq!(core_overlap_workers(&tier, true, false), Some(tier.num_core_workers + 1));
+            // Off, or an explicit SP1_WORKER_NUM_CORE_WORKERS: the tier's (or the user's) count.
+            assert_eq!(core_overlap_workers(&tier, false, false), None);
+            assert_eq!(core_overlap_workers(&tier, true, true), None);
+        }
     }
 }

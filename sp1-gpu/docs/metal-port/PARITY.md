@@ -611,6 +611,12 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 | FRI query openings | read back per round (2 waits per round) | every round launched, then all read (1 wait); same bytes | none (Metal arm) |
 | `CudaTcsProver` deferred calls (`commit_tensors_deferred`/`finish_commit`, `prove_openings_at_*_deferred`/`finish_openings`, `compute_openings_at_indices_deferred`) | n/a (new trait methods) | used by the Metal arms above; the immediate calls are deferred + finish on every backend (same launches and copies, same order) | none; ungated behaviour-identical refactor (owner decision, `notes/O2.md`) |
 
+### O7 (`notes/O7.md`, W6; core/lift overlap)
+
+| Feature | CUDA / HIP / SYCL | Metal (O7) | Parity item |
+|---|---|---|---|
+| Core workers vs core shards in flight | 4 (8 with own stream and RAM) workers, each runs its whole task (record, core proof, lift) | `SP1_METAL_CORE_OVERLAP` on: the tier's workers + 1, behind sp1-prover's macOS-only core-stage gate (`set_unified_memory_core_stage_gate`, the tier's count: at most 1 shard from task start to the core proof's permit release); default on with the 32-48 GB (2^28) settings only, off with the 24 GB (2^27) and 64 GB+ settings (owner decision, P4); an explicit `SP1_WORKER_NUM_CORE_WORKERS` keeps its count without the gate. Supersedes the Metal column of the §1 row "Core workers" (1) for the 2^28 settings | PAR8 (CUDA's counts) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
