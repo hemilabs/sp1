@@ -119,6 +119,8 @@ pub struct MetalGroth16EntryPoints {
     pub release_tables: extern "C" fn(),
     /// The Metal allocator's peak GPU-resident bytes since process start (G-MEM).
     pub peak_gpu_resident_bytes: fn() -> u64,
+    /// Builds the MSM and computeH pipelines ahead of their first call (W6 G16).
+    pub prepare_pipelines: fn() -> Result<(), String>,
 }
 
 /// [`MetalGroth16EntryPoints`] of this build, which [`groth16_entry_points`] and
@@ -135,6 +137,10 @@ pub fn metal_groth16_entry_points() -> Option<MetalGroth16EntryPoints> {
         r1cs_destroy: metal::r1cs::sp1_r1cs_solver_destroy as *const () as usize,
         release_tables: metal::groth16_h::sp1_groth16_release,
         peak_gpu_resident_bytes: || metal::alloc::stats().peak_resident_bytes,
+        prepare_pipelines: || {
+            metal::msm::prepare_pipelines()?;
+            metal::groth16_h::prepare_pipelines()
+        },
     })
 }
 

@@ -318,6 +318,11 @@ pub fn kernel_descs() -> [&'static KernelDesc; 4] {
     [&POWERS, &NTT, &MUL_POWERS, &QUOTIENT]
 }
 
+/// Builds computeH's pipelines ahead of its first call (W6 G16; see `msm::prepare_pipelines`).
+pub fn prepare_pipelines() -> Result<(), String> {
+    kernels().map(|_| ())
+}
+
 struct Kernel {
     desc: &'static KernelDesc,
     pipeline: Arc<Pipeline>,

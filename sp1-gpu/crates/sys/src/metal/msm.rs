@@ -462,6 +462,17 @@ fn kernels() -> Result<&'static Kernels, CudaRustError> {
     .map_err(|e| fail(format!("pipelines: {e}")))
 }
 
+/// Builds the MSM's pipelines and stream ahead of the first MSM (W6 G16): the Groth16 helper does
+/// this on another thread while gnark reads the circuit and solves, so that the first MSM does not
+/// wait for them (from the OS shader cache when warm, compiled otherwise). An MSM that starts
+/// meanwhile waits for the same pipelines (`OnceLock`).
+pub fn prepare_pipelines() -> Result<(), String> {
+    kernels().and_then(|_| msm_stream()).map(|_| ()).map_err(|e| {
+        // SAFETY: the MSM's errors come from `status::error` (`fail`) or are its sentinels.
+        unsafe { super::status::message(e) }.unwrap_or("a Metal error").to_owned()
+    })
+}
+
 /// `block` threads, or the pipeline's limit rounded down to a multiple of 32 when lower.
 fn block_for(p: &Pipeline, block: u32) -> u32 {
     let max = p.max_total_threads_per_threadgroup;
@@ -765,15 +776,24 @@ impl HostInput {
             return Ok(Self { gpu: r.region.gpu + r.offset, registered: None, _copy: None });
         }
         // SAFETY: the caller's contract (the memory outlives the registration).
-        if nocopy && matches!(unsafe { alloc::register_host(addr, bytes) }, Ok(true)) {
-            if let Some(r) = addr::resolve_host(addr) {
-                return Ok(Self {
-                    gpu: r.region.gpu + r.offset,
-                    registered: Some(addr),
-                    _copy: None,
-                });
+        match nocopy.then(|| unsafe { alloc::register_host(addr, bytes) }) {
+            Some(Ok(true)) => {
+                if let Some(r) = addr::resolve_host(addr) {
+                    return Ok(Self {
+                        gpu: r.region.gpu + r.offset,
+                        registered: Some(addr),
+                        _copy: None,
+                    });
+                }
+                let _ = alloc::unregister_host(addr);
             }
-            let _ = alloc::unregister_host(addr);
+            // Metal refused the pages: the registration succeeded without a buffer, and is
+            // dropped here, before the copy below (W6 G16; it was kept, so that later calls with
+            // these pages could not register them).
+            Some(Ok(false)) => {
+                let _ = alloc::unregister_host(addr);
+            }
+            Some(Err(_)) | None => {}
         }
         let buf = DevBuf::new(bytes, key, what)?;
         // SAFETY: the buffer is shared memory of at least `bytes` bytes that no GPU work uses
@@ -876,6 +896,13 @@ pub unsafe fn msm_host(
         unsafe { HostInput::new(points, n as u64 * curve.affine_bytes(), key, nocopy, "points")? };
     let scs = unsafe { HostInput::new(scalars, n as u64 * 32, key, nocopy, "scalars")? };
     let r = msm_device(curve, pts.gpu, scs.gpu, n32, o);
+    if r.is_err() {
+        // A failed MSM can leave work on the stream that reads the inputs: it drains before the
+        // inputs are unregistered (W6 G16; on success msm_windows has synchronized).
+        if let Ok((stream, _)) = msm_stream() {
+            let _ = stream.synchronize();
+        }
+    }
     drop(scs);
     drop(pts);
     r

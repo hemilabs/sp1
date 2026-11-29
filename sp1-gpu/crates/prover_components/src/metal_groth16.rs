@@ -164,6 +164,9 @@ pub fn register_helper_setup() {
             sp1_recursion_gnark_ffi::metal_helper::set_gpu_peak_resident(
                 entry.peak_gpu_resident_bytes,
             );
+            // W6 G16: the MSM and computeH pipelines, built on the helper's setup thread while
+            // gnark reads the circuit and solves.
+            sp1_recursion_gnark_ffi::metal_helper::set_gpu_prewarm(entry.prepare_pipelines);
         }
     }
 }
