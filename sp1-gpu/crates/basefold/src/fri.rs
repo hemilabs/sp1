@@ -396,8 +396,9 @@ where
         commit_phase_data: Vec<MerkleTreeProverData<GC::Digest>>,
         query_indices: &[usize],
         mles: &JaggedTraceMle<GC::F, TaskScope>,
-        scope: &TaskScope,
     ) -> Result<QueryOpenings<GC>, BasefoldProverError<SingleLayerMerkleTreeProverError>> {
+        // The task of the traces (the opening's `scope`).
+        let scope = mles.dense().dense.backend();
         let mut component_pending = vec![];
         for (data, codeword) in prover_data.iter().zip(codewords.iter()) {
             let pending = match codeword {
@@ -722,7 +723,6 @@ where
                     commit_phase_data,
                     &query_indices,
                     mles,
-                    &scope,
                 )?;
             let (cur_mib, peak_mib) = sp1_gpu_cudart::vram_snapshot_mib();
             tracing::debug!(
@@ -1398,6 +1398,7 @@ mod tests {
     fn window_openings_match_encoding() {
         use rand::{Rng, SeedableRng};
         if sp1_gpu_cudart::sys::basefold::fri_window_kernels().is_none() {
+            // Metal arm (docs/metal-port/PLAN.md H3, item O6): only a non-Metal build may skip.
             assert_ne!(sp1_gpu_cudart::sys::BACKEND, "metal", "the Metal build has the kernels");
             return;
         }
