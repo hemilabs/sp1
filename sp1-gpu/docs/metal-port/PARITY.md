@@ -56,7 +56,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Feature | CUDA | Metal | Parity item |
 |---|---|---|---|
 | NVTX ranges (`nvtx_range_start/end`) | NVTX ranges when built with NVTX | no-op (as SYCL) | profiling item in W6 (`os_signpost`), optional |
-| `sp1_profile_flush` / `SP1_GPU_KERNEL_PROFILE` | writes the GPU kernel profile | hook, empty until H1c records dispatch timestamps | H1c |
+| `sp1_profile_flush` / `SP1_GPU_KERNEL_PROFILE` | writes the GPU kernel profile | writes the `SP1_METAL_PROFILE` report, then the O1 kernel profile (`<file>.<n>`) and `SP1_METAL_TIMELINE` events | O1 (closed; see the `SP1_GPU_KERNEL_PROFILE` row) |
 | `cuda_sm_count` | multiprocessor count | GPU core count (32 on M5 Max); grids are `2 × sm_count` | none (semantic equivalent); W6 may tune multipliers |
 | `sp1_video_memory_budget` | 0 on CUDA (DXGI only on HIP Windows) | 0 | none |
 | `zerocheck_coop_smem_cap` | 96 KB | 32 KB (cooperative zerocheck auto-disabled) | PAR4 (H3 policy) |
@@ -208,7 +208,8 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Launch with an empty grid | `cudaErrorInvalidConfiguration` | success, nothing encoded (SYCL's rule) | none |
 | Launch-configuration errors | `cudaErrorInvalidConfiguration` / `cudaErrorInvalidValue`, not sticky | error naming the kernel and the limit (block > PSO max, non-multiple for `simd32`, threadgroup memory > 32 KiB, grid > 2^32 per dimension), not sticky | none |
 | Unported kernel | n/a | `cuda_launch_kernel` panics with the kernel name; inside `extern "C"` this aborts the process | closed per kernel by K/X/I items (PAR13) |
-| `SP1_GPU_KERNEL_PROFILE` | per-kernel GPU timing written by `sp1_profile_flush` | not implemented; `sp1_profile_flush` writes the `SP1_METAL_PROFILE` counters | O-item (profiling) |
+| `SP1_GPU_KERNEL_PROFILE` | per-kernel GPU timing written by `sp1_profile_flush` | O1: per-kernel GPU timestamps via one compute encoder per dispatch (stage-boundary sampling); blits/fills not timed; extra `threads` column; `<file>.<n>` per flush plus `<file>` at exit; at most 2048 timed dispatches per command buffer (Metal's 32 KiB sample buffer), the rest and any command buffer Metal gives no sample buffer counted in the report's "without valid samples" line; no `SP1_GPU_PROFILE_WINDOW_MS` / idle-gap lines (the `SP1_METAL_TIMELINE` timeline replaces them) | O1 (deviation recorded; PAR13) |
+| `SP1_METAL_TIMELINE` / `SP1_METAL_PROFILE` per-shard stage | none (nsys) | O1: Metal-only CPU/GPU timeline file (command buffers, host waits incl. the uncounted back-pressure/destroy/settle waits, stages, shard/proof marks, buffer events, dispatches); each shard proof's threads carry its own stage and task id (E-W2-4), also in the `SP1_METAL_PROFILE` per-stage table | none (Metal-only tooling) |
 | Pageable H2D > 4 MiB on a busy stream | `cudaMemcpyAsync` returns after the source is read (driver staging, no full stream wait) | synchronizes the stream, then CPU copy (counted host wait) | O-item (staging ring) |
 | Pageable D2H | returns once the data landed | synchronize the stream, then CPU copy (counted readback) | none (same contract) |
 | Staging buffers | driver-internal | `newBufferWithBytes` per upload ≤ 4 MiB, outside the allocator budget and the GPU-resident counters, released when its command buffer completes; the command buffer is committed once 64 MiB are staged into it | none (transient, bounded per command buffer) |
