@@ -31,7 +31,9 @@ fn setup() -> MutexGuard<'static, ()> {
     std::env::set_var(alloc::ARENA_CHUNK_ENV, "256MiB");
     let guard = common::setup();
     assert_eq!(residency::mode(), Mode::Set);
-    assert!(alloc::arena_enabled(), "auto turns the arena on in set mode");
+    // The prover's builder turns the arena on (`register_metal_pool_cache`); off before that.
+    alloc::set_arena_default(true);
+    assert!(alloc::arena_enabled(), "auto with the default on uses the arena in set mode");
     assert_eq!(alloc::arena_chunk_bytes(), 256 * MIB);
     alloc::release_cached();
     guard
@@ -118,6 +120,28 @@ fn without_the_chunk_in_the_set_the_probe_is_silently_wrong() {
         alloc::free_device(r.gpu, None).unwrap();
     }
     alloc::release_cached();
+}
+
+/// `SP1_METAL_POOL_ARENA` unset: the process's default decides (the prover's builder turns it
+/// on; the Groth16 helper never does), and switching it leaves handed-out blocks as they are.
+#[test]
+fn the_process_default_decides_and_switching_is_safe() {
+    let _g = setup();
+    let a = block(WORDS_64M);
+    assert!(a.buffer_offset == 0 && alloc::stats().arena_live_bytes == 64 * MIB);
+    alloc::set_arena_default(false);
+    assert!(!alloc::arena_enabled());
+    let b = block(WORDS_64M);
+    assert_eq!(alloc::stats().arena_live_bytes, 64 * MIB, "b is a block of its own");
+    assert_ne!(b.buffer.gpu_address(), a.buffer.gpu_address());
+    // a goes back to its chunk, b to the cache, whatever the switch says now.
+    alloc::free_device(a.gpu, None).unwrap();
+    assert_eq!(alloc::stats().arena_live_bytes, 0);
+    alloc::free_device(b.gpu, None).unwrap();
+    alloc::set_arena_default(true);
+    assert!(alloc::arena_enabled());
+    alloc::release_cached();
+    assert_eq!(alloc::stats().arena_chunks, 0);
 }
 
 #[test]

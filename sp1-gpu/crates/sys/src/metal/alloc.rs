@@ -28,7 +28,8 @@
 //! classes) overflowed the 4 GiB cache cap, and cached blocks of one size could not serve the
 //! next stage's other sizes, so every core shard released and re-created ~13 GiB of buffers and
 //! the commits idled the GPU for ~2.5 s per proof. So blocks of at least [`ARENA_MIN_BYTES`]
-//! ([`arena_enabled`], `SP1_METAL_POOL_ARENA`) are carved out of a few large shared buffers, the
+//! ([`arena_enabled`], `SP1_METAL_POOL_ARENA`; on in the shard prover's process,
+//! [`set_arena_default`]) are carved out of a few large shared buffers, the
 //! chunks (at least [`ARENA_CHUNK_BYTES`] each, or the block's own size when it is larger), best
 //! fit, with freed ranges merged with their free neighbours. A block is a region of its chunk at
 //! an offset (`Region::buffer_offset`): kernels reach it by GPU address, copies and fills by
@@ -79,7 +80,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::{c_int, c_void, CStr},
     fmt,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock},
+    sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard, OnceLock, RwLock},
     time::Instant,
 };
 
@@ -913,9 +914,23 @@ fn merge_streams(into: &mut Vec<StreamKey>, more: Vec<StreamKey>) {
     }
 }
 
-/// R1: the arena's switch: `auto` (the default) uses it in residency-set mode (the verified
-/// chips) and not in heap mode; `1`/`on`/`true` and `0`/`off`/`false` force it.
+/// R1: the arena's switch: `auto` (the default) uses it when the process asked for it
+/// ([`set_arena_default`]: the shard prover's worker builder does, the Groth16 helper does not)
+/// and the residency set is in use (the verified chips), not in heap mode; `1`/`on`/`true` and
+/// `0`/`off`/`false` force it.
 pub const ARENA_ENV: &str = "SP1_METAL_POOL_ARENA";
+
+/// [`set_arena_default`]'s value.
+static ARENA_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+/// R1: turns the arena on (or off) for the rest of the process when [`ARENA_ENV`] is unset or
+/// `auto`. The shard prover's worker builder (sp1-gpu-prover `register_metal_pool_cache`) turns
+/// it on before its provers allocate; a process that never calls it (the Groth16 helper, whose
+/// one proof per process measured a higher peak with the arena: R1 note) keeps the per-block
+/// cache. Blocks already handed out keep their kind, so switching is safe at any time.
+pub fn set_arena_default(on: bool) {
+    ARENA_DEFAULT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// R1: the size of an arena chunk in bytes (same suffixes as the budget), default
 /// [`ARENA_CHUNK_BYTES`]. A block larger than it gets a chunk of its own size.
@@ -930,14 +945,19 @@ pub const ARENA_MIN_BYTES: u64 = 64 << 20;
 /// peak by ~1 GiB, measured).
 pub const ARENA_CHUNK_BYTES: u64 = 512 << 20;
 
-/// R1: whether blocks of at least [`ARENA_MIN_BYTES`] come from the arena ([`ARENA_ENV`]; read
-/// once).
+/// R1: whether blocks of at least [`ARENA_MIN_BYTES`] come from the arena ([`ARENA_ENV`], read
+/// once, else [`set_arena_default`] in residency-set mode).
 pub fn arena_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var(ARENA_ENV).ok().as_deref().map(str::trim) {
-        Some("1") | Some("on") | Some("true") => true,
-        Some("0") | Some("off") | Some("false") => false,
-        _ => super::residency::mode() == super::residency::Mode::Set,
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    let forced =
+        *FORCED.get_or_init(|| match std::env::var(ARENA_ENV).ok().as_deref().map(str::trim) {
+            Some("1") | Some("on") | Some("true") => Some(true),
+            Some("0") | Some("off") | Some("false") => Some(false),
+            _ => None,
+        });
+    forced.unwrap_or_else(|| {
+        ARENA_DEFAULT.load(std::sync::atomic::Ordering::SeqCst)
+            && super::residency::mode() == super::residency::Mode::Set
     })
 }
 

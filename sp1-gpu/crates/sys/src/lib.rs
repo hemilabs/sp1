@@ -401,6 +401,20 @@ pub fn metal_pool_cache_cap() -> Option<u64> {
     None
 }
 
+/// R1: turns the Metal allocator's arena on (or off) for this process unless
+/// `SP1_METAL_POOL_ARENA` decides (`metal::alloc::set_arena_default`); nothing on macOS builds of
+/// the other backends. The shard prover's worker builder calls it with `true`.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_set_pool_arena_default(on: bool) {
+    metal::alloc::set_arena_default(on);
+}
+
+/// See the Metal build's function: nothing to set here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_set_pool_arena_default(on: bool) {
+    let _ = on;
+}
+
 /// R1: releases the Metal allocator's empty arena chunks (`metal::alloc::trim_pool`) and returns
 /// one line of the allocator's and the residency set's counters since process start (fresh and
 /// reused blocks, arena chunks, over-cap releases, residency commits and their time), or `None` on
