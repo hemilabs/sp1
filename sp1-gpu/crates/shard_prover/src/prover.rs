@@ -1,4 +1,4 @@
-use crate::prep_cache::{prep_cache_keeps_codeword, PrepCache, PrepEntry};
+use crate::prep_cache::{prep_cache_commit_only, prep_cache_keeps_codeword, PrepCache, PrepEntry};
 use crate::{MainTraceData, ShardData};
 use slop_algebra::AbstractField;
 use slop_alloc::{Buffer, HasBackend};
@@ -350,7 +350,9 @@ where
         let record = Arc::new(record);
 
         // Generate trace. If the program's preprocessed traces and commitment are cached, the
-        // traces are copied on the device instead of being generated and committed again.
+        // traces are copied on the device instead of being generated and committed again. A
+        // commitment-only entry (O11) has no traces: they are generated as for an uncached shard,
+        // and only the commitment is reused (below).
         #[cfg(target_os = "macos")]
         let o1_shard =
             crate::metal_phases::mark_shard("setup_and_prove", std::any::type_name::<PC::Air>());
@@ -362,7 +364,7 @@ where
         let tracegen = full_tracegen_permit(
             self.machine(),
             program,
-            cached.as_ref().map(|entry| &entry.traces),
+            cached.as_ref().and_then(|entry| entry.traces.as_ref()),
             record,
             &buffer,
             self.inner.max_trace_size,
@@ -598,7 +600,9 @@ where
             (data.shared.clone(), data.trace_buffer_pool.clone())
         };
         let traces = pool.pop().await.expect("trace buffer of a set-up shard");
-        let traces_bytes = preprocessed_copy_bytes(&traces) as u64;
+        // A commitment-only entry (O11) copies no traces.
+        let commit_only = prep_cache_commit_only();
+        let traces_bytes = if commit_only { 0 } else { preprocessed_copy_bytes(&traces) as u64 };
         // A shard of the same program that missed the cache at the same time may have cached it
         // already: then nothing is copied (the device copies would only be dropped again).
         if traces.dense().preprocessed_offset == 0
@@ -609,12 +613,16 @@ where
         }
         // Ordered on the prover's stream after the setup; the shard's proof leaves the
         // preprocessed part of its traces as they were set up.
-        let traces = copy_preprocessed_traces(&traces, &self.inner.backend);
+        let traces = (!commit_only).then(|| copy_preprocessed_traces(&traces, &self.inner.backend));
         // The codeword is most of the data (the traces at the FRI blowup, ~2.7x the cached traces
         // of a normalize program) and cheap to encode again when basefold opens it, unlike its
         // Merkle tree; `SP1_GPU_PREP_CACHE_CODEWORD=1` keeps it.
-        let shared =
-            if prep_cache_keeps_codeword() { shared } else { Arc::new(shared.without_codeword()) };
+        // A commitment-only entry never keeps the codeword (its point is to hold next to nothing).
+        let shared = if prep_cache_keeps_codeword() && !commit_only {
+            shared
+        } else {
+            Arc::new(shared.without_codeword())
+        };
         let entry =
             PrepEntry::new(program, initial_global_cumulative_sum, vk.clone(), shared, traces);
         tracing::debug!(bytes = entry.bytes(), "caching preprocessed data");
