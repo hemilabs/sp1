@@ -44,6 +44,15 @@ pub fn groth16_gpu_hooks_registered() -> bool {
     GROTH16_GPU_HOOKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Registers the host's wait for a GPU setup it runs on another thread while gnark reads the
+/// circuit (`wait`: a C function pointer, `extern "C" fn()`, that returns once
+/// [`set_groth16_gpu_hooks`] has registered the hooks or will not; 0 unregisters it). The Metal
+/// Groth16 helper's prover waits on it before it decides whether it proves on the GPU; elsewhere
+/// it is not used.
+pub fn set_groth16_gpu_setup_wait(wait: usize) {
+    unsafe { SetGroth16GpuSetupWait(wait as _) }
+}
+
 /// Registers the host's GPU R1CS solver for the Groth16 prover above (sp1-gpu's
 /// `sp1_r1cs_solver_create`, `_solve` and `_destroy`, as C function pointers), which then solves
 /// the circuit on the GPU where [`set_groth16_r1cs_prep_dir`] names its data. Zeros unregister it.

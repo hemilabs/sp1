@@ -591,6 +591,15 @@ Closes: §1 "GPU Groth16 (`groth16_gpu`)" (W1 row) for the 32-48 GB and 64 GB+ t
 
 No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BASELINES-SP1.md` § "Groth16".
 
+### G16 (`notes/G16.md`, W6; Groth16 latency)
+
+| Feature | CUDA / HIP | Metal (G16) | Parity item |
+|---|---|---|---|
+| Groth16 helper: proving-key read order | CUDA's `groth16_gpu_helper` loads its GPU-format key while the wrap runs (prestart); HIP/SYCL in-process gnark reads it before the solve | Metal GPU helper reads the R1CS, solves, drops the R1CS, then reads the key beside computeH (domain read ahead from the key's header) with a parallel reader; `SP1_METAL_GROTH16_KEY_AFTER_SOLVE=0`, `SP1_METAL_GROTH16_PARALLEL_KEY_READ=0` revert. Proof bytes unchanged (fixed randomness 168/168) | none (Metal only; darwin helper path) |
+| Groth16 helper: GPU setup | n/a (CUDA helper is a separate binary) | arming the Metal hooks and building the MSM/computeH pipelines run on a thread beside the R1CS read; gnark waits on `SetGroth16GpuSetupWait` before it decides; `SP1_METAL_GROTH16_SETUP_BESIDE_READ=0` reverts | none |
+| Groth16 helper prestart | CUDA prestarts `groth16_gpu_helper` (`prestart.rs`) | not ported for the Metal helper (would hold the R1CS, +4.4 GiB, during the shrink+wrap STARK; owner decision, opt-in only by P4) | W6 lead (owner decision in `notes/G16.md`) |
+| Closes §2 "Added at the W5 gate": MSM host-input registration when Metal refuses the pages; MSM error path | n/a | unbacked registration removed before the copy (test `refused_registrations_fall_back_to_copies_and_are_not_kept`); a failed MSM drains its stream before unregistering its inputs | closed by G16 |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

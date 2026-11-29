@@ -443,6 +443,13 @@ type groth16Circuit struct {
 	r1cs    *cs.R1CS
 	// loadR1cs parses the R1CS (when r1cs is nil).
 	loadR1cs func() (*cs.R1CS, error)
+	// readPk, where set, reads the proving key, which proveGroth16Gpu is then given as nil and
+	// reads after the solve, beside computeH on domain (the key's, read ahead); and with
+	// dropR1csAfterSolve it drops r1cs once solved (loadR1cs reads it again if needed). Only the
+	// Metal GPU helper sets them (prove_groth16_isolated_gpu.go, darwin; W6 G16).
+	readPk             func() (*groth16_bn254.ProvingKey, error)
+	domain             *fft.Domain
+	dropR1csAfterSolve bool
 }
 
 // fullR1cs is the parsed R1CS, parsed now if it was not, and checked against the metadata.
@@ -470,8 +477,16 @@ func (c *groth16Circuit) fullR1cs() (*cs.R1CS, error) {
 	return r1cs, nil
 }
 
+// sameDomain: whether computeH on a gives what it gives on b (the constants gpuComputeH uses).
+func sameDomain(a, b *fft.Domain) bool {
+	return a.Cardinality == b.Cardinality && a.Generator.Equal(&b.Generator) &&
+		a.GeneratorInv.Equal(&b.GeneratorInv) && a.CardinalityInv.Equal(&b.CardinalityInv) &&
+		a.FrMultiplicativeGen.Equal(&b.FrMultiplicativeGen) &&
+		a.FrMultiplicativeGenInv.Equal(&b.FrMultiplicativeGenInv)
+}
+
 // proveGroth16Gpu is gnark's groth16_bn254.Prove with the GPU doing computeH and the MSMs, for
-// the circuit in dataDir.
+// the circuit in dataDir. pk is nil where circuit.readPk reads it (after the solve).
 func proveGroth16Gpu(circuit *groth16Circuit, pk *groth16_bn254.ProvingKey, fullWitness witness.Witness, opts ...backend.ProverOption) (*groth16_bn254.Proof, error) {
 	dataDir, meta := circuit.dataDir, circuit.meta
 	opt, err := backend.NewProverConfig(opts...)
@@ -483,6 +498,13 @@ func proveGroth16Gpu(circuit *groth16Circuit, pk *groth16_bn254.ProvingKey, full
 	}
 
 	commitmentInfo := meta.commitments
+	if pk == nil && len(commitmentInfo) > 0 {
+		// The BSB22 hint below commits with the key's commitment keys during the solve.
+		if pk, err = circuit.readPk(); err != nil {
+			return nil, err
+		}
+	}
+	readKey := pk == nil
 
 	proof := &groth16_bn254.Proof{Commitments: make([]curve.G1Affine, len(commitmentInfo))}
 
@@ -541,76 +563,106 @@ func proveGroth16Gpu(circuit *groth16Circuit, pk *groth16_bn254.ProvingKey, full
 		solution = _solution.(*cs.R1CSSolution)
 	}
 	fmt.Printf("Solving the constraint system took %s\n", time.Since(start))
+	if circuit.dropR1csAfterSolve {
+		circuit.r1cs = nil
+		// The R1CS and the solver's garbage go before the key comes in beside computeH's GPU
+		// buffers (the helper's GOMEMLIMIT would otherwise let the heap sit at its limit then).
+		if beforeGpuMsms != nil {
+			beforeGpuMsms()
+		}
+	}
 
 	wireValues := []fr.Element(solution.W)
 
 	start = time.Now()
-	poks := make([]curve.G1Affine, len(pk.CommitmentKeys))
+	// The key: given, or read now beside computeH (readKey), on the domain read ahead.
+	domain := circuit.domain
+	keyRead := make(chan error, 1)
+	if readKey {
+		go func() {
+			var err error
+			pk, err = circuit.readPk()
+			keyRead <- err
+		}()
+	} else {
+		domain = &pk.Domain
+	}
 
-	for i := range pk.CommitmentKeys {
-		var err error
-		if poks[i], err = pk.CommitmentKeys[i].ProveKnowledge(privateCommittedValues[i]); err != nil {
+	// What needs the key before the MSMs: the commitments' proof of knowledge and the wire values
+	// filtered for the MSMs, which run on the CPU while the GPU computes H (given the key) or
+	// once the key is read.
+	var wireValuesA, wireValuesB []fr.Element
+	chWireValuesA, chWireValuesB := make(chan struct{}, 1), make(chan struct{}, 1)
+	var kWireValues []fr.Element
+	chKWireValues := make(chan struct{}, 1)
+	withKey := func() error {
+		poks := make([]curve.G1Affine, len(pk.CommitmentKeys))
+
+		for i := range pk.CommitmentKeys {
+			var err error
+			if poks[i], err = pk.CommitmentKeys[i].ProveKnowledge(privateCommittedValues[i]); err != nil {
+				return err
+			}
+		}
+		// compute challenge for folding the PoKs from the commitments
+		commitmentsSerialized := make([]byte, fr.Bytes*len(commitmentInfo))
+		for i := range commitmentInfo {
+			copy(commitmentsSerialized[fr.Bytes*i:], wireValues[commitmentInfo[i].CommitmentIndex].Marshal())
+		}
+		challenge, err := fr.Hash(commitmentsSerialized, []byte("G16-BSB22"), 1)
+		if err != nil {
+			return err
+		}
+		if _, err = proof.CommitmentPok.Fold(poks, challenge[0], ecc.MultiExpConfig{NbTasks: 1}); err != nil {
+			return err
+		}
+
+		// We need to copy and filter the wireValues for each multi exp, as pk.G1.A, pk.G1.B and
+		// pk.G2.B may have (a significant) number of points at infinity.
+		go func() {
+			wireValuesA = make([]fr.Element, len(wireValues)-int(pk.NbInfinityA))
+			for i, j := 0, 0; j < len(wireValuesA); i++ {
+				if pk.InfinityA[i] {
+					continue
+				}
+				wireValuesA[j] = wireValues[i]
+				j++
+			}
+			close(chWireValuesA)
+		}()
+		go func() {
+			wireValuesB = make([]fr.Element, len(wireValues)-int(pk.NbInfinityB))
+			for i, j := 0, 0; j < len(wireValuesB); i++ {
+				if pk.InfinityB[i] {
+					continue
+				}
+				wireValuesB[j] = wireValues[i]
+				j++
+			}
+			close(chWireValuesB)
+		}()
+		go func() {
+			toRemove := commitmentInfo.GetPrivateCommitted()
+			toRemove = append(toRemove, commitmentInfo.CommitmentIndexes())
+			kWireValues = filterSorted(wireValues[meta.nbPublic:], meta.nbPublic, concatAll(toRemove...))
+			close(chKWireValues)
+		}()
+		return nil
+	}
+	if !readKey {
+		if err := withKey(); err != nil {
 			return nil, err
 		}
 	}
-	// compute challenge for folding the PoKs from the commitments
-	commitmentsSerialized := make([]byte, fr.Bytes*len(commitmentInfo))
-	for i := range commitmentInfo {
-		copy(commitmentsSerialized[fr.Bytes*i:], wireValues[commitmentInfo[i].CommitmentIndex].Marshal())
-	}
-	challenge, err := fr.Hash(commitmentsSerialized, []byte("G16-BSB22"), 1)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = proof.CommitmentPok.Fold(poks, challenge[0], ecc.MultiExpConfig{NbTasks: 1}); err != nil {
-		return nil, err
-	}
-
-	// We need to copy and filter the wireValues for each multi exp, as pk.G1.A, pk.G1.B and
-	// pk.G2.B may have (a significant) number of points at infinity. This runs on the CPU while
-	// the GPU computes H.
-	var wireValuesA, wireValuesB []fr.Element
-	chWireValuesA, chWireValuesB := make(chan struct{}, 1), make(chan struct{}, 1)
-
-	go func() {
-		wireValuesA = make([]fr.Element, len(wireValues)-int(pk.NbInfinityA))
-		for i, j := 0, 0; j < len(wireValuesA); i++ {
-			if pk.InfinityA[i] {
-				continue
-			}
-			wireValuesA[j] = wireValues[i]
-			j++
-		}
-		close(chWireValuesA)
-	}()
-	go func() {
-		wireValuesB = make([]fr.Element, len(wireValues)-int(pk.NbInfinityB))
-		for i, j := 0, 0; j < len(wireValuesB); i++ {
-			if pk.InfinityB[i] {
-				continue
-			}
-			wireValuesB[j] = wireValues[i]
-			j++
-		}
-		close(chWireValuesB)
-	}()
-	var kWireValues []fr.Element
-	chKWireValues := make(chan struct{}, 1)
-	go func() {
-		toRemove := commitmentInfo.GetPrivateCommitted()
-		toRemove = append(toRemove, commitmentInfo.CommitmentIndexes())
-		kWireValues = filterSorted(wireValues[meta.nbPublic:], meta.nbPublic, concatAll(toRemove...))
-		close(chKWireValues)
-	}()
 
 	// H (witness reduction / FFT part)
 	tH := time.Now()
-	h, err := gpuComputeH(solution.A, solution.B, solution.C, &pk.Domain)
+	h, err := gpuComputeH(solution.A, solution.B, solution.C, domain)
 	if err != nil {
 		return nil, err
 	}
 	if checkGpu() {
-		cpu := cpuComputeH(solution.A, solution.B, solution.C, &pk.Domain)
+		cpu := cpuComputeH(solution.A, solution.B, solution.C, domain)
 		for i := range cpu {
 			if !cpu[i].Equal(&h[i]) {
 				return nil, fmt.Errorf("gpu computeH differs from the CPU's at %d of %d", i, len(cpu))
@@ -622,6 +674,19 @@ func proveGroth16Gpu(circuit *groth16Circuit, pk *groth16_bn254.ProvingKey, full
 	solution.B = nil
 	solution.C = nil
 	fmt.Printf("GPU computeH took %s\n", time.Since(tH))
+	if readKey {
+		tKey := time.Now()
+		if err := <-keyRead; err != nil {
+			return nil, err
+		}
+		if !sameDomain(domain, &pk.Domain) {
+			return nil, fmt.Errorf("the proving key's domain is not the one read ahead for computeH")
+		}
+		if err := withKey(); err != nil {
+			return nil, err
+		}
+		fmt.Printf("Waiting for the proving key after computeH took %s\n", time.Since(tKey))
+	}
 
 	// sample random r and s
 	var r, s big.Int
@@ -889,8 +954,8 @@ func filterSorted(slice []fr.Element, sliceFirstIndex int, toRemove []int) []fr.
 }
 
 // proveGroth16OnGpu proves with proveGroth16Gpu (with the circuit and key ProveGroth16 read under
-// its lock) and verifies the proof against the verifying key in the circuit's data directory;
-// nil if either fails (the caller then proves on the CPU, with the parsed R1CS).
+// its lock; a nil key where circuit.readPk reads it) and verifies the proof against the verifying
+// key in the circuit's data directory; nil if either fails (the caller then proves on the CPU, with the parsed R1CS).
 func proveGroth16OnGpu(
 	circuit *groth16Circuit,
 	pkIface groth16.ProvingKey,
@@ -898,7 +963,7 @@ func proveGroth16OnGpu(
 ) groth16.Proof {
 	dataDir := circuit.dataDir
 	pk, ok := pkIface.(*groth16_bn254.ProvingKey)
-	if !ok {
+	if !ok && (pkIface != nil || circuit.readPk == nil) {
 		return nil
 	}
 	proof, err := proveGroth16Gpu(circuit, pk, fullWitness)

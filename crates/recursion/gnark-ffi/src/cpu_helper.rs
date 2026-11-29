@@ -91,6 +91,22 @@ fn arm_gpu_if_asked(build_dir: &Path) -> bool {
     }
 }
 
+/// [`arm_gpu_if_asked`], on another thread while gnark reads the circuit unless
+/// `SP1_METAL_GROTH16_SETUP_BESIDE_READ=0` (W6 G16: the Metal device's setup took ~0.6 s before the
+/// read; `metal_helper::Arming`).
+#[cfg(target_os = "macos")]
+fn start_arming_gpu_if_asked(build_dir: &Path) -> crate::metal_helper::Arming {
+    use crate::metal_helper::{Arming, HELPER_GPU_ENV};
+    if std::env::var(HELPER_GPU_ENV).as_deref() != Ok("1") {
+        return Arming::Done(false);
+    }
+    if !crate::metal_helper::setup_beside_read() {
+        return Arming::Done(arm_gpu_if_asked(build_dir));
+    }
+    let build_dir = build_dir.to_path_buf();
+    Arming::start(move || arm_gpu_if_asked(&build_dir))
+}
+
 /// Whether this binary can be its own Groth16 CPU helper, which marks a prover host for
 /// `groth16_queue`.
 pub(crate) fn self_hosted() -> bool {
@@ -178,7 +194,7 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
     // Metal: the GPU prover, where the prover asked for it; `ProveGroth16WithR1cs` then proves on
     // it with the R1CS read below (`go/sp1/prove_groth16_isolated_gpu.go`).
     #[cfg(target_os = "macos")]
-    let armed = arm_gpu_if_asked(&args.build_dir);
+    let arming = start_arming_gpu_if_asked(&args.build_dir);
     let (Some(witness_json), Some(out)) = (args.witness_json, args.out) else {
         unreachable!("clap requires both without --prepare");
     };
@@ -232,7 +248,7 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
     #[cfg(target_os = "macos")]
     if let Some(peak) = crate::macos_host::lifetime_max_phys_footprint() {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        match crate::metal_helper::gpu_peak_resident().filter(|_| armed) {
+        match crate::metal_helper::gpu_peak_resident().filter(|_| arming.armed()) {
             Some(resident) => tracing::info!(
                 "Groth16 helper: lifetime peak phys_footprint {:.2} GiB, peak GPU-resident {:.2} \
                  GiB",
