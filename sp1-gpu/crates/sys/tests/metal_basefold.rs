@@ -1,4 +1,5 @@
 //! I5: bit-exactness of the basefold / FRI batching and folding kernels
+//! (and O6's Metal-only FRI codeword fold, against p3's `fold_even_odd`)
 //! (`metal/kernels/basefold.metal`, ported from `lib/basefold/basefold.cu`) against CPU models of
 //! the CUDA kernels.
 //!
@@ -14,7 +15,7 @@
 
 use std::ffi::c_void;
 
-use slop_algebra::{AbstractExtensionField, AbstractField};
+use slop_algebra::{AbstractExtensionField, AbstractField, Field, TwoAdicField};
 use sp1_gpu_sys::basefold;
 use sp1_gpu_sys::metal::status;
 use sp1_gpu_sys::runtime::{
@@ -420,6 +421,106 @@ fn repeated_runs_are_identical() {
             &want_t,
         );
         assert_same(&format!("flatten rep {rep}"), &run_flatten(&exts, h, grid, block), &want_f);
+    }
+}
+
+// ---- O6: the FRI codeword fold (Metal only) -----------------------------------------------------
+
+/// p3's `fold_even_odd(poly, beta)` (p3-fri `fold_even_odd.rs`), written out with the same steps:
+/// rows (poly[2j], poly[2j + 1]); powers = (beta / 2) g_inv^i for i < h, bit-reversed;
+/// out[j] = (1/2 + p_j) poly[2j] + (1/2 - p_j) poly[2j + 1]. The fold is applied to the codeword
+/// whose even entries are `even[j]` = poly[2j] and odd entries `odd[j]` = poly[2j + 1].
+fn model_fold_even_odd(even: &[EF], odd: &[EF], beta: EF) -> Vec<EF> {
+    let h = even.len();
+    let log_h = h.trailing_zeros() as usize;
+    let g_inv = F::two_adic_generator(log_h + 1).inverse();
+    let one_half = F::two().inverse();
+    let half_beta = beta * one_half;
+    let mut powers = Vec::with_capacity(h);
+    let mut cur = half_beta;
+    for _ in 0..h {
+        powers.push(cur);
+        cur *= g_inv;
+    }
+    // reverse_slice_index_bits
+    let rev =
+        |i: usize| if log_h == 0 { 0 } else { i.reverse_bits() >> (usize::BITS as usize - log_h) };
+    (0..h)
+        .map(|j| {
+            let p = powers[rev(j)];
+            (p + one_half) * even[j] + (EF::from_base(one_half) - p) * odd[j]
+        })
+        .collect()
+}
+
+/// Runs `fold_even_odd_koala_bear_base_ext_kernel` on the `[8, h]` leaves and returns the `[4, h]`
+/// output (without the sentinels).
+fn run_fold(leaves: &[F], h: usize, beta: EF, grid: usize, block: usize) -> Vec<F> {
+    let din = Dev::upload(leaves);
+    let init = vec![sentinel_felt(); 4 * h + 3];
+    let dout = Dev::upload(&init);
+    let log_h = h.trailing_zeros();
+    let one_half = F::two().inverse();
+    let half_beta = beta * one_half;
+    let g_inv = F::two_adic_generator(log_h as usize + 1).inverse();
+    let (i, o) = (din.ptr, dout.ptr);
+    launch(
+        basefold::fold_even_odd_koala_bear_base_ext_kernel,
+        grid,
+        block,
+        &[arg(&i), arg(&o), arg(&half_beta), arg(&one_half), arg(&g_inv), arg(&log_h), arg(&h)],
+    );
+    let got: Vec<F> = dout.download(4 * h + 3);
+    assert_same("fold sentinels", &got[4 * h..], &init[4 * h..]);
+    got[..4 * h].to_vec()
+}
+
+/// Leaves `[8, h]` (rows 0-3 the even entries' coefficients, 4-7 the odd ones'), and the model's
+/// `[4, h]` fold of them, flattened like the kernel's output.
+fn fold_case(h: usize, seed: u64) -> (Vec<F>, EF, Vec<F>) {
+    let mut rng = Rng(seed);
+    let even: Vec<EF> = (0..h).map(|_| rng.ext()).collect();
+    let odd: Vec<EF> = (0..h).map(|_| rng.ext()).collect();
+    let beta = rng.ext();
+    let mut leaves = model_flatten(&even, h);
+    leaves.extend(model_flatten(&odd, h));
+    let want = model_flatten(&model_fold_even_odd(&even, &odd, beta), h);
+    (leaves, beta, want)
+}
+
+fn check_fold(h: usize, seed: u64) {
+    let (leaves, beta, want) = fold_case(h, seed);
+    for (grid, block) in grids(h) {
+        assert_same(
+            &format!("fold_even_odd_koala_bear_base_ext_kernel h {h} grid {grid}x{block}"),
+            &run_fold(&leaves, h, beta, grid, block),
+            &want,
+        );
+    }
+}
+
+/// O6 G-BX: the codeword fold equals p3's `fold_even_odd` at every power-of-two height the commit
+/// phase uses (1 .. 2^21: the last rounds down to one pair, and the first round at
+/// LOG_STACKING_HEIGHT 21 with blowup 2), on every grid of `grids`.
+#[test]
+fn fold_even_odd_matches_p3() {
+    for log_h in 0..=16 {
+        check_fold(1 << log_h, 6000 + log_h as u64);
+    }
+    // The first commit-phase round of a core shard (codeword 2^22): the caller's grid only.
+    let h = 1 << 21;
+    let (leaves, beta, want) = fold_case(h, 6100);
+    assert_same("fold h 2^21", &run_fold(&leaves, h, beta, h.div_ceil(256), 256), &want);
+}
+
+/// O6 G-DET: 20 repeats of the fold on one shape, rotating the grids, each equal to the model.
+#[test]
+fn fold_even_odd_repeats_are_identical() {
+    let h = 1 << 14;
+    let (leaves, beta, want) = fold_case(h, 6300);
+    for rep in 0..20 {
+        let (grid, block) = grids(h)[rep % 4];
+        assert_same(&format!("fold rep {rep}"), &run_fold(&leaves, h, beta, grid, block), &want);
     }
 }
 

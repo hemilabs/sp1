@@ -285,6 +285,17 @@ where
         };
         let folded_num_variables = folded_mle.num_variables();
 
+        // Metal arm (docs/metal-port/PLAN.md H3, item O6): fold the committed leaves on the device
+        // (the CPU prover's `fold_even_odd`, one kernel) instead of encoding the folded MLE again
+        // (flatten plus a coset DFT) or, below 4 variables, folding on the host after a readback.
+        // Same field elements, so the transcript is unchanged. CUDA, HIP and SYCL keep upstream's
+        // path; `SP1_METAL_FRI_CODEWORD_FOLD=0` restores it on Metal.
+        #[cfg(target_os = "macos")]
+        if let Some(kernel) = metal_codeword_fold_kernel() {
+            let folded_codeword = fold_leaves_even_odd(kernel, &leaves, beta, &scope);
+            return Ok((beta, folded_mle, folded_codeword, commit, leaves, prover_data));
+        }
+
         if folded_num_variables < 4 {
             let current_codeword_transposed =
                 DeviceTensor::from_raw(current_codeword.clone()).transpose();
@@ -588,6 +599,58 @@ where
             batch_grinding_witness,
         })
     }
+}
+
+/// The Metal FRI codeword-fold kernel (item O6), or `None` to keep upstream's re-encoding: always
+/// `None` on CUDA, HIP and SYCL, and on Metal with `SP1_METAL_FRI_CODEWORD_FOLD=0` (read once).
+#[cfg(target_os = "macos")]
+fn metal_codeword_fold_kernel() -> Option<KernelPtr> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SP1_METAL_FRI_CODEWORD_FOLD").as_deref() != Ok("0"));
+    if on {
+        sp1_gpu_cudart::sys::basefold::fri_fold_even_odd_kernel()
+    } else {
+        None
+    }
+}
+
+/// p3's `fold_even_odd` of a FRI commit-phase round on the device (item O6, Metal): `leaves` is the
+/// round's committed `[2D, h]` even/odd matrix (`transpose_even_odd` of a `[D, 2h]` codeword); the
+/// result is the folded `[D, h]` codeword, `out[j] = (e_j + o_j) / 2 + (beta / 2) g^-bitrev(j)
+/// (e_j - o_j)` with `g` of order `2h`.
+#[cfg(target_os = "macos")]
+fn fold_leaves_even_odd(
+    kernel: KernelPtr,
+    leaves: &Tensor<Felt, TaskScope>,
+    beta: Ext,
+    scope: &TaskScope,
+) -> Tensor<Felt, TaskScope> {
+    let d = <Ext as AbstractExtensionField<Felt>>::D;
+    assert_eq!(leaves.sizes()[0], 2 * d, "FRI leaves are [2D, h]");
+    let height = leaves.sizes()[1];
+    assert!(height.is_power_of_two(), "FRI codeword height is a power of two");
+    let log_height = height.ilog2();
+    let one_half = slop_algebra::Field::inverse(&Felt::two());
+    let half_beta = beta * one_half;
+    let g_inv = slop_algebra::Field::inverse(&Felt::two_adic_generator(log_height as usize + 1));
+    // Fully overwritten by the kernel.
+    let mut folded = Tensor::<Felt, TaskScope>::with_sizes_in([d, height], scope.clone());
+    let block_dim = 256;
+    let grid_dim = height.div_ceil(block_dim);
+    unsafe {
+        let args = args!(
+            leaves.as_ptr(),
+            folded.as_mut_ptr(),
+            half_beta,
+            one_half,
+            g_inv,
+            log_height,
+            height
+        );
+        folded.assume_init();
+        scope.launch_kernel(kernel, grid_dim, block_dim, &args, 0).unwrap();
+    }
+    folded
 }
 
 unsafe impl MleBatchKernel<SP1Field, SP1ExtensionField> for TaskScope {

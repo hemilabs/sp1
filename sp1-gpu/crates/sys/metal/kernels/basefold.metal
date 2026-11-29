@@ -173,3 +173,67 @@ kernel void flatten_to_base(constant FlattenToBaseParams<F, EF>& p [[buffer(0)]]
 template [[host_name("flatten_to_base_koala_bear_base_ext_kernel")]] kernel void
 flatten_to_base<kb31_t, kb31_extension_t>(
     constant FlattenToBaseParams<kb31_t, kb31_extension_t>& p [[buffer(0)]], SP1_GRID_INDEX_ARGS);
+
+// ---------------------------------------------------------------------------------------------
+// FRI codeword fold (Metal only; docs/metal-port/PLAN.md section 6, W6 row O6). No CUDA kernel:
+// on CUDA, `FriCudaProver::commit_phase_round` re-encodes the folded multilinear (flatten plus a
+// coset DFT of the folded MLE) to get the next round's codeword, and folds the codeword on the host
+// once fewer than 4 variables are left. The CPU prover (slop `FriCpuProver::commit_phase_round`)
+// folds the codeword itself with p3's `fold_even_odd`; this kernel computes that fold on the
+// device. The two codewords are the same field elements (the encoding is linear and the fold of an
+// encoding is the encoding of the fold; the CPU and Metal proofs are byte-equal in deterministic-
+// grind mode either way), so the transcript does not change.
+//
+// Input: the round's committed leaves, the [2D, h] base matrix written by `transpose_even_odd`
+// (rows 0..D-1: the coefficients of the codeword's even entries 2j, rows D..2D-1: of the odd entries
+// 2j+1). Output: the folded codeword, a [D, h] base matrix (row k = coefficient k), the layout the
+// next round's `transpose_even_odd` reads. p3's `fold_even_odd(poly, beta)` with
+// g = two_adic_generator(log2(h) + 1):
+//   out[j] = (1/2 + p_j) * poly[2j] + (1/2 - p_j) * poly[2j + 1]
+//          = (poly[2j] + poly[2j + 1]) / 2 + p_j * (poly[2j] - poly[2j + 1]),
+//   p_j    = (beta / 2) * g^(-bitrev(j)), bitrev over log2(h) bits.
+// The host passes beta / 2, 1/2 and g^-1. Field arithmetic is exact, so the order of the operations
+// does not change the result. One thread per output element, no threadgroup memory, no atomics, no
+// SIMD-group operation.
+template <typename F, typename EF>
+struct FoldEvenOddParams {
+    const device F* leaves;
+    device F* output;
+    EF half_beta;
+    F one_half;
+    F g_inv;
+    uint log_height;
+    ulong height;
+};
+
+template <typename F, typename EF>
+kernel void fold_even_odd(constant FoldEvenOddParams<F, EF>& p [[buffer(0)]],
+                          SP1_GRID_INDEX_ARGS) {
+    const ulong h = p.height;
+    const uint log_h = p.log_height;
+    const EF half_beta = p.half_beta;
+    const F one_half = p.one_half;
+    const F g_inv = p.g_inv;
+    const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over output elements; by-value field values, no private array
+    for (ulong j = ulong(blockDim.x) * blockIdx.x + threadIdx.x; j < h; j += stride) {
+        // bitrev(j) over log_h bits (h <= 2^32 here: the codewords are at most 2^31 entries).
+        const uint rev = log_h == 0 ? 0u : (reverse_bits(uint(j)) >> (32u - log_h));
+        const EF power = half_beta * F::pow(g_inv, rev);
+        // Four named loads per half (D == 4), no loop over the ext coefficients.
+        const EF even = EF(p.leaves[j], p.leaves[h + j], p.leaves[2 * h + j], p.leaves[3 * h + j]);
+        const EF odd = EF(p.leaves[4 * h + j], p.leaves[5 * h + j], p.leaves[6 * h + j],
+                          p.leaves[7 * h + j]);
+        const EF folded = (even + odd) * one_half + power * (even - odd);
+        p.output[j] = folded.value[0];
+        p.output[h + j] = folded.value[1];
+        p.output[2 * h + j] = folded.value[2];
+        p.output[3 * h + j] = folded.value[3];
+    }
+}
+
+// @sp1-kernel fold_even_odd_koala_bear_base_ext_kernel args=ptr,ptr,ext,felt,felt,u32,u64
+template [[host_name("fold_even_odd_koala_bear_base_ext_kernel")]] kernel void
+fold_even_odd<kb31_t, kb31_extension_t>(constant FoldEvenOddParams<kb31_t, kb31_extension_t>& p
+                                        [[buffer(0)]],
+                                        SP1_GRID_INDEX_ARGS);
