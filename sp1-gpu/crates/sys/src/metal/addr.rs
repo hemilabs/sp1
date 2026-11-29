@@ -39,8 +39,9 @@ pub struct Region {
     pub buffer: Buffer,
     /// What it is.
     pub kind: RegionKind,
-    /// The region's offset in `buffer` (non-zero only for registered memory that does not start
-    /// on a page).
+    /// The region's offset in `buffer`: non-zero for registered memory that does not start on a
+    /// page, and for a device block carved out of an allocator arena chunk (R1, `alloc.rs`), at
+    /// its offset in the chunk; zero otherwise.
     pub buffer_offset: u64,
     /// The GPU address of the region's first byte (`buffer.gpu_address() + buffer_offset`).
     pub gpu: u64,

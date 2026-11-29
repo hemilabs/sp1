@@ -242,9 +242,10 @@ pub fn register_metal_pool_cache(tier: &MetalTier) {
     #[cfg(target_os = "macos")]
     if is_metal() {
         sp1_gpu_cudart::sys::metal_set_pool_cache_default(tier.pool_cache_bytes);
-        // R1 (docs/metal-port/notes/R1.md): the allocator's arena for blocks of 64 MiB and up in
-        // the prover's process (every tier; `SP1_METAL_POOL_ARENA=0` turns it off).
-        sp1_gpu_cudart::sys::metal_set_pool_arena_default(true);
+        // R1 (docs/metal-port/notes/R1.md): with `SP1_METAL_POOL_ARENA=auto` (opt-in; off by
+        // default, an owner decision under PLAN W6 rule P4), the allocator's arena for blocks of
+        // 64 MiB and up in the prover's process (every tier), not in the Groth16 helper.
+        sp1_gpu_cudart::sys::metal_set_pool_arena_auto(true);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = tier;

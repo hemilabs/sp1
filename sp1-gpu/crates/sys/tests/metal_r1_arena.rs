@@ -29,11 +29,13 @@ const WORDS_64M: u32 = 16 << 20;
 fn setup() -> MutexGuard<'static, ()> {
     std::env::set_var(residency::MODE_ENV, "set");
     std::env::set_var(alloc::ARENA_CHUNK_ENV, "256MiB");
+    // The owner's opt-in shape: `auto`, where the prover's builder turns the arena on
+    // (`register_metal_pool_cache`); off before that.
+    std::env::set_var(alloc::ARENA_ENV, "auto");
     let guard = common::setup();
     assert_eq!(residency::mode(), Mode::Set);
-    // The prover's builder turns the arena on (`register_metal_pool_cache`); off before that.
-    alloc::set_arena_default(true);
-    assert!(alloc::arena_enabled(), "auto with the default on uses the arena in set mode");
+    alloc::set_arena_auto(true);
+    assert!(alloc::arena_enabled(), "auto, marked as the prover's, uses the arena in set mode");
     assert_eq!(alloc::arena_chunk_bytes(), 256 * MIB);
     alloc::release_cached();
     guard
@@ -122,14 +124,14 @@ fn without_the_chunk_in_the_set_the_probe_is_silently_wrong() {
     alloc::release_cached();
 }
 
-/// `SP1_METAL_POOL_ARENA` unset: the process's default decides (the prover's builder turns it
-/// on; the Groth16 helper never does), and switching it leaves handed-out blocks as they are.
+/// `SP1_METAL_POOL_ARENA=auto`: the process's mark decides (the prover's builder sets it; the
+/// Groth16 helper never does), and switching it leaves handed-out blocks as they are.
 #[test]
 fn the_process_default_decides_and_switching_is_safe() {
     let _g = setup();
     let a = block(WORDS_64M);
     assert!(a.buffer_offset == 0 && alloc::stats().arena_live_bytes == 64 * MIB);
-    alloc::set_arena_default(false);
+    alloc::set_arena_auto(false);
     assert!(!alloc::arena_enabled());
     let b = block(WORDS_64M);
     assert_eq!(alloc::stats().arena_live_bytes, 64 * MIB, "b is a block of its own");
@@ -138,7 +140,7 @@ fn the_process_default_decides_and_switching_is_safe() {
     alloc::free_device(a.gpu, None).unwrap();
     assert_eq!(alloc::stats().arena_live_bytes, 0);
     alloc::free_device(b.gpu, None).unwrap();
-    alloc::set_arena_default(true);
+    alloc::set_arena_auto(true);
     assert!(alloc::arena_enabled());
     alloc::release_cached();
     assert_eq!(alloc::stats().arena_chunks, 0);

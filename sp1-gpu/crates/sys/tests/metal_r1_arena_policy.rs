@@ -267,3 +267,74 @@ fn small_blocks_do_not_use_the_arena() {
     free(a, 1);
     alloc::release_cached();
 }
+
+/// `cuda_mem_get_info` counts an arena chunk as free only when it holds no block: the free
+/// ranges of a chunk that still holds one cannot be released, so they count as used (the
+/// Groth16 helper's budget is the server's free memory, B5).
+#[test]
+fn mem_info_counts_only_empty_chunks_as_free() {
+    let _g = setup();
+    // A limit above the 2 GiB host reserve (a `gpu-run --light` budget is 2 GiB): nothing near
+    // it is allocated.
+    budget::set_limit_override(Some(6 << 30));
+    let free0 = alloc::mem_info().unwrap().0;
+    assert!(free0 > 1 << 30);
+    let a = malloc(64 * MIB, 1);
+    let s = alloc::stats();
+    assert_eq!(
+        (s.arena_bytes, s.arena_live_bytes, s.arena_releasable_bytes),
+        (256 * MIB, 64 * MIB, 0)
+    );
+    assert_eq!(free0 - alloc::mem_info().unwrap().0, 256 * MIB, "a's chunk is in use, all of it");
+    let b = malloc(100 * MIB, 1);
+    assert_eq!(chunk_of(b).0, chunk_of(a).0);
+    assert_eq!(free0 - alloc::mem_info().unwrap().0, 256 * MIB);
+    free(b, 1);
+    assert_eq!(free0 - alloc::mem_info().unwrap().0, 256 * MIB, "b's range is pinned by a");
+    free(a, 1);
+    assert_eq!(alloc::stats().arena_releasable_bytes, 256 * MIB);
+    assert_eq!(alloc::mem_info().unwrap().0, free0, "an empty chunk is free, as a cached block");
+    alloc::release_cached();
+    assert_eq!(alloc::mem_info().unwrap().0, free0);
+    assert_eq!(alloc::stats().arena_chunks, 0);
+    budget::set_limit_override(None);
+}
+
+/// Fragmentation (R1 note, PARITY): free space inside chunks that still hold blocks cannot be
+/// released, so a request that fits the budget by live bytes is refused cleanly (`OverBudget`)
+/// where the per-block cache would have evicted its cached blocks (the arena is opt-in).
+#[test]
+fn fragmented_chunks_refuse_cleanly_under_a_tight_budget() {
+    let _g = setup();
+    budget::set_limit_override(Some(768 * MIB));
+    let blocks: Vec<u64> = (0..8).map(|_| malloc(64 * MIB, 1)).collect();
+    assert_eq!(alloc::stats().arena_chunks, 2);
+    for &p in blocks.iter().step_by(2) {
+        free(p, 1);
+    }
+    let s = alloc::stats();
+    assert_eq!(
+        (s.arena_live_bytes, s.arena_bytes, s.arena_releasable_bytes),
+        (256 * MIB, 512 * MIB, 0)
+    );
+    // 256 MiB live + 384 MiB = 640 MiB < 768 MiB, but the 256 MiB free is in 64 MiB pieces of
+    // chunks that hold blocks: refused, nothing lost, the arena as it was.
+    let mut p: *mut c_void = ptr::null_mut();
+    let stream = sp1_gpu_sys::runtime::CudaStreamHandle(ptr::without_provenance_mut(1));
+    // SAFETY: `p` is valid for a write.
+    let e = unsafe { cuda_malloc_async(&mut p, (384 * MIB) as usize, stream) };
+    assert!(e == alloc::OUT_OF_MEMORY);
+    assert!(matches!(alloc::last_error(), Some(AllocError::OverBudget { .. })));
+    let s = alloc::stats();
+    assert_eq!((s.arena_live_bytes, s.arena_bytes), (256 * MIB, 512 * MIB));
+    // A 64 MiB block still fits a free range.
+    let c = malloc(64 * MIB, 1);
+    assert_eq!(alloc::stats().arena_bytes, 512 * MIB);
+    free(c, 1);
+    for &p in blocks.iter().skip(1).step_by(2) {
+        free(p, 1);
+    }
+    budget::set_limit_override(None);
+    alloc::release_cached();
+    assert_eq!(alloc::stats().arena_chunks, 0);
+}

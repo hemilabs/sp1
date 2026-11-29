@@ -401,17 +401,18 @@ pub fn metal_pool_cache_cap() -> Option<u64> {
     None
 }
 
-/// R1: turns the Metal allocator's arena on (or off) for this process unless
-/// `SP1_METAL_POOL_ARENA` decides (`metal::alloc::set_arena_default`); nothing on macOS builds of
-/// the other backends. The shard prover's worker builder calls it with `true`.
+/// R1: with `SP1_METAL_POOL_ARENA=auto`, turns the Metal allocator's arena on (or off) for this
+/// process (`metal::alloc::set_arena_auto`; the arena is off by default, an owner decision);
+/// nothing on macOS builds of the other backends. The shard prover's worker builder calls it
+/// with `true`.
 #[cfg(all(target_os = "macos", metal_backend))]
-pub fn metal_set_pool_arena_default(on: bool) {
-    metal::alloc::set_arena_default(on);
+pub fn metal_set_pool_arena_auto(on: bool) {
+    metal::alloc::set_arena_auto(on);
 }
 
 /// See the Metal build's function: nothing to set here.
 #[cfg(all(target_os = "macos", not(metal_backend)))]
-pub fn metal_set_pool_arena_default(on: bool) {
+pub fn metal_set_pool_arena_auto(on: bool) {
     let _ = on;
 }
 
@@ -427,8 +428,8 @@ pub fn metal_trim_pool() -> Option<String> {
     let r = metal::residency::stats();
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     Some(format!(
-        "arena {}; trimmed {:.2} GiB; now {} chunks {:.2} GiB ({:.2} GiB in use), GPU-resident \
-         {:.2} GiB; since start: \
+        "arena {}; trimmed {:.2} GiB; now {} chunks {:.2} GiB ({:.2} GiB in use, {:.2} GiB in \
+         empty chunks), GPU-resident {:.2} GiB; since start: \
          fresh {} ({:.2} GiB), reused {} ({:.2} GiB), arena blocks {} ({:.2} GiB), chunks \
          created {} ({:.2} GiB) released {} ({:.2} GiB), over-cap releases {} ({:.2} GiB, \
          {:.3} s), residency commits {} ({:.3} s)",
@@ -437,6 +438,7 @@ pub fn metal_trim_pool() -> Option<String> {
         m.arena_chunks,
         gib(m.arena_bytes),
         gib(m.arena_live_bytes),
+        gib(m.arena_releasable_bytes),
         gib(m.resident_bytes),
         c.fresh_allocs,
         gib(c.fresh_bytes),

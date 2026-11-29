@@ -27,20 +27,34 @@
 //! microseconds). At the 2^28 setting the per-shard tensors (64 MiB to 4 GiB, in ~45 size
 //! classes) overflowed the 4 GiB cache cap, and cached blocks of one size could not serve the
 //! next stage's other sizes, so every core shard released and re-created ~13 GiB of buffers and
-//! the commits idled the GPU for ~2.5 s per proof. So blocks of at least [`ARENA_MIN_BYTES`]
-//! ([`arena_enabled`], `SP1_METAL_POOL_ARENA`; on in the shard prover's process,
-//! [`set_arena_default`]) are carved out of a few large shared buffers, the
+//! the commits idled the GPU for ~2.5 s per proof. So, when the arena is on ([`arena_enabled`],
+//! `SP1_METAL_POOL_ARENA`: **off by default**, an owner decision under PLAN W6 rule P4, since it
+//! raises the Groth16 group bound at 2^28 by ~0.15 GiB; `auto` turns it on in the shard prover's
+//! process, [`set_arena_auto`]), blocks of at least [`ARENA_MIN_BYTES`] are carved out of a few
+//! large shared buffers, the
 //! chunks (at least [`ARENA_CHUNK_BYTES`] each, or the block's own size when it is larger), best
 //! fit, with freed ranges merged with their free neighbours. A block is a region of its chunk at
 //! an offset (`Region::buffer_offset`): kernels reach it by GPU address, copies and fills by
 //! buffer and offset, and residency is the chunk's (it joined the set once, when it was
 //! created). A freed range remembers the streams that freed it and is taken in their order, as a
-//! cached block is. Free memory inside chunks counts as GPU-resident (as cached blocks do) and as
-//! free for `cuda_mem_get_info` (as cached blocks do). Chunks that hold no block are released
-//! when the cache is (drains, `release_cached`, `cuda_free_live_blocks`), under budget pressure,
-//! and after each proof down to the cache cap ([`trim_pool`], called by the server), so the
-//! freed memory held between proofs is bounded as before. Because freed memory is reused across
-//! sizes, the resident peak is lower than with per-size caching (R1 note).
+//! cached block is. Free memory inside chunks counts as GPU-resident (as cached blocks do). For
+//! `cuda_mem_get_info` only chunks that hold no block count as free (they can be released, as
+//! cached blocks can be evicted); the free ranges of a chunk that still holds a block count as
+//! used: they cannot be released, serve no block under [`ARENA_MIN_BYTES`] and no block larger
+//! than the range, so reporting them free would overstate what a caller (the Groth16 helper's
+//! budget, B5) can have. Chunks that hold no block are released when the cache is (drains,
+//! `release_cached`, `cuda_free_live_blocks`), under budget pressure, and after each proof down
+//! to the cache cap ([`trim_pool`], called by the server), so the freed memory held between
+//! proofs is bounded by the cap as before. **Within a proof the cap does not bound it**: a freed
+//! range stays in its chunk (no check against the cap at free), so the arena's free bytes can
+//! exceed the cap until the trim; only the budget bounds them then. Because freed memory is
+//! reused across sizes, the resident peak measured lower than with per-size caching (R1 note).
+//! Fragmentation: a request that fits the budget by live bytes can be refused (`OverBudget`)
+//! when the free space is in chunks that still hold blocks, where the per-block cache would
+//! have evicted cached blocks; the production budgets (14 GiB and up) never came near it.
+//! Validation: Metal's shader validation (`MTL_SHADER_VALIDATION`) bounds-checks a buffer, here
+//! the whole chunk, so an out-of-bounds access into a neighbouring block of the same chunk is
+//! caught only by `SP1_METAL_DEBUG`'s region check of pointer arguments, not by Metal.
 //!
 //! **No double cache.** `sp1-gpu-cudart` keeps a per-stream cache of blocks up to 1 MiB in front
 //! of `cuda_malloc_async` (`cuda/src/stream.rs` `small_blocks`); those blocks stay live here.
@@ -824,6 +838,12 @@ impl State {
         self.arena_bytes - self.arena_live_bytes
     }
 
+    /// R1: the bytes of the arena chunks that hold no block: the arena's free space that can be
+    /// released (the rest of [`Self::arena_idle`] is pinned by the blocks of its chunks).
+    fn arena_releasable(&self) -> u64 {
+        self.chunks.values().filter(|c| c.used == 0).map(|c| c.size).sum()
+    }
+
     /// R1: a range of `len` bytes from the arena for `stream` (`None`: a synchronous
     /// allocation), best fit among the free ranges that no other stream freed (no wait), else
     /// among all (the smallest free range that holds it; the lowest chunk and offset among
@@ -914,22 +934,24 @@ fn merge_streams(into: &mut Vec<StreamKey>, more: Vec<StreamKey>) {
     }
 }
 
-/// R1: the arena's switch: `auto` (the default) uses it when the process asked for it
-/// ([`set_arena_default`]: the shard prover's worker builder does, the Groth16 helper does not)
-/// and the residency set is in use (the verified chips), not in heap mode; `1`/`on`/`true` and
-/// `0`/`off`/`false` force it.
+/// R1: the arena's switch. Unset (the default), `0`/`off`/`false`: off, the W6 allocator (PLAN
+/// W6 rule P4: the arena raises the Groth16 group bound at 2^28, so it is the owner's to turn
+/// on). `auto`: on in a process that asked for it ([`set_arena_auto`]: the shard prover's worker
+/// builder does, the Groth16 helper does not) while the residency set is in use (the verified
+/// chips), not in heap mode: the R1 note's measured shape. `1`/`on`/`true`: on everywhere.
 pub const ARENA_ENV: &str = "SP1_METAL_POOL_ARENA";
 
-/// [`set_arena_default`]'s value.
-static ARENA_DEFAULT: AtomicBool = AtomicBool::new(false);
+/// [`set_arena_auto`]'s value.
+static ARENA_AUTO: AtomicBool = AtomicBool::new(false);
 
-/// R1: turns the arena on (or off) for the rest of the process when [`ARENA_ENV`] is unset or
-/// `auto`. The shard prover's worker builder (sp1-gpu-prover `register_metal_pool_cache`) turns
-/// it on before its provers allocate; a process that never calls it (the Groth16 helper, whose
-/// one proof per process measured a higher peak with the arena: R1 note) keeps the per-block
-/// cache. Blocks already handed out keep their kind, so switching is safe at any time.
-pub fn set_arena_default(on: bool) {
-    ARENA_DEFAULT.store(on, std::sync::atomic::Ordering::SeqCst);
+/// R1: with [`ARENA_ENV`]`=auto`, turns the arena on (or off) for the rest of the process; with
+/// any other value it does nothing. The shard prover's worker builder (sp1-gpu-prover
+/// `register_metal_pool_cache`) calls it with `true` before its provers allocate; a process that
+/// never calls it (the Groth16 helper, whose one proof per process measured a higher peak with
+/// the arena: R1 note) keeps the per-block cache. Blocks already handed out keep their kind, so
+/// switching is safe at any time.
+pub fn set_arena_auto(on: bool) {
+    ARENA_AUTO.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// R1: the size of an arena chunk in bytes (same suffixes as the budget), default
@@ -946,17 +968,18 @@ pub const ARENA_MIN_BYTES: u64 = 64 << 20;
 pub const ARENA_CHUNK_BYTES: u64 = 512 << 20;
 
 /// R1: whether blocks of at least [`ARENA_MIN_BYTES`] come from the arena ([`ARENA_ENV`], read
-/// once, else [`set_arena_default`] in residency-set mode).
+/// once: off unless it says `1` or `auto`; with `auto`, [`set_arena_auto`] in residency-set
+/// mode).
 pub fn arena_enabled() -> bool {
     static FORCED: OnceLock<Option<bool>> = OnceLock::new();
     let forced =
         *FORCED.get_or_init(|| match std::env::var(ARENA_ENV).ok().as_deref().map(str::trim) {
             Some("1") | Some("on") | Some("true") => Some(true),
-            Some("0") | Some("off") | Some("false") => Some(false),
-            _ => None,
+            Some("auto") => None,
+            _ => Some(false),
         });
     forced.unwrap_or_else(|| {
-        ARENA_DEFAULT.load(std::sync::atomic::Ordering::SeqCst)
+        ARENA_AUTO.load(std::sync::atomic::Ordering::SeqCst)
             && super::residency::mode() == super::residency::Mode::Set
     })
 }
@@ -1545,8 +1568,9 @@ pub fn mem_info() -> Result<(u64, u64), AllocError> {
     let device = device().ok_or_else(no_device)?;
     let budget = budget::budget().ok_or_else(no_device)?;
     let s = state();
-    // Cached blocks and free arena ranges (R1) count as free: an allocation reuses or evicts them.
-    let idle = s.cached_bytes + s.arena_idle();
+    // Cached blocks and empty arena chunks (R1) count as free: an allocation reuses or releases
+    // them. The free ranges of chunks that still hold a block do not: they cannot be released.
+    let idle = s.cached_bytes + s.arena_releasable();
     let own = s.resident() + s.pending_bytes - idle;
     let used = match budget.scope {
         BudgetScope::Allocator => own,
@@ -1575,6 +1599,9 @@ pub struct MemStats {
     pub arena_bytes: u64,
     pub arena_live_bytes: u64,
     pub arena_chunks: usize,
+    /// R1: the bytes of the arena chunks that hold no block (free for `cuda_mem_get_info`; the
+    /// rest of the arena's free bytes is pinned by its chunks' blocks).
+    pub arena_releasable_bytes: u64,
     /// The sum of the above (live, cached, free arena, host, registered, releasing): this
     /// allocator's GPU-resident bytes.
     pub resident_bytes: u64,
@@ -1602,6 +1629,7 @@ pub fn stats() -> MemStats {
         arena_bytes: s.arena_bytes,
         arena_live_bytes: s.arena_live_bytes,
         arena_chunks: s.chunks.len(),
+        arena_releasable_bytes: s.arena_releasable(),
         resident_bytes: s.resident(),
         peak_resident_bytes: s.peak_resident_bytes,
         device_allocated_bytes: device_allocated,

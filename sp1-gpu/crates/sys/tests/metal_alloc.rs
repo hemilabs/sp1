@@ -65,10 +65,13 @@ fn setup() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // R1: these tests are of the per-block cache, which serves every block with the arena off
-    // (heap mode's default) and the blocks under 64 MiB with it on; the arena has its own tests
-    // (`metal_r1_arena.rs`, `metal_r1_arena_policy.rs`).
-    std::env::set_var(alloc::ARENA_ENV, "0");
-    assert!(!alloc::arena_enabled());
+    // and the blocks under 64 MiB with it on; the arena has its own tests (`metal_r1_arena.rs`,
+    // `metal_r1_arena_policy.rs`). With `SP1_METAL_POOL_ARENA` unset the arena is off (the
+    // default, an owner decision under PLAN W6 rule P4), even in a process that marked itself
+    // as the prover's (`set_arena_auto`, which only `auto` follows).
+    std::env::remove_var(alloc::ARENA_ENV);
+    alloc::set_arena_auto(true);
+    assert!(!alloc::arena_enabled(), "the arena is off unless SP1_METAL_POOL_ARENA turns it on");
     alloc::set_stream_order(&RECORDER);
     budget::set_limit_override(None);
     budget::set_scope_override(Some(BudgetScope::Allocator));
