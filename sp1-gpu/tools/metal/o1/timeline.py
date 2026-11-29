@@ -241,6 +241,9 @@ def analyse(path, only=None):
         # E-W2-4: the time two shards were in flight, split by shard task: each task's GPU busy
         # (its command buffers), its host waits, and the GPU idle its waits caused.
         ov = [(x, y) for x, y, k in segs if k == 'overlap']
+        pairs = collections.Counter()
+        for x, y in ov:
+            pairs['+'.join(sorted(k for a, b, k in shards if a <= x and b >= y))] += y - x
         split = collections.defaultdict(lambda: [0, 0, 0, 0])  # busy, waits, wait ns, idle ns
         if ov:
             for task in {c[4] for c in C} | {w[5] for w in Wp}:
@@ -261,7 +264,7 @@ def analyse(path, only=None):
                         if w[0] <= a <= w[1] and (best is None or w[1] > best[1]): best = w
                     kind = (task_kind.get(best[5], 'none') if best[5] else 'no task') if best else 'host'
                     split[kind][3] += b - a
-        results.append(dict(split=dict(split), overlap=sum(y - x for x, y in ov), alloc=dict(alloc), proof=pi, wall=hi - lo, busy=busy_ns, gaps=len(gaps),
+        results.append(dict(pairs=dict(pairs), split=dict(split), overlap=sum(y - x for x, y in ov), alloc=dict(alloc), proof=pi, wall=hi - lo, busy=busy_ns, gaps=len(gaps),
                             kinds=kinds, stages=dict(st), causes=dict(cause), kst=dict(kst), kern=dict(kern), longg=dict(longg),
                             shards=len(shards), waits=len(Wp), cbs=sum(1 for c in C if lo <= c[0] < hi)))
     return results
@@ -289,8 +292,10 @@ def report(results):
             print(f"   {k+' / '+a+' -> '+b+' / '+c:70s} {cnt:6d} {s(tot):7.3f}")
         if r.get('split'):
             print(f"   two shards in flight: {s(r['overlap']):.3f} s, split by shard task (E-W2-4)")
+            print("   shards open together: " + ", ".join(f"{k} {s(v):.3f} s" for k, v in sorted(r['pairs'].items(), key=lambda x: -x[1])))
             print("   task kind      GPU busy s   waits  blocked s  GPU idle caused s")
             for k, (b, n, wn, idle) in sorted(r['split'].items(), key=lambda x: -x[1][0]):
+                if b == 0 and n == 0 and idle == 0: continue
                 print(f"   {k:14s} {s(b):10.3f} {n:7d} {s(wn):10.3f} {s(idle):17.3f}")
         if r['alloc']:
             print("   buffer creations (N) / releases (R) / residency commits (Z)   count   GiB   host s  GPU idle s")

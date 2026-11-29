@@ -397,9 +397,10 @@ where
             tokio::task::spawn_blocking({
                 let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
                 move || {
-                    #[cfg(target_os = "macos")]
-                    let _task = task.enter();
                     under_permit(|| {
+                        // O1 (E-W2-4): on the permit thread that runs the work.
+                        #[cfg(target_os = "macos")]
+                        let _task = task.enter();
                         let _guard = span.enter();
                         inner.setup_from_preprocessed_data_and_traces(
                             pc_start,
@@ -465,9 +466,10 @@ where
         let (shard_proof, permit) = tokio::task::spawn_blocking({
             let span = tracing::debug_span!("prove_shard_with_data");
             move || {
-                #[cfg(target_os = "macos")]
-                let _task = task.enter();
                 under_permit(|| {
+                    // O1 (E-W2-4): on the permit thread that runs the work.
+                    #[cfg(target_os = "macos")]
+                    let _task = task.enter();
                     let _guard = span.enter();
                     inner.prove_shard_with_data(shard_data, challenger)
                 })
@@ -542,9 +544,10 @@ where
         let (shard_proof, permit) = tokio::task::spawn_blocking({
             let span = tracing::debug_span!("prove_shard_with_data");
             move || {
-                #[cfg(target_os = "macos")]
-                let _task = task.enter();
                 under_permit(|| {
+                    // O1 (E-W2-4): on the permit thread that runs the work.
+                    #[cfg(target_os = "macos")]
+                    let _task = task.enter();
                     let _guard = span.enter();
                     inner.prove_shard_with_data(shard_data, challenger)
                 })
