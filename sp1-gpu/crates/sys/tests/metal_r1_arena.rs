@@ -92,7 +92,10 @@ fn arena_blocks_are_reached_by_kernels_through_struct_and_table_pointers() {
         alloc::free_device(r.gpu, None).unwrap();
     }
     assert_eq!(alloc::stats().arena_live_bytes, 0);
+    // With a cache cap of 0 the trim releases every empty chunk.
+    sp1_gpu_sys::metal::budget::set_pool_cap_default(Some(0));
     assert_eq!(alloc::trim_pool(), 512 * MIB, "both chunks were empty");
+    sp1_gpu_sys::metal::budget::set_pool_cap_default(None);
     assert_eq!(alloc::stats().arena_chunks, 0);
     alloc::release_cached();
 }

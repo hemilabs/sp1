@@ -37,9 +37,9 @@
 //! cached block is. Free memory inside chunks counts as GPU-resident (as cached blocks do) and as
 //! free for `cuda_mem_get_info` (as cached blocks do). Chunks that hold no block are released
 //! when the cache is (drains, `release_cached`, `cuda_free_live_blocks`), under budget pressure,
-//! and after each proof ([`trim_pool`], called by the server), so the memory held between proofs
-//! is no more than before. Because freed memory is reused across sizes, the resident peak is
-//! lower than with per-size caching (R1 note: 2^28 15.78 -> about 14.3 GiB simulated).
+//! and after each proof down to the cache cap ([`trim_pool`], called by the server), so the
+//! freed memory held between proofs is bounded as before. Because freed memory is reused across
+//! sizes, the resident peak is lower than with per-size caching (R1 note).
 //!
 //! **No double cache.** `sp1-gpu-cudart` keeps a per-stream cache of blocks up to 1 MiB in front
 //! of `cuda_malloc_async` (`cuda/src/stream.rs` `small_blocks`); those blocks stay live here.
@@ -823,19 +823,28 @@ impl State {
         self.arena_bytes - self.arena_live_bytes
     }
 
-    /// R1: a range of `len` bytes from the arena, best fit (the smallest free range that holds
-    /// it; the lowest chunk and offset among equals), handed out: `(chunk base, offset, streams
-    /// that freed it)`.
-    fn arena_take(&mut self, len: u64) -> Option<(u64, u64, Vec<StreamKey>)> {
-        let mut best: Option<(u64, u64, u64)> = None;
+    /// R1: a range of `len` bytes from the arena for `stream` (`None`: a synchronous
+    /// allocation), best fit among the free ranges that no other stream freed (no wait), else
+    /// among all (the smallest free range that holds it; the lowest chunk and offset among
+    /// equals), handed out: `(chunk base, offset, streams that freed it)`.
+    fn arena_take(
+        &mut self,
+        len: u64,
+        stream: Option<StreamKey>,
+    ) -> Option<(u64, u64, Vec<StreamKey>)> {
+        let mut best: Option<(bool, u64, u64, u64)> = None;
         for (&base, chunk) in &self.chunks {
             for (&off, e) in &chunk.free {
-                if e.len >= len && best.is_none_or(|(l, _, _)| e.len < l) {
-                    best = Some((e.len, base, off));
+                if e.len < len {
+                    continue;
+                }
+                let waits = e.freed_on.iter().any(|&f| Some(f) != stream);
+                if best.is_none_or(|(w, l, _, _)| (waits, e.len) < (w, l)) {
+                    best = Some((waits, e.len, base, off));
                 }
             }
         }
-        let (_, base, off) = best?;
+        let (_, _, base, off) = best?;
         let chunk = self.chunks.get_mut(&base)?;
         let e = chunk.free.remove(&off)?;
         if e.len > len {
@@ -870,10 +879,20 @@ impl State {
 
     /// R1: the arena chunks that hold no block, removed and moved to `releasing`.
     fn take_empty_chunks(&mut self) -> Vec<Buffer> {
-        let empty: Vec<u64> =
-            self.chunks.iter().filter(|(_, c)| c.used == 0).map(|(&b, _)| b).collect();
+        self.take_empty_chunks_over(0)
+    }
+
+    /// R1: empty arena chunks, largest first, removed and moved to `releasing` until the cached
+    /// bytes plus the arena's free bytes are at most `cap` (or no empty chunk is left).
+    fn take_empty_chunks_over(&mut self, cap: u64) -> Vec<Buffer> {
+        let mut empty: Vec<(u64, u64)> =
+            self.chunks.iter().filter(|(_, c)| c.used == 0).map(|(&b, c)| (c.size, b)).collect();
+        empty.sort_unstable_by(|a, b| b.cmp(a));
         let mut out = Vec::with_capacity(empty.len());
-        for base in empty {
+        for (_, base) in empty {
+            if self.cached_bytes + self.arena_idle() <= cap {
+                break;
+            }
             let chunk = self.chunks.remove(&base).expect("an empty chunk");
             self.arena_bytes -= chunk.size;
             self.releasing_bytes += chunk.size;
@@ -905,9 +924,11 @@ pub const ARENA_CHUNK_ENV: &str = "SP1_METAL_ARENA_CHUNK_BYTES";
 /// R1: device blocks of at least this many bytes come from the arena: 64 MiB.
 pub const ARENA_MIN_BYTES: u64 = 64 << 20;
 
-/// R1: the default arena chunk size: 4 GiB (the largest per-shard tensor at 2^28; the R1 note's
-/// simulation of 2, 4 and 6 GiB chunks at both settings).
-pub const ARENA_CHUNK_BYTES: u64 = 4 << 30;
+/// R1: the default arena chunk size: 512 MiB. Of the sizes the R1 note simulated on recorded
+/// allocation traces (256 MiB to 4 GiB), it gave the lowest resident peaks at the 2^28 setting,
+/// at the 16 GiB budget and in the Groth16 helper together (4 GiB chunks raised the helper's
+/// peak by ~1 GiB, measured).
+pub const ARENA_CHUNK_BYTES: u64 = 512 << 20;
 
 /// R1: whether blocks of at least [`ARENA_MIN_BYTES`] come from the arena ([`ARENA_ENV`]; read
 /// once).
@@ -1093,7 +1114,7 @@ fn alloc_from_arena(
     stream: Option<StreamKey>,
 ) -> ArenaAlloc {
     let mut s = state();
-    if let Some((base, off, freed_on)) = s.arena_take(class) {
+    if let Some((base, off, freed_on)) = s.arena_take(class, stream) {
         let region = arena_region(&s, base, off, bytes, class);
         addr::insert(region.clone());
         s.live.insert(
@@ -1154,7 +1175,7 @@ fn alloc_from_arena(
     s.counters.fresh_bytes += size;
     s.phase.fresh_bytes += size;
     // Best fit again: another thread may have freed a closer range meanwhile.
-    let (base, off, freed_on) = s.arena_take(class).expect("a new chunk holds the block");
+    let (base, off, freed_on) = s.arena_take(class, stream).expect("a new chunk holds the block");
     let region = arena_region(&s, base, off, bytes, class);
     addr::insert(region.clone());
     s.live.insert(
@@ -1265,11 +1286,13 @@ pub fn release_cached() -> u64 {
     release_moved(all)
 }
 
-/// R1: releases the arena chunks that hold no block (once every stream is idle); returns the
-/// bytes released. The server calls it after each proof, so the arena holds between proofs only
-/// the chunks of blocks that outlive a proof.
+/// R1: releases arena chunks that hold no block, largest first, until the cache and the
+/// arena's free ranges together hold at most the cache cap (once every stream is idle); returns
+/// the bytes released. The server calls it after each proof, so the freed memory kept between
+/// proofs is bounded by the cap, as the cache's was.
 pub fn trim_pool() -> u64 {
-    let empty = state().take_empty_chunks();
+    let cap = budget::budget().map_or(0, |b| b.pool_cap);
+    let empty = state().take_empty_chunks_over(cap);
     release_moved(empty)
 }
 

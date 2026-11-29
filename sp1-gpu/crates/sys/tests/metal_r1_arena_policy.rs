@@ -122,12 +122,19 @@ fn blocks_are_carved_best_fit_and_freed_ranges_merge() {
     let s = alloc::stats();
     assert_eq!((s.arena_chunks, s.arena_bytes), (2, 576 * MIB));
     free(big, 1);
-    // The trim releases the empty chunks, after a drain.
+    // The trim releases empty chunks, largest first, until the cache and the arena's free
+    // ranges fit the cache cap (here 256 MiB: the 320 MiB chunk goes, the 256 MiB one stays),
+    // after a drain.
+    budget::set_pool_cap_default(Some(256 * MIB));
     take_calls();
-    assert_eq!(alloc::trim_pool(), 576 * MIB);
+    assert_eq!(alloc::trim_pool(), 320 * MIB);
     assert_eq!(take_calls(), vec![Call::SynchronizeAll]);
+    assert_eq!(alloc::stats().arena_bytes, 256 * MIB);
+    assert_eq!(alloc::trim_pool(), 0, "within the cap");
+    budget::set_pool_cap_default(Some(0));
+    assert_eq!(alloc::trim_pool(), 256 * MIB);
     assert_eq!(alloc::stats().arena_chunks, 0);
-    assert_eq!(alloc::trim_pool(), 0);
+    budget::set_pool_cap_default(None);
 }
 
 #[test]
@@ -171,6 +178,31 @@ fn a_range_is_taken_in_the_order_of_every_stream_that_freed_it() {
     let f = malloc(64 * MIB, 5);
     assert!(take_calls().iter().all(|c| !matches!(c, Call::OrderAfter { signaler: 4, .. })));
     free(f, 5);
+    alloc::release_cached();
+}
+
+#[test]
+fn a_range_no_other_stream_freed_is_preferred_to_a_tighter_one() {
+    let _g = setup();
+    let a = malloc(64 * MIB, 1);
+    let b = malloc(64 * MIB, 1);
+    let c = malloc(64 * MIB, 1);
+    let (base, _) = chunk_of(a);
+    // [0, 64) freed by stream 2, [128, 256) by stream 1 (merged with the never-used tail).
+    free(a, 2);
+    free(c, 1);
+    take_calls();
+    // On stream 1 the 128 MiB range needs no wait: it wins over the exact 64 MiB one.
+    let d = malloc(64 * MIB, 1);
+    assert_eq!(chunk_of(d), (base, 128 * MIB));
+    assert!(take_calls().is_empty(), "no cross-stream wait");
+    // On stream 3 every range needs a wait: plain best fit, the 64 MiB range of stream 2.
+    let e = malloc(64 * MIB, 3);
+    assert_eq!(chunk_of(e), (base, 0));
+    assert_eq!(take_calls(), vec![Call::OrderAfter { waiter: 3, signaler: 2 }]);
+    for (p, st) in [(b, 1), (d, 1), (e, 3)] {
+        free(p, st);
+    }
     alloc::release_cached();
 }
 

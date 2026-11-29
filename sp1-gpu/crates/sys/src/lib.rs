@@ -413,7 +413,8 @@ pub fn metal_trim_pool() -> Option<String> {
     let r = metal::residency::stats();
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     Some(format!(
-        "arena {}; trimmed {:.2} GiB; now {} chunks {:.2} GiB ({:.2} GiB in use); since start: \
+        "arena {}; trimmed {:.2} GiB; now {} chunks {:.2} GiB ({:.2} GiB in use), GPU-resident \
+         {:.2} GiB; since start: \
          fresh {} ({:.2} GiB), reused {} ({:.2} GiB), arena blocks {} ({:.2} GiB), chunks \
          created {} ({:.2} GiB) released {} ({:.2} GiB), over-cap releases {} ({:.2} GiB, \
          {:.3} s), residency commits {} ({:.3} s)",
@@ -422,6 +423,7 @@ pub fn metal_trim_pool() -> Option<String> {
         m.arena_chunks,
         gib(m.arena_bytes),
         gib(m.arena_live_bytes),
+        gib(m.resident_bytes),
         c.fresh_allocs,
         gib(c.fresh_bytes),
         c.reused_allocs,
