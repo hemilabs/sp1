@@ -601,6 +601,16 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 | Groth16 helper prestart | CUDA prestarts `groth16_gpu_helper` (`prestart.rs`) | not ported for the Metal helper (would hold the R1CS, +4.4 GiB, during the shrink+wrap STARK; owner decision, opt-in only by P4) | W6 lead (owner decision in `notes/G16.md`) |
 | Closes §2 "Added at the W5 gate": MSM host-input registration when Metal refuses the pages; MSM error path | n/a | unbacked registration removed before the copy (test `refused_registrations_fall_back_to_copies_and_are_not_kept`); a failed MSM drains its stream before unregistering its inputs | closed by G16 |
 
+### O2 (`notes/O2.md`, W6; fewer host waits)
+
+| Feature | CUDA / HIP / SYCL | Metal (O2) | Parity item |
+|---|---|---|---|
+| `logup_gkr_device_rounds()` default | CUDA/HIP 1, SYCL 0; the prover then needs `SP1_GPU_GKR_DEVICE_ROUNDS=1` | 1 on `DEVICE_ROUNDS_VERIFIED_CHIPS` (`Apple M5*`, rule P5), else 0; `SP1_METAL_GKR_DEVICE_ROUNDS=0/1/auto` overrides (bad value: host rounds, message). Supersedes the Metal column of the §1 rows "`logup_gkr_device_rounds`" (0) and "LogUp-GKR device rounds" (opt-in) | P1-M14 / O2 owner pack on M1-M4 (`scratch/sp1/W6/O2/m2pack`) |
+| `SP1_GPU_GKR_DEVICE_ROUNDS` | opt-in (`1` enables) | unset: the backend's `logup_gkr_device_rounds()` decides; `1`: keep; other values: host rounds | none (Metal arm, H3) |
+| FRI commit-phase readback order | read `g(..,0)`, then transpose + commit + read root (2 waits per round) | transpose + commit launched before the read (1 wait per round); same transcript and bytes | none (Metal arm) |
+| FRI query openings | read back per round (2 waits per round) | every round launched, then all read (1 wait); same bytes | none (Metal arm) |
+| `CudaTcsProver` deferred calls (`commit_tensors_deferred`/`finish_commit`, `prove_openings_at_*_deferred`/`finish_openings`, `compute_openings_at_indices_deferred`) | n/a (new trait methods) | used by the Metal arms above; the immediate calls are deferred + finish on every backend (same launches and copies, same order) | none; ungated behaviour-identical refactor (owner decision, `notes/O2.md`) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

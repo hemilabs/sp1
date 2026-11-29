@@ -1354,3 +1354,20 @@ Medians; ranges in the note. Peak GPU-resident of the helper 4.29 GiB in every M
 helper (B5's protocol, 6+6 interleaved): wall 7.271 → **5.201 s**, solve 3.361 → 1.702 s, "Generating proof" 5.506 →
 3.986 s. Cold PSOs (`MTL_SHADER_CACHE_SIZE=0`): standalone helper 17.29 s → **12.09-12.13 s**. The PLAN W5 goal
 "under 5 s" is still not met (5.25 s warm gnark phase).
+
+## O2: fewer host waits (W6, 2026-11-29; `notes/O2.md`)
+
+Interleaved A/B, zkop-mix(3202) compressed `stark_secs` through V8's worker benchmark, one process per run
+under exclusive `gpu-run --huge`, 3 processes x 3 scored proofs per arm after a discarded warm-up process.
+A = `zkminer/metal` `8fe528111`, B = `sp1metal/O2` (device GKR rounds by default on M5, batched FRI
+commit-phase and query readbacks). Load average 2-10 (other W6 agents), not a quiet machine.
+
+| setting | A median (range) | B median (range) | B vs A | host waits/proof A -> B | GPU-resident peak A / B | `phys_footprint` max A / B |
+|---|---|---|---|---|---|---|
+| 2^28 (32-48 GB tier) | 18.651 s (18.473-18.772) | **17.347 s** (17.220-17.492) | -6.99 % | 13,470 -> 3,572 | 16.86 / 16.86 GiB | 20.21 / 20.19 GiB |
+| 16 GiB (24 GB tier) | 23.628 s (23.567-32.117) | **21.328 s** (21.299-22.652) | -9.73 % | 26,508 -> 6,963 | 12.86 / 12.86 GiB | 15.22 / 14.99 GiB |
+
+GPU idle per proof (timeline, proofs 2-3): 2^28 7.31 -> 5.95 s, 16 GiB 6.74 -> 3.99 s; GPU busy +0.28 /
++0.48 s (the device finalize). The FRI part alone (B with `SP1_METAL_GKR_DEVICE_ROUNDS=0`): 18.338 s
+(-1.68 %) and 23.153 s (-2.01 %).
+
