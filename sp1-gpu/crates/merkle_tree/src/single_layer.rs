@@ -1140,6 +1140,121 @@ mod tests {
         .await;
     }
 
+    /// O2: the deferred calls (`commit_tensors_deferred` / `finish_commit`,
+    /// `prove_openings_at_{indices,windows}_deferred` / `finish_openings`,
+    /// `compute_openings_at_indices_deferred`) give what the immediate ones give, when several
+    /// commitments and openings are launched before any is read back and then read in another
+    /// order (basefold's FRI rounds on Metal), for full and truncated trees, with both hashes.
+    #[tokio::test]
+    async fn test_deferred_calls_match_the_immediate_ones() {
+        async fn check<P: CudaTcsProver<GC>, GC: IopCtx<F = SP1Field>>(
+            prover: &P,
+            scope: &TaskScope,
+        ) where
+            GC::Digest: PartialEq + std::fmt::Debug,
+        {
+            let shapes = [(8usize, 10usize), (45, 12), (16, 16), (200, 15), (3, 1), (5, 0)];
+            let tensors = shapes
+                .iter()
+                .enumerate()
+                .map(|(k, &(width, log_height))| {
+                    let host: Vec<SP1Field> = (0..width << log_height)
+                        .map(|i| {
+                            SP1Field::from_canonical_u32(
+                                ((i + 977 * k) as u32).wrapping_mul(2654435761) >> 2,
+                            )
+                        })
+                        .collect();
+                    sp1_gpu_cudart::DeviceTensor::from_host(
+                        &Tensor::from(host).reshape([width, 1 << log_height]),
+                        scope,
+                    )
+                    .unwrap()
+                    .into_inner()
+                })
+                .collect::<Vec<_>>();
+            let immediate =
+                tensors.iter().map(|t| prover.commit_tensors(t).unwrap()).collect::<Vec<_>>();
+            // Launch every commitment, then read them back last to first.
+            let pending = tensors
+                .iter()
+                .map(|t| prover.commit_tensors_deferred(t).unwrap())
+                .collect::<Vec<_>>();
+            let mut deferred =
+                pending.into_iter().rev().map(|p| prover.finish_commit(p)).collect::<Vec<_>>();
+            deferred.reverse();
+            for (k, ((root, data), (root2, data2))) in immediate.iter().zip(&deferred).enumerate() {
+                assert_eq!(root, root2, "shape {:?}", shapes[k]);
+                assert_eq!((data.1, data.2, data.3), (data2.1, data2.2, data2.3));
+            }
+            // Openings: launch all (paths and values of every tensor), then read them back.
+            let queries = |height: usize| {
+                [0usize, 42, 7, height - 1, 43, 5].iter().map(|&i| i % height).collect::<Vec<_>>()
+            };
+            let mut launched = vec![];
+            for (tensor, (_, data)) in tensors.iter().zip(&deferred) {
+                let indices = queries(tensor.sizes()[1]);
+                let values = prover.compute_openings_at_indices_deferred(tensor, &indices);
+                let paths =
+                    prover.prove_openings_at_indices_deferred(data, tensor, &indices).unwrap();
+                launched.push((values, paths, indices));
+            }
+            for (k, ((values, paths, indices), (tensor, (_, data)))) in
+                launched.into_iter().zip(tensors.iter().zip(&immediate)).enumerate()
+            {
+                let paths = prover.finish_openings(paths);
+                let values = sp1_gpu_cudart::DeviceTensor::from_raw(values).to_host().unwrap();
+                let want = prover.prove_openings_at_indices(data, tensor, &indices).unwrap();
+                assert_eq!(paths.paths, want.paths, "shape {:?}", shapes[k]);
+                assert_eq!(paths.merkle_root, want.merkle_root);
+                assert_eq!(
+                    (paths.log_tensor_height, paths.width),
+                    (want.log_tensor_height, want.width)
+                );
+                assert_eq!(values, prover.compute_openings_at_indices(tensor, &indices));
+            }
+            // The windowed form (basefold's host codewords): one window per query.
+            let (tensor, (_, data)) = (&tensors[3], &immediate[3]);
+            let window = 1usize << data.0.truncated_levels();
+            let indices = queries(tensor.sizes()[1]);
+            let starts = indices.iter().map(|&i| i / window * window).collect::<Vec<_>>();
+            let host = sp1_gpu_cudart::DeviceTensor::from_raw(tensor.clone())
+                .to_host()
+                .unwrap()
+                .into_buffer()
+                .into_vec();
+            let (width, height) = (tensor.sizes()[0], tensor.sizes()[1]);
+            let rows = indices.len() * window;
+            let mut leaves = vec![SP1Field::zero(); width * rows];
+            for (q, &start) in starts.iter().enumerate() {
+                for c in 0..width {
+                    for t in 0..window {
+                        leaves[c * rows + q * window + t] = host[c * height + start + t];
+                    }
+                }
+            }
+            let leaves = sp1_gpu_cudart::DeviceTensor::from_host(
+                &Tensor::from(leaves).reshape([width, rows]),
+                scope,
+            )
+            .unwrap()
+            .into_inner();
+            let window_rows = (0..indices.len()).map(|q| q * window).collect::<Vec<_>>();
+            let pending = prover
+                .prove_openings_at_windows_deferred(data, &leaves, &window_rows, &indices)
+                .unwrap();
+            let want =
+                prover.prove_openings_at_windows(data, &leaves, &window_rows, &indices).unwrap();
+            assert_eq!(prover.finish_openings(pending).paths, want.paths);
+        }
+
+        run_in_place(|scope| async move {
+            check(&Poseidon2SP1Field16CudaProver::new(&scope), &scope).await;
+            check(&Poseidon2Bn254CudaProver::new(&scope), &scope).await;
+        })
+        .await;
+    }
+
     /// The wrap's BN254 Merkle tree against the CPU prover's: commitments, paths and openings, for
     /// widths that pack into full and partial BN254 elements (8 values each) and fill the sponge's
     /// rate (2) fully or partly.
