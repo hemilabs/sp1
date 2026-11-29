@@ -64,6 +64,11 @@ fn take_calls() -> Vec<Call> {
 fn setup() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // R1: these tests are of the per-block cache, which serves every block with the arena off
+    // (heap mode's default) and the blocks under 64 MiB with it on; the arena has its own tests
+    // (`metal_r1_arena.rs`, `metal_r1_arena_policy.rs`).
+    std::env::set_var(alloc::ARENA_ENV, "0");
+    assert!(!alloc::arena_enabled());
     alloc::set_stream_order(&RECORDER);
     budget::set_limit_override(None);
     budget::set_scope_override(Some(BudgetScope::Allocator));

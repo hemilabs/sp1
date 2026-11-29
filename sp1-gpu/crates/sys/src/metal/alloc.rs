@@ -21,6 +21,26 @@
 //! - a freed block is kept while the cache holds at most [`super::budget::POOL_CAP_ENV`] bytes,
 //!   else released.
 //!
+//! **Arena (R1).** A fresh buffer's pages are populated and wired when the residency set is next
+//! committed: about 19 ms per GiB on an M5 Max, against ~0 for a block that is reused
+//! (`tests/metal_r1_residency_cost.rs`; re-adding an already populated buffer to the set costs
+//! microseconds). At the 2^28 setting the per-shard tensors (64 MiB to 4 GiB, in ~45 size
+//! classes) overflowed the 4 GiB cache cap, and cached blocks of one size could not serve the
+//! next stage's other sizes, so every core shard released and re-created ~13 GiB of buffers and
+//! the commits idled the GPU for ~2.5 s per proof. So blocks of at least [`ARENA_MIN_BYTES`]
+//! ([`arena_enabled`], `SP1_METAL_POOL_ARENA`) are carved out of a few large shared buffers, the
+//! chunks (at least [`ARENA_CHUNK_BYTES`] each, or the block's own size when it is larger), best
+//! fit, with freed ranges merged with their free neighbours. A block is a region of its chunk at
+//! an offset (`Region::buffer_offset`): kernels reach it by GPU address, copies and fills by
+//! buffer and offset, and residency is the chunk's (it joined the set once, when it was
+//! created). A freed range remembers the streams that freed it and is taken in their order, as a
+//! cached block is. Free memory inside chunks counts as GPU-resident (as cached blocks do) and as
+//! free for `cuda_mem_get_info` (as cached blocks do). Chunks that hold no block are released
+//! when the cache is (drains, `release_cached`, `cuda_free_live_blocks`), under budget pressure,
+//! and after each proof ([`trim_pool`], called by the server), so the memory held between proofs
+//! is no more than before. Because freed memory is reused across sizes, the resident peak is
+//! lower than with per-size caching (R1 note: 2^28 15.78 -> about 14.3 GiB simulated).
+//!
 //! **No double cache.** `sp1-gpu-cudart` keeps a per-stream cache of blocks up to 1 MiB in front
 //! of `cuda_malloc_async` (`cuda/src/stream.rs` `small_blocks`); those blocks stay live here.
 //! This allocator has no per-stream cache of its own: it sees only the blocks cudart frees, and
@@ -472,6 +492,27 @@ struct Live {
     region: Arc<Region>,
     /// From `cuda_malloc_async` (freed by `cuda_free_live_blocks`).
     is_async: bool,
+    /// R1: the base GPU address of the arena chunk that holds it (the block is
+    /// `region.buffer_offset..+region.capacity` of the chunk), or `None` for a block of its own.
+    chunk: Option<u64>,
+}
+
+/// R1: a free range of an arena chunk.
+struct Extent {
+    len: u64,
+    /// The streams whose work enqueued before they freed (part of) it may still use it; taking
+    /// it orders the taker after each (as a cached block's `freed_on`).
+    freed_on: Vec<StreamKey>,
+}
+
+/// R1: an arena chunk: one shared buffer that large blocks are carved out of.
+struct Chunk {
+    buffer: Buffer,
+    size: u64,
+    /// Bytes handed out.
+    used: u64,
+    /// Free ranges by offset, never adjacent (merged on free).
+    free: BTreeMap<u64, Extent>,
 }
 
 /// Peaks and counts of one phase (see [`begin_phase`]).
@@ -517,6 +558,10 @@ struct State {
     counters: Counters,
     /// After `cuda_free_live_blocks`: `cuda_free_async` of an unknown pointer does nothing.
     live_blocks_freed: bool,
+    /// R1: the arena chunks by base GPU address, their total size, and the bytes handed out.
+    chunks: BTreeMap<u64, Chunk>,
+    arena_bytes: u64,
+    arena_live_bytes: u64,
     phase: PhaseStats,
     /// The last [`PHASE_HISTORY`] ended phases.
     phases: VecDeque<PhaseStats>,
@@ -549,6 +594,15 @@ pub struct Counters {
     pub failures: u64,
     /// `cuda_host_register` calls that Metal refused to wrap (accepted without a buffer).
     pub unbacked_registrations: u64,
+    /// R1: device blocks carved out of arena chunks, and their bytes (also counted as reused
+    /// when the range had been used before, as fresh when it came with a new chunk).
+    pub arena_allocs: u64,
+    pub arena_alloc_bytes: u64,
+    /// R1: arena chunks created and their bytes; chunks released and their bytes.
+    pub arena_chunks_created: u64,
+    pub arena_chunk_bytes: u64,
+    pub arena_chunks_released: u64,
+    pub arena_released_bytes: u64,
 }
 
 /// What a fresh buffer is charged against the budget ([`State::fresh_charge`]): `own` on the
@@ -577,6 +631,7 @@ impl State {
     fn resident(&self) -> u64 {
         self.live_device_bytes
             + self.cached_bytes
+            + self.arena_idle()
             + self.host_bytes
             + self.registered_bytes
             + self.releasing_bytes
@@ -753,12 +808,139 @@ impl State {
         victims
     }
 
-    /// Every cached block, moved to `releasing`.
+    /// Every cached block and every empty arena chunk, moved to `releasing`.
     fn drain(&mut self) -> Vec<Buffer> {
         let cache = std::mem::take(&mut self.cache);
         self.releasing_bytes += self.cached_bytes;
         self.cached_bytes = 0;
-        cache.into_values().flatten().map(|c| c.buffer).collect()
+        let mut all: Vec<Buffer> = cache.into_values().flatten().map(|c| c.buffer).collect();
+        all.extend(self.take_empty_chunks());
+        all
+    }
+
+    /// R1: the bytes of the arena chunks that are not handed out.
+    fn arena_idle(&self) -> u64 {
+        self.arena_bytes - self.arena_live_bytes
+    }
+
+    /// R1: a range of `len` bytes from the arena, best fit (the smallest free range that holds
+    /// it; the lowest chunk and offset among equals), handed out: `(chunk base, offset, streams
+    /// that freed it)`.
+    fn arena_take(&mut self, len: u64) -> Option<(u64, u64, Vec<StreamKey>)> {
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&base, chunk) in &self.chunks {
+            for (&off, e) in &chunk.free {
+                if e.len >= len && best.is_none_or(|(l, _, _)| e.len < l) {
+                    best = Some((e.len, base, off));
+                }
+            }
+        }
+        let (_, base, off) = best?;
+        let chunk = self.chunks.get_mut(&base)?;
+        let e = chunk.free.remove(&off)?;
+        if e.len > len {
+            chunk.free.insert(off + len, Extent { len: e.len - len, freed_on: e.freed_on.clone() });
+        }
+        chunk.used += len;
+        self.arena_live_bytes += len;
+        Some((base, off, e.freed_on))
+    }
+
+    /// R1: returns `[off, off + len)` of the chunk at `base`, freed in the order of `freer`
+    /// (`None`: no work may still use it), merged with its free neighbours.
+    fn arena_put(&mut self, base: u64, off: u64, len: u64, freer: Option<StreamKey>) {
+        let Some(chunk) = self.chunks.get_mut(&base) else { return };
+        chunk.used -= len;
+        self.arena_live_bytes -= len;
+        let mut start = off;
+        let mut e = Extent { len, freed_on: freer.into_iter().collect() };
+        let prev = chunk.free.range(..off).next_back().map(|(&o, p)| (o, p.len));
+        if let Some((o, l)) = prev.filter(|&(o, l)| o + l == off) {
+            let p = chunk.free.remove(&o).expect("the previous range");
+            e.len += l;
+            merge_streams(&mut e.freed_on, p.freed_on);
+            start = o;
+        }
+        if let Some(next) = chunk.free.remove(&(off + len)) {
+            e.len += next.len;
+            merge_streams(&mut e.freed_on, next.freed_on);
+        }
+        chunk.free.insert(start, e);
+    }
+
+    /// R1: the arena chunks that hold no block, removed and moved to `releasing`.
+    fn take_empty_chunks(&mut self) -> Vec<Buffer> {
+        let empty: Vec<u64> =
+            self.chunks.iter().filter(|(_, c)| c.used == 0).map(|(&b, _)| b).collect();
+        let mut out = Vec::with_capacity(empty.len());
+        for base in empty {
+            let chunk = self.chunks.remove(&base).expect("an empty chunk");
+            self.arena_bytes -= chunk.size;
+            self.releasing_bytes += chunk.size;
+            self.counters.arena_chunks_released += 1;
+            self.counters.arena_released_bytes += chunk.size;
+            out.push(chunk.buffer);
+        }
+        out
+    }
+}
+
+/// R1: adds the streams of `more` to `into`, once each.
+fn merge_streams(into: &mut Vec<StreamKey>, more: Vec<StreamKey>) {
+    for k in more {
+        if !into.contains(&k) {
+            into.push(k);
+        }
+    }
+}
+
+/// R1: the arena's switch: `auto` (the default) uses it in residency-set mode (the verified
+/// chips) and not in heap mode; `1`/`on`/`true` and `0`/`off`/`false` force it.
+pub const ARENA_ENV: &str = "SP1_METAL_POOL_ARENA";
+
+/// R1: the size of an arena chunk in bytes (same suffixes as the budget), default
+/// [`ARENA_CHUNK_BYTES`]. A block larger than it gets a chunk of its own size.
+pub const ARENA_CHUNK_ENV: &str = "SP1_METAL_ARENA_CHUNK_BYTES";
+
+/// R1: device blocks of at least this many bytes come from the arena: 64 MiB.
+pub const ARENA_MIN_BYTES: u64 = 64 << 20;
+
+/// R1: the default arena chunk size: 4 GiB (the largest per-shard tensor at 2^28; the R1 note's
+/// simulation of 2, 4 and 6 GiB chunks at both settings).
+pub const ARENA_CHUNK_BYTES: u64 = 4 << 30;
+
+/// R1: whether blocks of at least [`ARENA_MIN_BYTES`] come from the arena ([`ARENA_ENV`]; read
+/// once).
+pub fn arena_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var(ARENA_ENV).ok().as_deref().map(str::trim) {
+        Some("1") | Some("on") | Some("true") => true,
+        Some("0") | Some("off") | Some("false") => false,
+        _ => super::residency::mode() == super::residency::Mode::Set,
+    })
+}
+
+/// R1: the arena chunk size ([`ARENA_CHUNK_ENV`], at least [`ARENA_MIN_BYTES`]; read once).
+pub fn arena_chunk_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var(ARENA_CHUNK_ENV)
+            .ok()
+            .and_then(|v| budget::parse_bytes(&v))
+            .unwrap_or(ARENA_CHUNK_BYTES)
+            .max(ARENA_MIN_BYTES)
+    })
+}
+
+/// R1: the allocator's device-block traffic on the SP1_METAL_TIMELINE timeline (for the churn
+/// analysis, `sp1-gpu/tools/metal/r1/`): `kind` "h" a cache hit, "p" a pressure reuse, "n" a fresh
+/// block, "a" an arena block (`bytes`: the request's size class), "c" a new arena chunk (its
+/// size), "f" a free into the cache or the arena, "x" a free released at once (`bytes`: the
+/// block's size); the count field is the block's GPU address. Pinned host memory: "H+"/"H-"
+/// (bytes, CPU address); registered host memory "G+"/"G-".
+fn trace_block(kind: &str, bytes: u64, addr: u64) {
+    if super::timeline::timeline_enabled() {
+        super::timeline::buffer_event(kind, bytes, addr, super::timeline::now_ns());
     }
 }
 
@@ -791,7 +973,16 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
         return Err(AllocError::TooLarge { bytes, max_buffer_length: budget.max_buffer_length });
     };
     let mut drained = false;
+    // R1: blocks of at least ARENA_MIN_BYTES come from the arena while it can make chunks.
+    let mut use_arena = class >= ARENA_MIN_BYTES && arena_enabled();
     loop {
+        if use_arena {
+            match alloc_from_arena(device, &budget, bytes, class, stream) {
+                ArenaAlloc::Done(region) => return Ok(region),
+                ArenaAlloc::Retry => continue,
+                ArenaAlloc::Fallback => use_arena = false,
+            }
+        }
         let mut s = state();
         let mut charge = Charge { own: class, device: class, max_new_heap: u64::MAX };
         let taken = match s.take_close(class) {
@@ -808,7 +999,10 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
         if let Some(((size, cached), pressure)) = taken {
             let region = Arc::new(device_region(cached.buffer, bytes, size));
             addr::insert(region.clone());
-            s.live.insert(region.gpu, Live { region: region.clone(), is_async: stream.is_some() });
+            s.live.insert(
+                region.gpu,
+                Live { region: region.clone(), is_async: stream.is_some(), chunk: None },
+            );
             s.live_device_bytes += size;
             s.counters.reused_allocs += 1;
             s.counters.reused_bytes += size;
@@ -816,6 +1010,7 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
             s.phase.reused_bytes += size;
             s.note_peaks(device);
             drop(s);
+            trace_block(if pressure { "p" } else { "h" }, class, region.gpu);
             match (cached.freed_on, stream) {
                 (Some(freer), Some(taker)) if freer != taker => {
                     stream_order().order_after(taker, freer)
@@ -826,7 +1021,10 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
             return Ok(region);
         }
         if !s.fits_charge(charge, &budget, device) {
-            let victims = s.evict_for(charge, &budget, device);
+            let mut victims = s.evict_for(charge, &budget, device);
+            if victims.is_empty() {
+                victims = s.take_empty_chunks();
+            }
             if victims.is_empty() {
                 s.counters.failures += 1;
                 let in_use = s.in_use(&budget, device);
@@ -860,14 +1058,143 @@ pub fn alloc_device(bytes: u64, stream: Option<StreamKey>) -> Result<Arc<Region>
         let mut s = state();
         addr::insert(region.clone());
         s.pending_bytes -= pending;
-        s.live.insert(region.gpu, Live { region: region.clone(), is_async: stream.is_some() });
+        s.live.insert(
+            region.gpu,
+            Live { region: region.clone(), is_async: stream.is_some(), chunk: None },
+        );
         s.live_device_bytes += class;
         s.counters.fresh_allocs += 1;
         s.counters.fresh_bytes += class;
         s.phase.fresh_bytes += class;
         s.note_peaks(device);
+        drop(s);
+        trace_block("n", class, region.gpu);
         return Ok(region);
     }
+}
+
+/// What [`alloc_from_arena`] did.
+enum ArenaAlloc {
+    Done(Arc<Region>),
+    /// Memory was released to make room: try again.
+    Retry,
+    /// No chunk can be made for the block (budget or Metal): allocate it on its own.
+    Fallback,
+}
+
+/// R1: a block of `class` bytes (`bytes` requested) from the arena: a free range of a chunk,
+/// else a new chunk of [`arena_chunk_bytes`] (or the block's size, when it is larger or only that
+/// fits the budget).
+fn alloc_from_arena(
+    device: &Device,
+    budget: &Budget,
+    bytes: u64,
+    class: u64,
+    stream: Option<StreamKey>,
+) -> ArenaAlloc {
+    let mut s = state();
+    if let Some((base, off, freed_on)) = s.arena_take(class) {
+        let region = arena_region(&s, base, off, bytes, class);
+        addr::insert(region.clone());
+        s.live.insert(
+            region.gpu,
+            Live { region: region.clone(), is_async: stream.is_some(), chunk: Some(base) },
+        );
+        s.live_device_bytes += class;
+        s.counters.arena_allocs += 1;
+        s.counters.arena_alloc_bytes += class;
+        s.counters.reused_allocs += 1;
+        s.counters.reused_bytes += class;
+        s.phase.reused_bytes += class;
+        s.note_peaks(device);
+        drop(s);
+        trace_block("a", class, region.gpu);
+        order_after_freers(stream, freed_on);
+        return ArenaAlloc::Done(region);
+    }
+    // A new chunk: the chunk size when it fits the budget, else the block's own size.
+    let wanted = arena_chunk_bytes().max(class).min(budget.max_buffer_length);
+    let mut size = wanted;
+    let mut charge = s.fresh_charge(size, budget, device);
+    if !s.fits_charge(charge, budget, device) && size > class {
+        size = class;
+        charge = s.fresh_charge(size, budget, device);
+    }
+    if !s.fits_charge(charge, budget, device) {
+        // Empty chunks first (they hold nothing), then the normal path (which evicts cached
+        // blocks or refuses).
+        let victims = s.take_empty_chunks();
+        drop(s);
+        if victims.is_empty() {
+            return ArenaAlloc::Fallback;
+        }
+        release_moved(victims);
+        return ArenaAlloc::Retry;
+    }
+    let pending = charge.pending();
+    s.pending_bytes += pending;
+    drop(s);
+    let Some(buffer) = new_shared_buffer(device, size, charge.max_new_heap) else {
+        state().pending_bytes -= pending;
+        return ArenaAlloc::Fallback;
+    };
+    // Still counted as pending, so that a concurrent budget check sees these bytes.
+    observe_created(&buffer);
+    let base = buffer.gpu_address();
+    trace_block("c", size, base);
+    let mut s = state();
+    s.pending_bytes -= pending;
+    let mut free = BTreeMap::new();
+    free.insert(0, Extent { len: size, freed_on: Vec::new() });
+    s.chunks.insert(base, Chunk { buffer, size, used: 0, free });
+    s.arena_bytes += size;
+    s.counters.arena_chunks_created += 1;
+    s.counters.arena_chunk_bytes += size;
+    s.counters.fresh_allocs += 1;
+    s.counters.fresh_bytes += size;
+    s.phase.fresh_bytes += size;
+    // Best fit again: another thread may have freed a closer range meanwhile.
+    let (base, off, freed_on) = s.arena_take(class).expect("a new chunk holds the block");
+    let region = arena_region(&s, base, off, bytes, class);
+    addr::insert(region.clone());
+    s.live.insert(
+        region.gpu,
+        Live { region: region.clone(), is_async: stream.is_some(), chunk: Some(base) },
+    );
+    s.live_device_bytes += class;
+    s.counters.arena_allocs += 1;
+    s.counters.arena_alloc_bytes += class;
+    s.note_peaks(device);
+    drop(s);
+    trace_block("a", class, region.gpu);
+    order_after_freers(stream, freed_on);
+    ArenaAlloc::Done(region)
+}
+
+/// R1: orders a block's new user (`stream`; `None`: the host, synchronously) after every stream
+/// that freed its range.
+fn order_after_freers(stream: Option<StreamKey>, freed_on: Vec<StreamKey>) {
+    for freer in freed_on {
+        match stream {
+            Some(taker) if taker != freer => stream_order().order_after(taker, freer),
+            Some(_) => {}
+            None => stream_order().synchronize(freer),
+        }
+    }
+}
+
+/// R1: the region of `[off, off + class)` of the chunk at `base` (`bytes` requested).
+fn arena_region(s: &State, base: u64, off: u64, bytes: u64, class: u64) -> Arc<Region> {
+    let chunk = &s.chunks[&base];
+    Arc::new(Region {
+        gpu: base + off,
+        cpu: chunk.buffer.contents() as usize + off as usize,
+        buffer: chunk.buffer.clone(),
+        kind: RegionKind::Device,
+        buffer_offset: off,
+        len: bytes,
+        capacity: class,
+    })
 }
 
 fn device_region(buffer: Buffer, len: u64, capacity: u64) -> Region {
@@ -901,16 +1228,26 @@ pub fn free_device(gpu: u64, stream: Option<StreamKey>) -> Result<(), AllocError
     addr::remove(gpu);
     let size = live.region.capacity;
     s.live_device_bytes -= size;
+    if let Some(base) = live.chunk {
+        // R1: back to its arena chunk.
+        s.arena_put(base, live.region.buffer_offset, size, stream);
+        drop(s);
+        trace_block("f", size, gpu);
+        return Ok(());
+    }
     let cap = budget::budget().map_or(0, |b| b.pool_cap);
     let buffer = live.region.buffer.clone();
     drop(live);
     if s.cached_bytes + size <= cap {
         s.cache.entry(size).or_default().push(Cached { buffer, freed_on: stream });
         s.cached_bytes += size;
+        drop(s);
+        trace_block("f", size, gpu);
         return Ok(());
     }
     s.releasing_bytes += size;
     drop(s);
+    trace_block("x", size, gpu);
     let t = Instant::now();
     release_moved(vec![buffer]);
     let waited = t.elapsed().as_nanos() as u64;
@@ -921,10 +1258,19 @@ pub fn free_device(gpu: u64, stream: Option<StreamKey>) -> Result<(), AllocError
     Ok(())
 }
 
-/// Releases every cached block (once every stream is idle); returns the bytes released.
+/// Releases every cached block and every empty arena chunk (once every stream is idle); returns
+/// the bytes released.
 pub fn release_cached() -> u64 {
     let all = state().drain();
     release_moved(all)
+}
+
+/// R1: releases the arena chunks that hold no block (once every stream is idle); returns the
+/// bytes released. The server calls it after each proof, so the arena holds between proofs only
+/// the chunks of blocks that outlive a proof.
+pub fn trim_pool() -> u64 {
+    let empty = state().take_empty_chunks();
+    release_moved(empty)
 }
 
 /// Frees every block `cuda_malloc_async` handed out that is still live, once every stream is
@@ -941,9 +1287,17 @@ pub fn free_live_blocks() -> u64 {
         if let Some(live) = s.live.remove(&k) {
             addr::remove(k);
             s.live_device_bytes -= live.region.capacity;
-            s.releasing_bytes += live.region.capacity;
             freed += live.region.len;
-            buffers.push(live.region.buffer.clone());
+            match live.chunk {
+                // R1: back to its chunk; the drain below releases the chunks left empty.
+                Some(base) => {
+                    s.arena_put(base, live.region.buffer_offset, live.region.capacity, None)
+                }
+                None => {
+                    s.releasing_bytes += live.region.capacity;
+                    buffers.push(live.region.buffer.clone());
+                }
+            }
         }
     }
     buffers.extend(s.drain());
@@ -960,6 +1314,9 @@ pub fn forget_stream(stream: StreamKey) {
         if block.freed_on == Some(stream) {
             block.freed_on = None;
         }
+    }
+    for e in s.chunks.values_mut().flat_map(|c| c.free.values_mut()) {
+        e.freed_on.retain(|&k| k != stream);
     }
 }
 
@@ -981,7 +1338,10 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
         let mut s = state();
         let charge = s.fresh_charge(bytes, &budget, device);
         if !s.fits_charge(charge, &budget, device) {
-            let victims = s.evict_for(charge, &budget, device);
+            let mut victims = s.evict_for(charge, &budget, device);
+            if victims.is_empty() {
+                victims = s.take_empty_chunks();
+            }
             if victims.is_empty() {
                 s.counters.failures += 1;
                 let in_use = s.in_use(&budget, device);
@@ -1025,6 +1385,8 @@ pub fn alloc_host(bytes: u64) -> Result<Arc<Region>, AllocError> {
         s.pending_bytes -= pending;
         s.host_bytes += bytes;
         s.note_peaks(device);
+        drop(s);
+        trace_block("H+", bytes, region.cpu as u64);
         return Ok(region);
     }
 }
@@ -1037,6 +1399,7 @@ pub fn free_host(ptr: usize) -> Result<(), AllocError> {
     addr::remove(region.gpu);
     let buffer = region.buffer.clone();
     drop(region);
+    trace_block("H-", buffer.length(), ptr as u64);
     let mut s = state();
     s.host_bytes -= buffer.length();
     s.releasing_bytes += buffer.length();
@@ -1096,6 +1459,8 @@ pub unsafe fn register_host(ptr: usize, bytes: u64) -> Result<bool, AllocError> 
     s.registering.remove(&ptr);
     s.registered_bytes += end as u64 - start as u64;
     s.note_peaks(device);
+    drop(s);
+    trace_block("G+", end as u64 - start as u64, ptr as u64);
     Ok(true)
 }
 
@@ -1117,6 +1482,7 @@ pub fn unregister_host(ptr: usize) -> Result<(), AllocError> {
     addr::remove(region.gpu);
     let buffer = region.buffer.clone();
     drop(region);
+    trace_block("G-", buffer.length(), ptr as u64);
     let mut s = state();
     s.registered_bytes -= buffer.length();
     s.releasing_bytes += buffer.length();
@@ -1136,12 +1502,12 @@ pub fn mem_info() -> Result<(u64, u64), AllocError> {
     let device = device().ok_or_else(no_device)?;
     let budget = budget::budget().ok_or_else(no_device)?;
     let s = state();
-    let own = s.resident() + s.pending_bytes - s.cached_bytes;
+    // Cached blocks and free arena ranges (R1) count as free: an allocation reuses or evicts them.
+    let idle = s.cached_bytes + s.arena_idle();
+    let own = s.resident() + s.pending_bytes - idle;
     let used = match budget.scope {
         BudgetScope::Allocator => own,
-        BudgetScope::Device => {
-            own.max(device.current_allocated_size().saturating_sub(s.cached_bytes))
-        }
+        BudgetScope::Device => own.max(device.current_allocated_size().saturating_sub(idle)),
     };
     Ok((budget.limit.saturating_sub(used).saturating_sub(budget.host_reserve), budget.limit))
 }
@@ -1161,7 +1527,13 @@ pub struct MemStats {
     pub registered_bytes: u64,
     /// Buffers waiting for the streams before release.
     pub releasing_bytes: u64,
-    /// The sum of the above: this allocator's GPU-resident bytes.
+    /// R1: the arena chunks' bytes (their blocks are in `live_device_bytes`, the rest is free),
+    /// the bytes handed out of them, and how many chunks there are.
+    pub arena_bytes: u64,
+    pub arena_live_bytes: u64,
+    pub arena_chunks: usize,
+    /// The sum of the above (live, cached, free arena, host, registered, releasing): this
+    /// allocator's GPU-resident bytes.
     pub resident_bytes: u64,
     /// The peak of `resident_bytes` since process start.
     pub peak_resident_bytes: u64,
@@ -1184,6 +1556,9 @@ pub fn stats() -> MemStats {
         host_bytes: s.host_bytes,
         registered_bytes: s.registered_bytes,
         releasing_bytes: s.releasing_bytes,
+        arena_bytes: s.arena_bytes,
+        arena_live_bytes: s.arena_live_bytes,
+        arena_chunks: s.chunks.len(),
         resident_bytes: s.resident(),
         peak_resident_bytes: s.peak_resident_bytes,
         device_allocated_bytes: device_allocated,

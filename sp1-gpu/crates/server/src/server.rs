@@ -268,6 +268,11 @@ fn log_metal_memory(mode: &str, secs: f64) {
         fill(tb.device_dense)
     );
     log_metal_host_waits(mode);
+    // R1: the allocator's arena chunks left empty by the proof are released now, so the memory
+    // held between proofs is no more than before; one `metal-pool` line of its counters.
+    if let Some(line) = sp1_gpu_cudart::sys::metal_trim_pool() {
+        eprintln!("metal-pool: proof {mode}; {line}");
+    }
     // O1: the timeline and the kernel profile of this proof, when they are on.
     sp1_gpu_cudart::sys::metal_timeline_mark(&format!("proof_end {mode}"));
     sp1_gpu_cudart::sys::metal_profile_flush();

@@ -20,6 +20,9 @@ use sp1_gpu_sys::{
 #[test]
 fn live_blocks_are_freed_and_their_later_frees_do_nothing() {
     const SIZE: usize = 64 << 20;
+    // R1: this tests the per-block cache; blocks of 64 MiB would otherwise come from the arena,
+    // whose `cuda_free_live_blocks` is tested in `metal_r1_arena_policy.rs`.
+    std::env::set_var(alloc::ARENA_ENV, "0");
     let stream = CudaStreamHandle(ptr::without_provenance_mut(3));
     unsafe {
         let mut live: *mut c_void = ptr::null_mut();
