@@ -395,6 +395,7 @@ where
         commit_phase_values: Vec<Tensor<GC::F, TaskScope>>,
         commit_phase_data: Vec<MerkleTreeProverData<GC::Digest>>,
         query_indices: &[usize],
+        mles: &JaggedTraceMle<GC::F, TaskScope>,
         scope: &TaskScope,
     ) -> Result<QueryOpenings<GC>, BasefoldProverError<SingleLayerMerkleTreeProverError>> {
         let mut component_pending = vec![];
@@ -409,6 +410,38 @@ where
                     ),
                     None,
                 ),
+                // Item O6: the windows evaluated from the coefficients, read like the host ones.
+                #[cfg(target_os = "macos")]
+                RoundCodeword::Coefficients { preprocessed, sizes } => {
+                    let window_log = data.merkle_tree_tcs_data.0.truncated_levels();
+                    let coefficients = if *preprocessed {
+                        mles.preprocessed_virtual_tensor(self.log_height)
+                    } else {
+                        mles.main_virtual_tensor(self.log_height)
+                    };
+                    let queried = open_windows_from_coefficients(
+                        metal_window_kernels().expect("the window kernels chose this arm"),
+                        coefficients,
+                        sizes[1],
+                        window_log,
+                        query_indices,
+                        scope,
+                    );
+                    (
+                        self.tcs_prover.compute_openings_at_indices_deferred(
+                            &queried.leaves,
+                            &queried.leaf_rows,
+                        ),
+                        self.tcs_prover.prove_openings_at_windows_deferred(
+                            &data.merkle_tree_tcs_data,
+                            &queried.leaves,
+                            &queried.window_rows,
+                            query_indices,
+                        ),
+                        // The evaluated windows stay alive until their launches are read back.
+                        Some(queried),
+                    )
+                }
                 RoundCodeword::Host(codeword) => {
                     let window_log = data.merkle_tree_tcs_data.0.truncated_levels();
                     let queried = codeword
@@ -688,6 +721,7 @@ where
                     commit_phase_values,
                     commit_phase_data,
                     &query_indices,
+                    mles,
                     &scope,
                 )?;
             let (cur_mib, peak_mib) = sp1_gpu_cudart::vram_snapshot_mib();
