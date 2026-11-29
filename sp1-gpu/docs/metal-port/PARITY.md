@@ -605,7 +605,7 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 
 | Feature | CUDA / HIP / SYCL | Metal (O2) | Parity item |
 |---|---|---|---|
-| `logup_gkr_device_rounds()` default | CUDA/HIP 1, SYCL 0; the prover then needs `SP1_GPU_GKR_DEVICE_ROUNDS=1` | 1 on `DEVICE_ROUNDS_VERIFIED_CHIPS` (`Apple M5*`, rule P5), else 0; `SP1_METAL_GKR_DEVICE_ROUNDS=0/1/auto` overrides (bad value: host rounds, message). Supersedes the Metal column of the §1 rows "`logup_gkr_device_rounds`" (0) and "LogUp-GKR device rounds" (opt-in) | P1-M14 / O2 owner pack on M1-M4 (`scratch/sp1/W6/O2/m2pack`) |
+| `logup_gkr_device_rounds()` default | CUDA/HIP 1, SYCL 0; the prover then needs `SP1_GPU_GKR_DEVICE_ROUNDS=1` | 1 on `DEVICE_ROUNDS_VERIFIED_CHIPS` (`Apple M5*` except names with the word `Ultra`, `DEVICE_ROUNDS_UNVERIFIED_MARKERS`: two dies, not validated; rule P5), else 0; `SP1_METAL_GKR_DEVICE_ROUNDS=0/1/auto` overrides (bad value: host rounds, message). Supersedes the Metal column of the §1 rows "`logup_gkr_device_rounds`" (0) and "LogUp-GKR device rounds" (opt-in) | P1-M14 / O2 owner pack on M1-M4 (`scratch/sp1/W6/O2/m2pack`) |
 | `SP1_GPU_GKR_DEVICE_ROUNDS` | opt-in (`1` enables) | unset: the backend's `logup_gkr_device_rounds()` decides; `1`: keep; other values: host rounds | none (Metal arm, H3) |
 | FRI commit-phase readback order | read `g(..,0)`, then transpose + commit + read root (2 waits per round) | transpose + commit launched before the read (1 wait per round); same transcript and bytes | none (Metal arm) |
 | FRI query openings | read back per round (2 waits per round) | every round launched, then all read (1 wait); same bytes | none (Metal arm) |

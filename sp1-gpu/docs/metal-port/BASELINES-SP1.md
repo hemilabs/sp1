@@ -1371,3 +1371,17 @@ GPU idle per proof (timeline, proofs 2-3): 2^28 7.31 -> 5.95 s, 16 GiB 6.74 -> 3
 +0.48 s (the device finalize). The FRI part alone (B with `SP1_METAL_GKR_DEVICE_ROUNDS=0`): 18.338 s
 (-1.68 %) and 23.153 s (-2.01 %).
 
+O2 fix round 1, re-measured on the new tip (A = `zkminer/metal` `baac0f4d0`, with O4; B = `sp1metal/O2`
+`1fa647e4a`, the merge of that tip; both servers built in the O2 worktree, same flags), same method. Load
+average 2-21 (other W6 agents); processes whose 3 scored proofs spread by more than 5 % (a load surge
+mid-run: two A and one B at 2^28, one A at 16 GiB) are set aside (all-runs medians in `notes/O2.md`:
+-7.41 % / -10.45 %); the kept ones are:
+
+| setting | A median (range) | B median (range) | B vs A | host waits/proof A -> B | GPU-resident peak A / B | `phys_footprint` max A / B |
+|---|---|---|---|---|---|---|
+| 2^28 (32-48 GB tier) | 17.725 s (17.565-17.955, n = 9) | **16.535 s** (16.314-16.664, n = 12) | -6.71 % | 13,470 -> 3,572 | 16.89 / 16.94 GiB | 20.51 / 20.34 GiB |
+| 16 GiB (24 GB tier) | 22.143 s (22.100-22.260, n = 9) | **19.858 s** (19.821-19.908, n = 12) | -10.32 % | 26,508 -> 6,963 | 12.87 / 12.89 GiB | 15.21 / 15.06 GiB |
+
+Memory peaks are maxima over every process of the arm (5-6 at 2^28, 4-5 at 16 GiB); A and B overlap
+(run-to-run spread ~0.1-0.3 GiB), no P4 change.
+
