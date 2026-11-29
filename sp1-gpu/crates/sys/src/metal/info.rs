@@ -168,8 +168,9 @@ pub extern "C" fn sp1_hip_arena_scatters() -> u32 {
     0
 }
 
-/// The `SP1_GPU_KERNEL_PROFILE` writer, set by the launch layer (H1c) once it records per-dispatch
-/// timestamps; until then `sp1_profile_flush` has nothing to write.
+/// The first writer of [`sp1_profile_flush`]: the `SP1_METAL_PROFILE` report, set by the launch
+/// layer's profile (H1c) when `SP1_METAL_PROFILE=1`. The `SP1_GPU_KERNEL_PROFILE` profile and the
+/// `SP1_METAL_TIMELINE` events (O1) are written by a hook of [`add_profile_flush_hook`].
 static PROFILE_FLUSH: OnceLock<fn()> = OnceLock::new();
 
 /// Sets the function [`sp1_profile_flush`] calls (once per process; a second call is refused).
@@ -177,11 +178,24 @@ pub fn set_profile_flush_hook(flush: fn()) -> Result<(), fn()> {
     PROFILE_FLUSH.set(flush)
 }
 
+/// More writers for [`sp1_profile_flush`] (O1: the kernel profile and the timeline, beside the
+/// `SP1_METAL_PROFILE` report that [`set_profile_flush_hook`] holds).
+static PROFILE_FLUSH_MORE: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds a function [`sp1_profile_flush`] calls, after the one of [`set_profile_flush_hook`] (O1).
+pub fn add_profile_flush_hook(flush: fn()) {
+    PROFILE_FLUSH_MORE.lock().unwrap_or_else(|e| e.into_inner()).push(flush);
+}
+
 /// Writes the kernel profile now (`stream.cu:1166`): calls the hook set by
-/// [`set_profile_flush_hook`], if any.
+/// [`set_profile_flush_hook`], if any, then those of [`add_profile_flush_hook`].
 #[no_mangle]
 pub extern "C" fn sp1_profile_flush() {
     if let Some(flush) = PROFILE_FLUSH.get() {
+        flush();
+    }
+    let more = PROFILE_FLUSH_MORE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for flush in more {
         flush();
     }
 }

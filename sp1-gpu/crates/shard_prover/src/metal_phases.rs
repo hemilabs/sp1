@@ -83,6 +83,75 @@ pub(crate) fn begin(name: &'static str) {
     s.current = Some((name, Instant::now()));
 }
 
+/// O1: one shard proof on the `SP1_METAL_TIMELINE` timeline and in the `SP1_METAL_PROFILE`
+/// per-stage counters: its id, its marks and its own profile stage (E-W2-4, a
+/// [`sp1_gpu_cudart::sys::MetalTask`] that every piece of the shard runs inside, so that two
+/// shards in flight no longer overwrite each other's stage).
+pub(crate) struct ShardMark {
+    id: u64,
+    task: sp1_gpu_cudart::sys::MetalTask,
+}
+
+/// O1: marks the start of a shard proof on the timeline, with a shard id, the path
+/// (`prove_with_pk`: a key kept between shards; `setup_and_prove`: set up and proved in one go)
+/// and the machine's air type (core `RiscvAir` or a recursion air). The mark is written only when
+/// the timeline is on; the task is empty unless the timeline or `SP1_METAL_PROFILE` is on.
+pub(crate) fn mark_shard(path: &str, air: &str) -> ShardMark {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if sp1_gpu_cudart::sys::metal_timeline_enabled() {
+        let base = air.split('<').next().unwrap_or(air);
+        let air = base.rsplit("::").next().unwrap_or(base);
+        sp1_gpu_cudart::sys::metal_timeline_mark(&format!("shard_begin {id} {path} {air}"));
+    }
+    ShardMark { id, task: sp1_gpu_cudart::sys::MetalTask::new(id) }
+}
+
+impl ShardMark {
+    /// Makes the shard's task the calling thread's until the guard drops (never across an
+    /// `.await`; see [`ShardMark::in_task`]).
+    pub(crate) fn enter(&self) -> sp1_gpu_cudart::sys::MetalTaskGuard {
+        self.task.enter()
+    }
+
+    /// The shard's task, to move into a blocking closure that enters it.
+    pub(crate) fn task(&self) -> sp1_gpu_cudart::sys::MetalTask {
+        self.task.clone()
+    }
+
+    /// `fut`, run inside the shard's task: the task is entered around every poll, on whichever
+    /// thread polls it.
+    pub(crate) fn in_task<F: std::future::Future>(&self, fut: F) -> InTask<F> {
+        InTask { task: self.task.clone(), fut: Box::pin(fut) }
+    }
+
+    /// Marks the end of the shard on the timeline.
+    pub(crate) fn end(self) {
+        if sp1_gpu_cudart::sys::metal_timeline_enabled() {
+            sp1_gpu_cudart::sys::metal_timeline_mark(&format!("shard_end {}", self.id));
+        }
+    }
+}
+
+/// A future polled inside a shard's task ([`ShardMark::in_task`]).
+pub(crate) struct InTask<F> {
+    task: sp1_gpu_cudart::sys::MetalTask,
+    fut: std::pin::Pin<Box<F>>,
+}
+
+impl<F: std::future::Future> std::future::Future for InTask<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let _task = self.task.enter();
+        self.fut.as_mut().poll(cx)
+    }
+}
+
 /// Ends the shard: its phases become [`last_shard_phases`]. Later host waits are counted in the
 /// profile stage `after_shard`, not in the shard's last phase.
 pub(crate) fn finish() {

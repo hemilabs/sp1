@@ -309,7 +309,14 @@ fn release_buffers(buffers: Vec<Buffer>) {
         }
         o.release_done();
     }
+    // O1: releases (after the drain above) are on the SP1_METAL_TIMELINE timeline.
+    let t0 = if super::timeline::timeline_enabled() { super::timeline::now_ns() } else { 0 };
+    let released =
+        (t0 != 0).then(|| (buffers.len() as u64, buffers.iter().map(|b| b.length()).sum::<u64>()));
     drop(buffers);
+    if let Some((n, bytes)) = released {
+        super::timeline::buffer_event("R", bytes, n, t0);
+    }
     if let Some(o) = observer {
         o.release_dropped();
     }
@@ -365,12 +372,17 @@ fn new_shared_buffer(device: &Device, len: u64, max_new_heap: u64) -> Option<Buf
         return super::residency::new_heap_buffer(device, len, max_new_heap);
     }
     let obj = device.as_ptr() as *mut Object;
+    // O1: buffer creations are on the SP1_METAL_TIMELINE timeline.
+    let t0 = if super::timeline::timeline_enabled() { super::timeline::now_ns() } else { 0 };
     // SAFETY: a valid device; the selector takes (NSUInteger, MTLResourceOptions) and returns an
     // owned id or nil.
     let ptr: *mut Object = unsafe {
         (*obj).send_message(Sel::register("newBufferWithLength:options:"), (len, SHARED.bits()))
     }
     .ok()?;
+    if t0 != 0 {
+        super::timeline::buffer_event("N", len, 1, t0);
+    }
     owned_buffer(ptr)
 }
 

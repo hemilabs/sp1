@@ -283,6 +283,97 @@ impl MetalProfileTotals {
     }
 }
 
+/// O1 (docs/metal-port/PLAN.md Wave 6): a mark on the `SP1_METAL_TIMELINE` timeline (shard and
+/// proof boundaries), for the crates above `sys`. A no-op when the timeline is off and on macOS
+/// builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_timeline_mark(text: &str) {
+    #[cfg(metal_backend)]
+    metal::timeline::mark(text);
+    #[cfg(not(metal_backend))]
+    let _ = text;
+}
+
+/// O1: true when the `SP1_METAL_TIMELINE` timeline is on (callers skip building mark text
+/// otherwise); false on macOS builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_timeline_enabled() -> bool {
+    #[cfg(metal_backend)]
+    return metal::timeline::timeline_enabled();
+    #[cfg(not(metal_backend))]
+    false
+}
+
+/// O1 (E-W2-4): one shard proof's own `SP1_METAL_PROFILE` / `SP1_METAL_TIMELINE` stage
+/// (`metal::launch::profile::Task`). [`MetalTask::enter`] makes it the calling thread's task
+/// until the guard drops; while a thread is inside it, [`metal_profile_stage`] names the task's
+/// stage too, and that thread's host waits, per-stage counters and timeline events carry the
+/// task's stage and id instead of the process-wide stage. Empty (entering it is free) when
+/// neither recorder is on, and on macOS builds of the other backends.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+pub struct MetalTask {
+    #[cfg(metal_backend)]
+    task: Option<std::sync::Arc<metal::launch::profile::Task>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalTask {
+    /// A task with id `id` (the shard id of the timeline's marks), empty when neither
+    /// `SP1_METAL_PROFILE` nor `SP1_METAL_TIMELINE` is on.
+    pub fn new(id: u64) -> Self {
+        #[cfg(metal_backend)]
+        return Self { task: metal::launch::profile::new_task(id) };
+        #[cfg(not(metal_backend))]
+        {
+            let _ = id;
+            Self {}
+        }
+    }
+
+    /// Makes this the calling thread's task until the guard drops (the previous one is restored
+    /// then). Never hold the guard across an `.await`: wrap the future's polls instead.
+    pub fn enter(&self) -> MetalTaskGuard {
+        #[cfg(metal_backend)]
+        return MetalTaskGuard {
+            prev: self
+                .task
+                .as_ref()
+                .map(|t| metal::launch::profile::enter_task(Some(std::sync::Arc::clone(t)))),
+            _thread: std::marker::PhantomData,
+        };
+        #[cfg(not(metal_backend))]
+        MetalTaskGuard { _thread: std::marker::PhantomData }
+    }
+}
+
+/// Restores the thread's previous task when dropped ([`MetalTask::enter`]); not `Send`.
+#[cfg(target_os = "macos")]
+pub struct MetalTaskGuard {
+    #[cfg(metal_backend)]
+    prev: Option<Option<std::sync::Arc<metal::launch::profile::Task>>>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalTaskGuard {
+    fn drop(&mut self) {
+        #[cfg(metal_backend)]
+        if let Some(prev) = self.prev.take() {
+            metal::launch::profile::enter_task(prev);
+        }
+    }
+}
+
+/// O1: writes the `SP1_GPU_KERNEL_PROFILE` profile and the `SP1_METAL_TIMELINE` events now, when
+/// they are on (the server calls it after each proof, since a server stopped by its client never
+/// reaches the atexit writers). A no-op on macOS builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_profile_flush() {
+    #[cfg(metal_backend)]
+    metal::timeline::flush();
+}
+
 /// Z0: the Metal allocator's cache cap when `SP1_METAL_POOL_CACHE_BYTES` is unset, for the rest of
 /// the process (`metal::budget::set_pool_cap_default`; `None` restores half the budget). The
 /// prover's Metal tier sets it; a no-op on macOS builds of the other backends.

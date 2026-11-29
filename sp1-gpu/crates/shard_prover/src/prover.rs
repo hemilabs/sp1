@@ -352,8 +352,14 @@ where
         // Generate trace. If the program's preprocessed traces and commitment are cached, the
         // traces are copied on the device instead of being generated and committed again.
         #[cfg(target_os = "macos")]
-        crate::metal_phases::begin("tracegen");
-        let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
+        let o1_shard =
+            crate::metal_phases::mark_shard("setup_and_prove", std::any::type_name::<PC::Air>());
+        #[cfg(target_os = "macos")]
+        {
+            let _task = o1_shard.enter();
+            crate::metal_phases::begin("tracegen");
+        }
+        let tracegen = full_tracegen_permit(
             self.machine(),
             program,
             cached.as_ref().map(|entry| &entry.traces),
@@ -365,13 +371,20 @@ where
             &self.inner.backend,
             prover_permits,
             true,
-        )
-        .instrument(tracing::debug_span!("generate all traces", cached = cached.is_some()))
-        .await;
+        );
+        // O1 (E-W2-4): the tracegen runs inside the shard's own profile stage.
+        #[cfg(target_os = "macos")]
+        let tracegen = o1_shard.in_task(tracegen);
+        let (public_values, trace_data, chip_set, permit) = tracegen
+            .instrument(tracing::debug_span!("generate all traces", cached = cached.is_some()))
+            .await;
 
         // Metal: the setup (the preprocessed commit) is its own phase, apart from tracegen (V5).
         #[cfg(target_os = "macos")]
-        crate::metal_phases::begin("setup");
+        {
+            let _task = o1_shard.enter();
+            crate::metal_phases::begin("setup");
+        }
         let (pk, vk) = if let Some(entry) = &cached {
             (
                 CudaShardProverData::from_shared(entry.shared.clone(), vec![trace_data]),
@@ -379,10 +392,15 @@ where
             )
         } else {
             let inner = self.inner.clone();
+            #[cfg(target_os = "macos")]
+            let task = o1_shard.task();
             tokio::task::spawn_blocking({
                 let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
                 move || {
                     under_permit(|| {
+                        // O1 (E-W2-4): on the permit thread that runs the work.
+                        #[cfg(target_os = "macos")]
+                        let _task = task.enter();
                         let _guard = span.enter();
                         inner.setup_from_preprocessed_data_and_traces(
                             pc_start,
@@ -443,10 +461,15 @@ where
         let shard_data = ShardData { main_trace_data };
 
         let inner = self.inner.clone();
+        #[cfg(target_os = "macos")]
+        let task = o1_shard.task();
         let (shard_proof, permit) = tokio::task::spawn_blocking({
             let span = tracing::debug_span!("prove_shard_with_data");
             move || {
                 under_permit(|| {
+                    // O1 (E-W2-4): on the permit thread that runs the work.
+                    #[cfg(target_os = "macos")]
+                    let _task = task.enter();
                     let _guard = span.enter();
                     inner.prove_shard_with_data(shard_data, challenger)
                 })
@@ -454,6 +477,8 @@ where
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        o1_shard.end();
 
         // tracing::debug_span!("prove shard with data")
         //     .in_scope(|| self.prove_shard_with_data(shard_data, challenger));
@@ -475,8 +500,14 @@ where
         let buffer = self.inner.get_buffer().await;
 
         #[cfg(target_os = "macos")]
-        crate::metal_phases::begin("tracegen");
-        let (public_values, chip_set, permit, trace_buffer) = main_tracegen_permit(
+        let o1_shard =
+            crate::metal_phases::mark_shard("prove_with_pk", std::any::type_name::<PC::Air>());
+        #[cfg(target_os = "macos")]
+        {
+            let _task = o1_shard.enter();
+            crate::metal_phases::begin("tracegen");
+        }
+        let tracegen = main_tracegen_permit(
             &self.inner.machine,
             record,
             &pk.preprocessed_data,
@@ -487,9 +518,12 @@ where
             prover_permits,
             true,
             self.inner.trace_prefetcher.as_ref(),
-        )
-        .instrument(tracing::debug_span!("generate main traces"))
-        .await;
+        );
+        // O1 (E-W2-4): the tracegen runs inside the shard's own profile stage.
+        #[cfg(target_os = "macos")]
+        let tracegen = o1_shard.in_task(tracegen);
+        let (public_values, chip_set, permit, trace_buffer) =
+            tracegen.instrument(tracing::debug_span!("generate main traces")).await;
 
         let shard_data = ShardData {
             main_trace_data: MainTraceData {
@@ -505,10 +539,15 @@ where
         pk.vk.observe_into(&mut challenger);
 
         let inner = self.inner.clone();
+        #[cfg(target_os = "macos")]
+        let task = o1_shard.task();
         let (shard_proof, permit) = tokio::task::spawn_blocking({
             let span = tracing::debug_span!("prove_shard_with_data");
             move || {
                 under_permit(|| {
+                    // O1 (E-W2-4): on the permit thread that runs the work.
+                    #[cfg(target_os = "macos")]
+                    let _task = task.enter();
                     let _guard = span.enter();
                     inner.prove_shard_with_data(shard_data, challenger)
                 })
@@ -516,6 +555,8 @@ where
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        o1_shard.end();
 
         drop(buffer);
 

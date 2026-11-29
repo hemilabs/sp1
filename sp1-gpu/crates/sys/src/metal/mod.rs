@@ -50,6 +50,9 @@ pub mod stream;
 // `SP1_METAL_PROFILE` counters), copies, fills and the device synchronize.
 pub mod copy;
 pub mod launch;
+// O1: the per-kernel GPU time profile and the CPU/GPU timeline (SP1_GPU_KERNEL_PROFILE,
+// SP1_METAL_TIMELINE).
+pub mod timeline;
 
 // I2c: the device-round variants of the LogUp-GKR fix-and-sum kernels (chosen by the launch path).
 pub mod gkr_device_rounds;
