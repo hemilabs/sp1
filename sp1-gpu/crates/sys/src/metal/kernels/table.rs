@@ -468,7 +468,7 @@ pub static KERNELS: [KernelDesc; KERNEL_COUNT] = [
         module: "basefold",
         usage: KernelUsage::Unreferenced,
         status: KernelStatus::Ported,
-        args: &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::U64, ArgKind::U64, ArgKind::U32, ArgKind::U32, ArgKind::U32],
+        args: &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::U64, ArgKind::U64, ArgKind::U32, ArgKind::U32, ArgKind::U32, ArgKind::U32, ArgKind::U32],
         max_tg: 1024,
         static_tg_bytes: 0,
         simd32: false,

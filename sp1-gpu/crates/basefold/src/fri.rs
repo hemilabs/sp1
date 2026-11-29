@@ -908,9 +908,14 @@ fn metal_window_kernels() -> Option<[KernelPtr; 3]> {
     }
 }
 
-/// Windows of 8 queries per thread in `fri_window_partial` (the kernel's eight named sums).
+/// Slots per group in `fri_window_partial` (the kernel's eight named sums).
 #[cfg(target_os = "macos")]
 const WINDOW_GROUP: usize = 8;
+
+/// log2 of the number of coefficient blocks `fri_window_partial` folds into a window's node
+/// (`p mod (X^(N/4) - beta)`), when a node is at least one window long; else no folding.
+#[cfg(target_os = "macos")]
+const WINDOW_LOG_FOLD: usize = 2;
 
 /// The leaves an opening reads from a dropped codeword, evaluated on the device from the round's
 /// coefficients `coefficients` (`[cols, N]`, the columns' coefficients) instead of encoding the
@@ -930,6 +935,29 @@ fn open_windows_from_coefficients(
     indices: &[usize],
     scope: &TaskScope,
 ) -> crate::QueriedLeaves {
+    open_windows_with_fold(
+        kernels,
+        coefficients,
+        codeword_len,
+        window_log,
+        WINDOW_LOG_FOLD,
+        indices,
+        scope,
+    )
+}
+
+/// [`open_windows_from_coefficients`] with `2^log_fold` coefficient blocks per node (reduced
+/// while a node would be shorter than a window).
+#[cfg(target_os = "macos")]
+fn open_windows_with_fold(
+    kernels: [KernelPtr; 3],
+    coefficients: slop_tensor::TensorView<'_, Felt, TaskScope>,
+    codeword_len: usize,
+    window_log: usize,
+    log_fold: usize,
+    indices: &[usize],
+    scope: &TaskScope,
+) -> crate::QueriedLeaves {
     let [powers_kernel, partial_kernel, eval_kernel] = kernels;
     let cols = coefficients.sizes()[0];
     let height = coefficients.sizes()[1];
@@ -937,13 +965,14 @@ fn open_windows_from_coefficients(
     let window = 1usize << window_log;
     assert!(window <= height, "a window is at most a column's height");
     let log_len = codeword_len.ilog2() as usize;
+    let log_fold = log_fold.min(height.ilog2() as usize - window_log);
+    let node_log = height.ilog2() as usize - log_fold;
 
     // The distinct windows, in increasing order (as `HostCodeword::upload_windows`).
     let mut starts = indices.iter().map(|&i| i >> window_log).collect::<Vec<_>>();
     starts.sort_unstable();
     starts.dedup();
     let num_windows = starts.len();
-    let qpad = num_windows.next_multiple_of(WINDOW_GROUP);
     let window_rows = indices
         .iter()
         .map(|&i| starts.binary_search(&(i >> window_log)).unwrap() << window_log)
@@ -954,32 +983,71 @@ fn open_windows_from_coefficients(
         .map(|(&i, &row)| row + (i & (window - 1)))
         .collect::<Vec<_>>();
 
-    // c_k = w^bitrev(s_k) and C_k = c_k^W, padded with zeros to qpad.
+    // c_k = w^bitrev(s_k), C_k = c_k^W and the node beta_k = c_k^L (L = N / F).
     let omega = Felt::two_adic_generator(log_len);
     let high_bits = log_len - window_log;
-    let mut cosets = vec![Felt::zero(); qpad];
-    let mut bases = vec![Felt::zero(); qpad];
-    for (k, &s) in starts.iter().enumerate() {
-        let rev =
-            if high_bits == 0 { 0 } else { s.reverse_bits() >> (usize::BITS as usize - high_bits) };
-        let c = omega.exp_u64(rev as u64);
-        cosets[k] = c;
-        bases[k] = c.exp_power_of_2(window_log);
+    let cosets = starts
+        .iter()
+        .map(|&s| {
+            let rev = if high_bits == 0 {
+                0
+            } else {
+                s.reverse_bits() >> (usize::BITS as usize - high_bits)
+            };
+            omega.exp_u64(rev as u64)
+        })
+        .collect::<Vec<_>>();
+    // Group the windows by node, in order of first appearance, 8 slots per group.
+    let mut nodes: Vec<(Felt, Vec<usize>)> = Vec::new();
+    for (k, c) in cosets.iter().enumerate() {
+        let beta = c.exp_power_of_2(node_log);
+        match nodes.iter_mut().find(|(b, _)| *b == beta) {
+            Some((_, ks)) => ks.push(k),
+            None => nodes.push((beta, vec![k])),
+        }
     }
-    // One upload: the cosets, the bases and the W powers of the order-W generator.
-    let mut host = cosets;
-    host.extend_from_slice(&bases);
+    let fold = 1usize << log_fold;
+    let mut slots: Vec<u32> = Vec::new();
+    let mut betas: Vec<Felt> = Vec::new();
+    for (beta, ks) in &nodes {
+        for group in ks.chunks(WINDOW_GROUP) {
+            slots.extend(group.iter().map(|&k| k as u32));
+            slots.resize(slots.len().next_multiple_of(WINDOW_GROUP), u32::MAX);
+            betas.extend(beta.powers().take(fold));
+        }
+    }
+    let nslots = slots.len();
+    let groups = nslots / WINDOW_GROUP;
+    let slot_value = |values: &[Felt], s: u32| {
+        if s == u32::MAX {
+            Felt::zero()
+        } else {
+            values[s as usize]
+        }
+    };
+    let bases_by_window = cosets.iter().map(|c| c.exp_power_of_2(window_log)).collect::<Vec<_>>();
+    // One upload: per slot the coset and the base, the nodes' powers and the W powers of w_W
+    // (the slots' windows go in a second buffer).
+    let mut host = slots.iter().map(|&s| slot_value(&cosets, s)).collect::<Vec<_>>();
+    host.extend(slots.iter().map(|&s| slot_value(&bases_by_window, s)));
+    host.extend_from_slice(&betas);
     host.extend(Felt::two_adic_generator(window_log).powers().take(window));
     let mut points = Buffer::<Felt, TaskScope>::with_capacity_in(host.len(), scope.clone());
     points.extend_from_host_slice(&host).unwrap();
+    let mut slot_buffer = Buffer::<u32, TaskScope>::with_capacity_in(nslots, scope.clone());
+    slot_buffer.extend_from_host_slice(&slots).unwrap();
     let cosets_ptr = points.as_ptr();
-    // SAFETY: offsets within the buffer of `2 qpad + W` elements.
-    let (bases_ptr, twiddles_ptr) =
-        unsafe { (points.as_ptr().add(qpad), points.as_ptr().add(2 * qpad)) };
+    // SAFETY: offsets within the buffer of `2 nslots + F groups + W` elements.
+    let (bases_ptr, betas_ptr, twiddles_ptr) = unsafe {
+        (
+            points.as_ptr().add(nslots),
+            points.as_ptr().add(2 * nslots),
+            points.as_ptr().add(2 * nslots + betas.len()),
+        )
+    };
 
-    let num_powers = height >> window_log;
+    let num_powers = (height >> log_fold) >> window_log;
     let lanes = cols << window_log;
-    let groups = qpad / WINDOW_GROUP;
     // Split the sum over j so that the partial-sum launch has about 2^19 threads, into at most 4
     // chunks (the evaluation sums them for every leaf) of at least 64 terms.
     let target_threads = 1usize << 19;
@@ -988,10 +1056,12 @@ fn open_windows_from_coefficients(
     let chunk_len = num_powers.div_ceil(num_chunks);
     let num_chunks = num_powers.div_ceil(chunk_len);
 
-    // All fully overwritten by the kernels.
-    let mut powers = Tensor::<Felt, TaskScope>::with_sizes_in([num_powers, qpad], scope.clone());
-    let mut partial =
-        Tensor::<Felt, TaskScope>::with_sizes_in([num_chunks * qpad * cols, window], scope.clone());
+    // All fully overwritten by the kernels (every window has one slot).
+    let mut powers = Tensor::<Felt, TaskScope>::with_sizes_in([num_powers, nslots], scope.clone());
+    let mut partial = Tensor::<Felt, TaskScope>::with_sizes_in(
+        [num_chunks * num_windows * cols, window],
+        scope.clone(),
+    );
     let rows = num_windows << window_log;
     let mut leaves = Tensor::<Felt, TaskScope>::with_sizes_in([cols, rows], scope.clone());
     let block_dim = 256usize;
@@ -1000,21 +1070,27 @@ fn open_windows_from_coefficients(
         partial.assume_init();
         leaves.assume_init();
 
-        let qpad_u32 = qpad as u32;
-        let args = args!(bases_ptr, powers.as_mut_ptr(), qpad_u32, num_powers);
-        let grid = (num_powers * qpad).div_ceil(block_dim);
+        let nslots_u32 = nslots as u32;
+        let args = args!(bases_ptr, powers.as_mut_ptr(), nslots_u32, num_powers);
+        let grid = (num_powers * nslots).div_ceil(block_dim);
         scope.launch_kernel(powers_kernel, grid, block_dim, &args, 0).unwrap();
 
-        let (log_window, cols_u32) = (window_log as u32, cols as u32);
+        let (log_window, log_fold_u32, cols_u32) =
+            (window_log as u32, log_fold as u32, cols as u32);
+        let qpad_u32 = num_windows as u32;
         let args = args!(
             coefficients.as_ptr(),
             powers.as_ptr(),
             cosets_ptr,
+            slot_buffer.as_ptr(),
+            betas_ptr,
             partial.as_mut_ptr(),
             height,
             chunk_len,
             log_window,
+            log_fold_u32,
             cols_u32,
+            nslots_u32,
             qpad_u32
         );
         let grid = (lanes.div_ceil(block_dim), groups, num_chunks);
@@ -1362,29 +1438,32 @@ mod tests {
                 indices.push(indices[0]);
                 indices.push(len - 1);
                 indices.push((len - 1) & !((1 << window_log) - 1));
-                let queried = open_windows_from_coefficients(
-                    sp1_gpu_cudart::sys::basefold::fri_window_kernels().unwrap(),
-                    coefficients.as_view(),
-                    len,
-                    window_log,
-                    &indices,
-                    &scope,
-                );
-                let rows = queried.leaves.sizes()[1];
-                let leaves = DeviceTensor::from_raw(queried.leaves).to_host().unwrap();
-                let (leaves, codeword) = (leaves.as_slice(), codeword.as_slice());
-                let window = 1usize << window_log;
-                for (q, &i) in indices.iter().enumerate() {
-                    let start = (i >> window_log) << window_log;
-                    assert_eq!(queried.leaf_rows[q], queried.window_rows[q] + (i - start));
-                    for c in 0..cols {
-                        for t in 0..window {
-                            assert_eq!(
-                                leaves[c * rows + queried.window_rows[q] + t],
-                                codeword[c * len + start + t],
-                                "cols {cols} log_h {log_h} blowup {log_blowup} w {window_log}: \
-                                 query {q} index {i} col {c} t {t}"
-                            );
+                for log_fold in 0..=3 {
+                    let queried = open_windows_with_fold(
+                        sp1_gpu_cudart::sys::basefold::fri_window_kernels().unwrap(),
+                        coefficients.as_view(),
+                        len,
+                        window_log,
+                        log_fold,
+                        &indices,
+                        &scope,
+                    );
+                    let rows = queried.leaves.sizes()[1];
+                    let leaves = DeviceTensor::from_raw(queried.leaves).to_host().unwrap();
+                    let (leaves, codeword) = (leaves.as_slice(), codeword.as_slice());
+                    let window = 1usize << window_log;
+                    for (q, &i) in indices.iter().enumerate() {
+                        let start = (i >> window_log) << window_log;
+                        assert_eq!(queried.leaf_rows[q], queried.window_rows[q] + (i - start));
+                        for c in 0..cols {
+                            for t in 0..window {
+                                assert_eq!(
+                                    leaves[c * rows + queried.window_rows[q] + t],
+                                    codeword[c * len + start + t],
+                                    "cols {cols} log_h {log_h} blowup {log_blowup} w {window_log} \
+                                 fold {log_fold}: query {q} index {i} col {c} t {t}"
+                                );
+                            }
                         }
                     }
                 }
@@ -1414,19 +1493,25 @@ mod tests {
             let coefficients = Tensor::from(buffer).reshape([cols, height]);
             for rep in 0..6 {
                 let indices: Vec<usize> = (0..num_queries).map(|_| rng.gen_range(0..len)).collect();
-                scope.synchronize_blocking().unwrap();
-                let t0 = std::time::Instant::now();
-                let queried = open_windows_from_coefficients(
-                    sp1_gpu_cudart::sys::basefold::fri_window_kernels().unwrap(),
-                    coefficients.as_view(),
-                    len,
-                    window_log,
-                    &indices,
-                    &scope,
-                );
-                scope.synchronize_blocking().unwrap();
-                let windows_ms = t0.elapsed().as_secs_f64() * 1e3;
-                drop(queried);
+                let mut fold_ms = vec![];
+                for log_fold in [0usize, 2, 3] {
+                    scope.synchronize_blocking().unwrap();
+                    let t0 = std::time::Instant::now();
+                    let queried = open_windows_with_fold(
+                        sp1_gpu_cudart::sys::basefold::fri_window_kernels().unwrap(),
+                        coefficients.as_view(),
+                        len,
+                        window_log,
+                        log_fold,
+                        &indices,
+                        &scope,
+                    );
+                    scope.synchronize_blocking().unwrap();
+                    fold_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    drop(queried);
+                }
+                let windows_ms = format!("{fold_ms:.2?} (fold 0, 2, 3)");
+
                 let t0 = std::time::Instant::now();
                 let mut codeword =
                     Tensor::<Felt, TaskScope>::with_sizes_in([cols, len], scope.clone());
@@ -1441,7 +1526,7 @@ mod tests {
                 let encode_ms = t0.elapsed().as_secs_f64() * 1e3;
                 drop(codeword);
                 eprintln!(
-                    "O6 window timing cols {cols} rep {rep}: windows {windows_ms:.2} ms, \
+                    "O6 window timing cols {cols} rep {rep}: windows {windows_ms} ms, \
                      encode {encode_ms:.2} ms"
                 );
             }

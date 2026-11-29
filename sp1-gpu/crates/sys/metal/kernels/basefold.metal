@@ -252,25 +252,17 @@ fold_even_odd<kb31_t, kb31_extension_t>(constant FoldEvenOddParams<kb31_t, kb31_
 // c * <w_W> with c = w_M^bitrev_{m-w}(s), in bit-reversed order: leaf s * W + t is
 // x_t = c * w_W^bitrev_w(t). Writing i = j * W + r,
 //   p(x_t) = sum_{r<W} w_W^(bitrev_w(t) r) * B_r,   B_r = c^r * sum_{j<N/W} a_{jW+r} * C^j,
-// with C = c^W. Three kernels: the powers C_k^j of every window k (fri_window_powers), the sums B
-// (fri_window_partial, split into at most a few chunks of j, summed by the last kernel), and the
-// windows' leaves (fri_window_eval). The host passes c_k, C_k (padded with zeros to a multiple of 8
-// windows) and the W powers of w_W.
+// with C = c^W. Three kernels: the powers C^j of every window (fri_window_powers), the sums B
+// (fri_window_partial, over the windows' nodes, split into at most a few chunks of j, summed by the
+// last kernel), and the windows' leaves (fri_window_eval). The host passes the windows' c and C by
+// slot (groups of 8 windows of one node, zero for an unused slot), the nodes' powers and the W
+// powers of w_W.
 //
-// Products of two Montgomery words a R, b R are summed as 64-bit integers below 2 p^2 (subtracting
-// 2 p^2, a multiple of p, when a sum reaches it), then one Montgomery reduction gives (sum a b) R:
-// the Montgomery word of the exact sum. Each thread sums in a fixed order, so every result is
-// exact and independent of scheduling. No threadgroup memory, no atomics, no SIMD-group operation,
+// Products of two Montgomery words a R, b R are summed without reduction, their low and high 32-bit
+// words in two 64-bit sums (no compare per product; exact for up to 2^31 products), then reduced
+// once (fri_window_split_reduce) to (sum a b) R: the Montgomery word of the exact sum. Each thread
+// sums in a fixed order, so every result is exact and independent of scheduling. No threadgroup memory, no atomics, no SIMD-group operation,
 // no cross-threadgroup ordering, no private array.
-
-// 2 p^2, the bound the 64-bit sums are kept below (2 p^2 < p 2^32, the reduction's precondition).
-constant ulong FRI_WINDOW_SUM_BOUND = 2ul * ulong(kb31_t::MOD) * ulong(kb31_t::MOD);
-
-static KB31_FN ulong fri_window_mac(ulong acc, uint a, uint b) {
-    const ulong prod = (ulong(mulhi(a, b)) << 32) | ulong(a * b);
-    acc += prod;
-    return acc >= FRI_WINDOW_SUM_BOUND ? acc - FRI_WINDOW_SUM_BOUND : acc;
-}
 
 // The Montgomery word of a split sum: the products' low words summed in lo, their high words in
 // hi, so the sum is hi 2^32 + lo; its reduction is hi + lo 2^-32 (mod p). Both must be below
@@ -287,7 +279,7 @@ static KB31_FN uint fri_window_twist(ulong lo, ulong hi, const device kb31_t* co
     return kb31_t::mul_raw(fri_window_split_reduce(lo, hi), kb31_t::pow(c, e).val);
 }
 
-// powers[j * qpad + k] = bases[k]^j for j < num_powers, k < qpad.
+// powers[j * qpad + k] = bases[k]^j for j < num_powers, k < qpad (qpad: the slot count here).
 struct FriWindowPowersParams {
     const device kb31_t* bases;
     device kb31_t* powers;
@@ -310,31 +302,56 @@ kernel void fri_window_powers_koala_bear_kernel(constant FriWindowPowersParams& 
     }
 }
 
-// partial[((z * qpad + k) * cols + c) * W + r] = c_k^r * sum_{j in chunk z} a_c[j W + r] * C_k^j.
-// Grid: x over (c, r) (r fastest, so a SIMD group reads 32 consecutive coefficients and the same
-// powers), y over groups of 8 windows, z over chunks of j.
+// The sums B of the windows, by slot (fri_window_partial). The windows are grouped by node: with
+// F = 2^log_fold and L = N / F, a window's node is beta = c^L, and p(x) = q(x) for every x with
+// x^L = beta, where q = p mod (X^L - beta) has the L coefficients q_i = sum_{f<F} a_{i + fL} beta^f.
+// So B_r = c^r * sum_{j<L/W} q_{jW+r} * C^j: each thread computes its group's q once per j and
+// uses it for the group's 8 slots (F + 8 products instead of 8 F). Slot s of group g = s / 8 holds
+// window slots[s] (or ~0, an unused slot: its powers and coset are zero and nothing is written),
+// with node betas[g * F + f] = beta^f; powers[j * nslots + s] = C_slot^j for j < L / W.
+//   partial[((z * qpad + k) * cols + c) * W + r] = c_k^r * sum_{j in chunk z} q_c[j W + r] C_k^j
+// for the window k of each used slot. Grid: x over (c, r) (r fastest, so a SIMD group reads 32
+// consecutive coefficients and the same powers), y over groups, z over chunks of j.
 struct FriWindowPartialParams {
     const device uint* coeffs;
     const device uint* powers;
     const device kb31_t* cosets;
+    const device uint* slots;
+    const device uint* betas;
     device uint* partial;
     ulong height;
     ulong chunk_len;
     uint log_window;
+    uint log_fold;
     uint cols;
+    uint nslots;
     uint qpad;
 };
 
-// @sp1-kernel fri_window_partial_koala_bear_kernel args=ptr,ptr,ptr,ptr,u64,u64,u32,u32,u32
+// One slot's output (skipped for an unused slot).
+static KB31_FN void fri_window_store(device uint* partial, ulong row_base, ulong step,
+                                     const device uint* slots, const device kb31_t* cosets,
+                                     ulong s, ulong lo, ulong hi, uint e) {
+    const uint k = slots[s];
+    if (k != 0xffffffffu) {
+        partial[row_base + ulong(k) * step] = fri_window_twist(lo, hi, cosets, s, e);
+    }
+}
+
+// @sp1-kernel fri_window_partial_koala_bear_kernel args=ptr,ptr,ptr,ptr,ptr,ptr,u64,u64,u32,u32,u32,u32,u32
 kernel void fri_window_partial_koala_bear_kernel(constant FriWindowPartialParams& p [[buffer(0)]],
                                                  SP1_GRID_INDEX_ARGS) {
     const uint log_w = p.log_window;
+    const uint fold = 1u << p.log_fold;
     const ulong window = 1ul << log_w;
-    const ulong num_j = p.height >> log_w;
-    const ulong qpad = p.qpad;
+    const ulong node_len = p.height >> p.log_fold;
+    const ulong num_j = node_len >> log_w;
+    const ulong nslots = p.nslots;
     const ulong cols = p.cols;
     const ulong lanes = cols << log_w;
-    const ulong k0 = ulong(blockIdx.y) * 8;
+    const ulong group = blockIdx.y;
+    const ulong s0 = group * 8;
+    const device uint* betas = p.betas + group * fold;
     const ulong z = blockIdx.z;
     const ulong j_begin = z * p.chunk_len;
     const ulong j_end = min(num_j, j_begin + p.chunk_len);
@@ -349,9 +366,20 @@ kernel void fri_window_partial_koala_bear_kernel(constant FriWindowPartialParams
         ulong h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0;
         // @sp1-loop: over j in the chunk; scalar loads, no private array
         for (ulong j = j_begin; j < j_end; j++) {
-            const uint a = a_col[j << log_w];
-            // Two 16-byte loads (j * qpad + k0 is a multiple of 8 words).
-            const device uint4* pw = reinterpret_cast<const device uint4*>(p.powers + j * qpad + k0);
+            // q_{jW+r} = sum_f a_{jW+r+fL} beta^f, reduced (F products, at most 2^31).
+            const device uint* a_j = a_col + (j << log_w);
+            ulong ql = 0, qh = 0;
+            // @sp1-loop: over the F blocks; scalar values, no private array
+            for (uint f = 0; f < fold; f++) {
+                const uint a = a_j[ulong(f) * node_len];
+                const uint b = betas[f];
+                ql += a * b;
+                qh += mulhi(a, b);
+            }
+            const uint a = fri_window_split_reduce(ql, qh);
+            // Two 16-byte loads (j * nslots + s0 is a multiple of 8 words).
+            const device uint4* pw =
+                reinterpret_cast<const device uint4*>(p.powers + j * nslots + s0);
             const uint4 lo4 = pw[0];
             const uint4 hi4 = pw[1];
             const uint b0 = lo4.x, b1 = lo4.y, b2 = lo4.z, b3 = lo4.w;
@@ -365,18 +393,18 @@ kernel void fri_window_partial_koala_bear_kernel(constant FriWindowPartialParams
             l6 += a * b6; h6 += mulhi(a, b6);
             l7 += a * b7; h7 += mulhi(a, b7);
         }
-        device uint* out = p.partial + ((z * qpad + k0) * cols + c) * window + r;
         const ulong step = cols * window;
+        const ulong row_base = z * ulong(p.qpad) * step + c * window + r;
         // The twist c_k^r times the reduced sum (Montgomery words).
         const uint e = uint(r);
-        out[0] = fri_window_twist(l0, h0, p.cosets, k0, e);
-        out[step] = fri_window_twist(l1, h1, p.cosets, k0 + 1, e);
-        out[2 * step] = fri_window_twist(l2, h2, p.cosets, k0 + 2, e);
-        out[3 * step] = fri_window_twist(l3, h3, p.cosets, k0 + 3, e);
-        out[4 * step] = fri_window_twist(l4, h4, p.cosets, k0 + 4, e);
-        out[5 * step] = fri_window_twist(l5, h5, p.cosets, k0 + 5, e);
-        out[6 * step] = fri_window_twist(l6, h6, p.cosets, k0 + 6, e);
-        out[7 * step] = fri_window_twist(l7, h7, p.cosets, k0 + 7, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0, l0, h0, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 1, l1, h1, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 2, l2, h2, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 3, l3, h3, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 4, l4, h4, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 5, l5, h5, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 6, l6, h6, e);
+        fri_window_store(p.partial, row_base, step, p.slots, p.cosets, s0 + 7, l7, h7, e);
     }
 }
 
@@ -415,7 +443,7 @@ kernel void fri_window_eval_koala_bear_kernel(constant FriWindowEvalParams& p [[
         const ulong c = kc - k * cols;
         const uint rev = log_w == 0 ? 0u : (reverse_bits(uint(t)) >> (32u - log_w));
         const device uint* b = p.partial + (k * cols + c) * window;
-        ulong acc = 0;
+        ulong lo = 0, hi = 0;
         uint e = 0;
         // @sp1-loop: over r < W; scalar values, no private array
         for (ulong r = 0; r < window; r++) {
@@ -424,9 +452,11 @@ kernel void fri_window_eval_koala_bear_kernel(constant FriWindowEvalParams& p [[
             for (uint z = 1; z < num_chunks; z++) {
                 b_r = kb31_t::add_raw(b_r, b[z * chunk_step + r]);
             }
-            acc = fri_window_mac(acc, b_r, p.twiddles[e]);
+            const uint tw = p.twiddles[e];
+            lo += b_r * tw;
+            hi += mulhi(b_r, tw);
             e = (e + rev) & mask;
         }
-        p.leaves[c * rows + (k << log_w) + t] = kb31_t(kb31_t::monty_reduce(acc));
+        p.leaves[c * rows + (k << log_w) + t] = kb31_t(fri_window_split_reduce(lo, hi));
     }
 }
