@@ -34,6 +34,10 @@ use crate::{
     DeviceGrindingChallenger, GrindingPowCudaProver, HostCodeword,
 };
 
+/// A FRI commit-phase round's even/odd leaves and their Merkle commitment, launched with the root
+/// still on the device ([`FriCudaProver::commit_phase_leaves`], item O2).
+type CommittedLeaves<F, Digest> = (Tensor<F, TaskScope>, PendingCommit<Digest>);
+
 /// A round's codeword at the opening: on the device (kept, or encoded again), or in pinned host
 /// memory, whose queried leaves are uploaded when the queries are known.
 enum RoundCodeword {
@@ -237,10 +241,7 @@ where
     fn commit_phase_leaves(
         &self,
         current_codeword: &Tensor<GC::F, TaskScope>,
-    ) -> Result<
-        (Tensor<GC::F, TaskScope>, PendingCommit<GC::Digest>),
-        SingleLayerMerkleTreeProverError,
-    > {
+    ) -> Result<CommittedLeaves<GC::F, GC::Digest>, SingleLayerMerkleTreeProverError> {
         // On CPU, the current codeword is in row-major form, which means that in order to put
         // even and odd entries together all we need to do is rehsape it to multiply the number of
         // columns by 2 and divide the number of rows by 2.
@@ -275,7 +276,7 @@ where
         &self,
         current_mle: Mle<GC::EF, TaskScope>,
         current_codeword: Tensor<GC::F, TaskScope>,
-        (leaves, pending): (Tensor<GC::F, TaskScope>, PendingCommit<GC::Digest>),
+        (leaves, pending): CommittedLeaves<GC::F, GC::Digest>,
         challenger: &mut GC::Challenger,
     ) -> Result<
         (
