@@ -617,6 +617,36 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 |---|---|---|---|
 | Core workers vs core shards in flight | 4 (8 with own stream and RAM) workers, each runs its whole task (record, core proof, lift) | `SP1_METAL_CORE_OVERLAP` on: the tier's workers + 1, behind sp1-prover's macOS-only core-stage gate (`set_unified_memory_core_stage_gate`, the tier's count: at most 1 shard from task start to the core proof's permit release); default on with the 32-48 GB (2^28) settings only, off with the 24 GB (2^27) and 64 GB+ settings (owner decision, P4); an explicit `SP1_WORKER_NUM_CORE_WORKERS` keeps its count without the gate. Supersedes the Metal column of the §1 row "Core workers" (1) for the 2^28 settings | PAR8 (CUDA's counts) |
 
+### O1 (`notes/O1.md`, W6, merged at `8fe528111`; profiling, added at the W6 gate from the note)
+
+| Feature | CUDA / HIP / SYCL | Metal (O1) | Parity item |
+|---|---|---|---|
+| `SP1_GPU_KERNEL_PROFILE` | per-kernel CUDA events around each launch and async copy; same file format | per-kernel GPU timestamps via an encoder per dispatch (stage-boundary sampling); blits/fills not timed; an extra `threads` column; `<file>.<n>` per flush plus `<file>` at exit; `SP1_GPU_PROFILE_WINDOW_MS` and the idle-gap lines are not written (the timeline replaces them) | O1 (deviation recorded; PAR13) |
+| `SP1_METAL_TIMELINE` | none (nsys) | Metal-only timeline file (`sys/src/metal/timeline.rs`, `tools/metal/o1/timeline.py`) | none (Metal-only tooling) |
+| `SP1_METAL_PROFILE` stage per shard task | n/a | the profile stage is kept per shard task (`ShardMark`); waits on helper threads with task 0 take the process-wide stage; `metal_phases` phase records stay process-wide (§2 W2-gate row, annotated) | O1 follow-up |
+
+### O4 (`notes/O4.md`, W6, merged at `baac0f4d0`; NTT and Poseidon2, added at the W6 gate from the note)
+
+| Feature | CUDA / HIP | Metal (O4) | Parity item |
+|---|---|---|---|
+| NTT tile launch (full tiles, 2^12 elements) | `kb_ntt.cu` (HIP): 512 threads, radix-4 loop | 256 threads, register rounds of 4 stages (`tile_rounds<4>`); any other thread count takes the radix-4 loop; output identical (`metal_ntt` vs p3) | none (Metal-only shape) |
+| NTT global-pass twiddles | one table read per butterfly | base × small roots; output identical | none |
+| Poseidon2 KB16 one-thread permutation, internal layer | fast path REDC(S + 2^k s_i) | lazy linear layer REDC(S) + REDC(2^k s_i); intermediate field elements identical | none |
+
+### O6 (`notes/O6.md`, W6, merged at `b78ad89c2`; FRI openings, added at the W6 gate from the note)
+
+| Feature | CUDA | Metal (O6) | Parity item |
+|---|---|---|---|
+| Opening of a dropped (`drop_ldes`) codeword | encode the whole round again (`encode_batch`), then read the queried leaves and windows | evaluate only the queries' windows from the coefficients (`fri_window_{powers,partial,eval}_koala_bear_kernel`), node-folded; same field elements, byte-equal; `SP1_METAL_FRI_WINDOW_OPEN=0` restores CUDA's path | none (Metal-only optimisation, transcript-neutral) |
+| FRI commit-phase next codeword | re-encode the folded MLE (flatten + coset DFT); host `fold_even_odd` below 4 variables | device `fold_even_odd` of the committed leaves; byte-equal; `SP1_METAL_FRI_CODEWORD_FOLD=0` restores CUDA's path | none |
+| `SP1_METAL_FRI_WINDOW_OPEN`, `SP1_METAL_FRI_CODEWORD_FOLD` | — | `0` = CUDA's path on Metal (kill switches, read once) | none |
+
+### O11 (`notes/O11.md`, W6, merged at `8cf587e60`; preprocessed cache, added at the W6 gate from the note)
+
+| Feature | CUDA | Metal (O11) | Parity item |
+|---|---|---|---|
+| `SP1_METAL_PREP_CACHE_COMMIT_ONLY` | none (entries always keep the traces) | Metal-only: entries keep the commitment (vk + tree) only; budget 64 MiB where the full cache is off; **default off** (owner decision, P4; W6 gate: -3.45 % at 16 GiB, peaks unchanged); `SP1_GPU_PREP_CACHE_CODEWORD=1` is ignored in this mode; runtime `BACKEND == "metal"` arm (H3 pattern), `PrepEntry::traces` is an `Option` on every backend (always `Some` off Metal) | none (Metal-only memory option) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
@@ -645,7 +675,7 @@ now.
 | Pool reuse across streams (`cudaMallocAsync` semantics) | the taker depends only on the freeing stream's work up to the free | the taker waits for **all** of the freeing stream's work up to the take (`AllocOrder::order_after` records at take time, as SYCL's `take_cached_block`), and commits the freer's open command buffer once per take. Measured (reviewer, release, `gpu-run --light`): taker latency 28.44 ms vs 3.48 ms fresh block with 20 queued 1 ms dispatches; about 17 µs host cost per cross-stream `malloc_async` vs 0.1 µs same-stream | W6 allocator item (record a `(stream, pending_value)` pair at free time, wait only for it) | H1b review |
 | Allocator order for a stream dropped without `cuda_stream_destroy` | n/a | `find_stream` returns `None`, so `order_after`/`synchronize` skip the wait while the dropped stream's orphaned command buffers may still run. The C ABI (cudart) always destroys, which waits, so the cudart path is safe | H1b follow-up (fall back to `wait_for_orphans`), or a rule for Rust callers | H1b review |
 | `SP1_METAL_PROFILE` host-wait coverage | n/a | not counted: the wait inside `cuda_stream_destroy`, the `MAX_IN_FLIGHT` (48) back-pressure wait in `lock_open`, and the short waits in `quiesce`/`settle` (reviewer: a 4.56 ms destroy wait counted 0) | H1c follow-up before W2 stages rely on the counter | H1c review |
-| `SP1_METAL_PROFILE=1` launch cost with several threads | n/a | every launch takes the global `STAGES` mutex; 8 threads: about 430 ns per launch vs 150 ns with the profile off (single thread unaffected) | W6 profiling item (thread-local or atomic per-stage counters) | H1c review |
+| `SP1_METAL_PROFILE=1` launch cost with several threads | n/a | every launch takes the global `STAGES` mutex; 8 threads: about 430 ns per launch vs 150 ns with the profile off (single thread unaffected) | W6 profiling item (thread-local or atomic per-stage counters) ; W6: not changed by O1 (O1 measured no wall-time cost with the profile on at 2^28, single runs) | H1c review |
 | Pageable-upload staging footprint | driver-internal | bounded per command buffer (64 MiB), not per stream: up to 48 × 64 MiB = 3 GiB per stream outside the allocator budget when the stream is held (reviewer measured a 3,072 MiB peak) | W6 staging ring, or a per-stream cap in H1c; PLAN 2.2 (one budget) | H1c review |
 | Merkle launch shapes on Metal | PSOs built lazily at first launch | `LaunchShape::for_backend` builds all 6 (BN254) or 8 (KoalaBear) Merkle PSOs in `CudaTcsProver::new()`; one cold-shader-cache run measured 17,013.6 ms for the first BN254 `new()` (0.9 ms warm) | O8 (offline archive) / H1d prewarm | X4 review |
 | `println!` in `bench_commit_koala_bear_16` / `bench_commit_bn254` | `println!` | `eprintln!` on **every** backend (test-only, ungated fork change; fixes the `print_stdout` clippy failure) | none (test-only); listed for C1 | X4 review |
@@ -662,7 +692,7 @@ now.
 
 | Feature | CUDA | Metal (merged tree) | Parity item | Found in |
 |---|---|---|---|---|
-| `SP1_METAL_PROFILE` stage attribution | n/a | `profile::set_stage` is process-wide and never scoped. I6's `metal_phases` sets a stage at each of the 8 shard phases, so leakage is now bounded to a phase, but inside a phase the item stages (`logup_gkr_circuit`, `logup_gkr_sumcheck`, `jagged_eval`, `basefold_*`) still absorb the work after them (e.g. the post-GKR chip evaluations count under `logup_gkr_sumcheck`); concurrent shard provers overwrite each other's stage and phase records | W6 profiling item (O1: scoped or per-task stages) | I2a, I2b, I4a, I4b, I5, I6 reviews |
+| `SP1_METAL_PROFILE` stage attribution | n/a | `profile::set_stage` is process-wide and never scoped. I6's `metal_phases` sets a stage at each of the 8 shard phases, so leakage is now bounded to a phase, but inside a phase the item stages (`logup_gkr_circuit`, `logup_gkr_sumcheck`, `jagged_eval`, `basefold_*`) still absorb the work after them (e.g. the post-GKR chip evaluations count under `logup_gkr_sumcheck`); concurrent shard provers overwrite each other's stage and phase records | W6 profiling item (O1: scoped or per-task stages) ; **W6 gate: partly closed by O1** (profile stage per shard task); `metal_phases` phase records still process-wide, and with O7's overlap on (2^28 default) two shards' records interleave: per-stage A/Bs use `SP1_METAL_CORE_OVERLAP=0` or O1's per-task timeline | I2a, I2b, I4a, I4b, I5, I6 reviews |
 | `count_and_add_kernel` byte values 256..319 | counted into bins 256..319 and added to `dst` (in bounds of the `[16][320]` histogram) | `FAULT_INDEX`, value not counted; ≥ 320 is CUDA's only out-of-bounds case. `fill_buffer` with `max_log_row_count = 32`: CUDA writes `dst[i] = val` (`1<<31` is `INT_MIN`), Metal `FAULT_SHAPE`. Honest tracegen produces neither. I1's table row "out-of-bounds shared write" overstates CUDA's case | none (stricter); I1 note wording | I1 review |
 | `zerocheck_pad_adj_coop` slot indices | unchecked | unchecked (as CUDA), while the tiered `pad_adj` checks every operand and raises `FAULT_INDEX`; an out-of-range threadgroup access corrupts silently on Metal (PLAN 4.5) | I3a follow-up / PAR4 (add the check) | I3a review |
 | Jagged fold output start index (`jagged_mle.metal` fixLastVariable / fixLastTwo) | `startIndices[c] << 1` in 32 bits, then widened (wraps at ≥ 2^31) | widened to 64 bits, then shifted | none (differs only for start indices ≥ 2^31, which no shard reaches) | I3a review |
@@ -716,16 +746,35 @@ now.
 | PAR10 / X4 Groth16 default (`groth16_gpu`) | GPU Groth16 above 16 GB (sppark helper) | Metal GPU Groth16 (gnark on the Metal hooks, in the helper) is the default on the 32-48 GB and 64 GB+ tiers; the 24 GB tier keeps gnark's CPU prover. Revert knob `SP1_METAL_GROTH16=cpu` (gate: 2^28 job made by the CPU prover, verified, 39.99 s vs 34.21-34.60 s) | PAR10 closed for the 32 GB+ tiers; the 24 GB tier waits on ZS3/ZS12 (E-W5-4) | W5 gate |
 | `groth16-fixed-blinding` feature on non-macOS targets | n/a | gnark-ffi `build.rs` asserts macOS when the feature is on, so `cargo check/clippy --workspace --all-features` on Linux (upstream `pr.yml`) fails in that build script; zk-miner's Docker build (C1) does not use `--all-features` | C1 / B4 follow-up (on non-macOS leave the Go tag out with a `cargo:warning`) | B4 review |
 | gnark-ffi dev-dependency on `sp1-gpu-sys` | n/a | `cfg(target_os = "macos")`, not macOS + aarch64: on x86_64 macOS (or a forced CUDA/HIP backend) the gnark-ffi tests need nvcc | B4 follow-up (gate on aarch64, as the sp1-cuda capture test does) | B4 review |
-| MSM host-input registration when Metal refuses the pages (`HostInput::new`, `register_host` → `Ok(false)`) | n/a | the unbacked registration is never removed: one entry leaks per refused call, and a later overlapping `register_host` (B5's planned one-time pk registration) would get `AlreadyRegistered`. Hook calls still work through the copy | B2 follow-up | B2 review |
-| MSM error path (`msm_windows` / `msm_host`) | n/a | an early `?` after enqueued launches returns without `stream.synchronize()`; the host inputs are then unregistered while the GPU may still read them. Failure paths only | B2 follow-up (synchronize before drop on error) | B2 reviews |
+| MSM host-input registration when Metal refuses the pages (`HostInput::new`, `register_host` → `Ok(false)`) | n/a | the unbacked registration is never removed: one entry leaks per refused call, and a later overlapping `register_host` (B5's planned one-time pk registration) would get `AlreadyRegistered`. Hook calls still work through the copy | B2 follow-up ; **W6 gate: closed by G16** (`refused_registrations_fall_back_to_copies_and_are_not_kept`) | B2 review |
+| MSM error path (`msm_windows` / `msm_host`) | n/a | an early `?` after enqueued launches returns without `stream.synchronize()`; the host inputs are then unregistered while the GPU may still read them. Failure paths only | B2 follow-up (synchronize before drop on error) ; **W6 gate: closed by G16** (a failed MSM drains its stream before unregistering) | B2 reviews |
 | MSM bounds guards (`bn254_msm_bucket_piece`, `bn254_msm_len_scatter`) | n/a | out-of-range indices are skipped silently (as risc0), no fault word (PLAN 4.11) | B2 follow-up (convention) | B2 review |
 | MSM G-DET coverage at O0 / auto-O0 | n/a | the `g2-65536-groups` stress case (15 window groups, not the default configuration) did not finish within 10 minutes on the final code | B2 follow-up / O8 | B2 review |
 | `SP1_METAL_GROTH16_FREE_OS_MEMORY` | — | only the exact value `0` turns the helper's heap return off (`false` does not), unlike `SP1_GROTH16_GPU` | PAR13 (env audit) | B5 review |
 | Helper exit line after a GPU → CPU fallback | n/a | still prints "peak GPU-resident X GiB" after a refused allocation fell back to gnark's CPU prover (the proof verifies). The server cannot reach it (6 GiB minimum) | B5 follow-up (wording) | B5 review |
 | Server "Groth16 prover:" log vs the per-proof plan | n/a | the log and `prove_isolated_json` each read the Metal budget; near the 6 GiB threshold the logged plan can differ from the one used (tests assert the prover per proof) | B5 follow-up | B5 review |
-| First Groth16 after a new metallib or a cleared shader cache | prestarted GPU helper | MSM PSO compile on the first helper proof: cold-PSO gnark phase 17.07-17.24 s vs 7.19-7.82 s warm (B6); the worker's warm-up runs no Groth16, so the first job pays it | O8 (archives with the B2/B3 kernels) / zk-miner warm-up | B5, B6 |
+| First Groth16 after a new metallib or a cleared shader cache | prestarted GPU helper | MSM PSO compile on the first helper proof: cold-PSO gnark phase 17.07-17.24 s vs 7.19-7.82 s warm (B6); the worker's warm-up runs no Groth16, so the first job pays it | O8 (archives with the B2/B3 kernels) / zk-miner warm-up ; W6: G16 cut the cold standalone helper to 12.09-12.13 s (was 17.29 s); still open for O8 | B5, B6 |
 | Worker-path test (`metal_worker_bench`) Groth16 checks | n/a | no `proof_commits_sha256` check (the worker's job path has one; `Groth16Verifier::verify` falls back to Blake3 public-input hashing); CPU mode asserts zero GPU markers but not a positive CPU line | B6 follow-up (test) | B6 review |
 | Warm Metal Groth16 tail on a loaded machine | n/a | 1 of 7 warm 2^28 proofs in the B6 perf review took 10.69 s in the gnark phase (computeH 1.40 s, solve 4.64 s) at load 7.8, against 7.4-7.6 s | W6 (record the load beside timings) | B6 review |
+
+### Added at the W6 gate (2026-11-29), from the W6 merge reviews and the gate runs
+
+| Feature | CUDA | Metal (merged tree) | Parity item | Found in |
+|---|---|---|---|---|
+| LogUp-GKR device-rounds default: GPU-name match (P5) | n/a | `starts_with("Apple M5")` also matches names such as "Apple M50" or "Apple M5Ultra" (no space); no such chip exists. Plain M5 and M5 Pro get device rounds by inference (same architecture); only the M5 Max ran the O2 pack | O2 follow-up (word-boundary match); owner decision (E-W6-8) | O2 reviews |
+| Core/lift overlap default keyed on the tier row's name | CUDA's worker counts | forcing `SP1_METAL_TIER_SETTINGS=2^28` on a 16 GiB budget turns the overlap on; memory unmeasured there (the det fixture at that setting passed, footprint 16.39 GiB) | O7 follow-up (key on the budget too) | O7 reviews |
+| Core-stage gate (`set_unified_memory_core_stage_gate`) | n/a | process-wide `OnceLock`, first call wins: a second Metal builder in the same process (tests only today; a ZS3d settings change restarts the server) keeps the first gate even with an explicit `SP1_WORKER_NUM_CORE_WORKERS`; no unit test that N+1 workers behind a gate of N never exceed N in the core stage | O7 follow-up | O7 reviews |
+| `SP1_METAL_PROFILE` / `metal_phases` with the overlap on | n/a | no warning when both are on; stage and phase records of two shards interleave at the 2^28 default | O7 / O1 follow-up (log or disable the overlap under profiling) | O7 review |
+| Timeline off cost in `Stream::destroy` | n/a | reads the timeline's `signaled_value` (one Objective-C property read) per destroy even with the timeline off; a task's first wait before any `set_stage` is attributed to stage "" | O1 follow-up (minor) | O1 reviews |
+| Groth16 helper env access | n/a | Go's `os.Setenv` (CONSTRAINTS_JSON, GROTH16) can run while the Rust `groth16-gpu-setup` thread reads env vars (G16 moved arming beside the R1CS read); Rust's `ENV_LOCK` does not cover Go. Low risk on macOS (libc locks environ) | G16 follow-up | G16 review |
+| Groth16 helper Go/Rust hooks handshake | n/a | `gpuHooks` written from the Rust setup thread, read on the main goroutine, ordered only by a Rust `Condvar` the Go memory model cannot see; sound on arm64, the Go race detector would flag it | G16 follow-up (comment or atomic) | G16 review |
+| Groth16 helper domain tables | n/a | the domain read ahead of the key and `pk.Domain` are both live until `proveGroth16Gpu` returns (a second copy during the MSMs); inside the measured peaks (helper 14.40 GiB, was 15.43) | G16 follow-up | G16 review |
+| GPU R1CS solver with `dropR1csAfterSolve` | n/a | not exercised by a test (opt-in `SP1_GPU_R1CS_SOLVER=gpu` + a prep cache Macs do not ship) | G16 follow-up | G16 review |
+| `kb_ntt_dif_tile` comment and tests | n/a | the kernel-body comment still describes the rejected 512-thread TILE_K = 3 design; the committed tests do not cover the thread-count fallback or several tiles per threadgroup (> 65,536 tiles; the reviewer's scratch tests pass) | O4 follow-up (next kernel-touching item: comment; add a many-tiles case to `metal_ntt`) | O4 reviews |
+| `fri_window_split_reduce` bound comment | n/a | says "at most 2^31 products"; `monty_reduce` needs n ≤ MOD; actual n is tiny | O6 follow-up (comment) | O6 review |
+| `logup_gkr_round.metal:28` comment | n/a | still says device rounds are 0 unless the env var is 1 (kept for metallib byte-identity during O2) | O2 hand-off (next kernel-touching item) | O2 review |
+| `prep_cache_budget()` doc comment | n/a | lists only the CUDA/HIP defaults, not the Metal commit-only 64 MiB arm | O11 follow-up (comment) | O11 review |
+| Idle footprint after `Destroy` (O12) | n/a | not measured settled: V8's test ends the server 0.5 s after dropping its keys (12.46 → 11.65 GiB in the last 0.45 s) | O12 follow-up (a pause after `Destroy`) | W6 gate |
 
 ## 3. Getter status (generated)
 

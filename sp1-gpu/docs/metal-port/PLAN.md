@@ -1855,3 +1855,154 @@ gnark on every tier it is on. The plan body and the earlier errata are unchanged
     - `scratch/sp1/W5/B6/{home-kit,home,home-wb}`.
   - Keep `scratch/sp1/W5/B1/prep` (2.6 GB, the R1CS prep data), `B4/` (fixtures and references) and
     `SB1/m2pack`.
+
+## Errata after Wave 6 (2026-11-29)
+
+The W6 gate ran on 2026-11-29, 09:00–10:30 local (16:00–17:30 UTC), on this fork at `d67ec92bc` (the O7
+merge), against the W6 start `4e7fcea19`. The workflow's bullets were used (PLAN §6 states no W6 gate).
+**Verdict: PASSED.** The plan body and the earlier errata are unchanged. Logs are in
+`scratch/sp1/W6/GATE/` (`GATE.log` is the index); per-item merge logs are in `scratch/sp1/W6/merge-<ID>.log`.
+Every timed gate run was on a quiet machine (no other agent or build; 1-minute load 1.7-3.6, the floor
+being two system daemons using about 1.1 cores), under exclusive `gpu-run --huge`, memguard running with
+no action. The numbers are in `BASELINES-SP1.md` § "Wave 6 gate".
+
+- **E-W6-1. Merged: 7 items (G16 and six §6 rows). None of the items run in this wave is unmerged.**
+  - G16 `b4039facb` (Groth16 helper latency; not a §6 row, carried from E-W5-3), O1 `8fe528111` (profiling,
+    timeline, `LEADS.md`), O4 `baac0f4d0` (NTT tile and twiddles, lazy Poseidon2 internal layer), O11
+    `8cf587e60` (commit-only preprocessed cache, opt-in), O2 `7d2ea5976` (LogUp-GKR device rounds on M5,
+    FRI deferred readbacks), O6 `b78ad89c2` (FRI fold-window openings, node fold), O7 `d67ec92bc`
+    (core/lift overlap, on at 2^28 only). Each passed its merge gate (metal / none / Linux cross checks,
+    strict ABI tests, fmt, interleaved A/B within P3, det byte equality); no conflict, no follow-up commit.
+  - **Not run in W6** (no branch): O3 (zerocheck), O5 (LogUp-GKR memory and passes), O8 (cold-start
+    archives), O9 (small-Mac budgets), O10 (second queue), O13 (zero-copy trace view). O12 was run by this
+    gate as a measurement (E-W6-4). They carry to W6b/W7 (E-W6-7).
+- **E-W6-2. Gate bullets, each verified on the merged tree at this gate.**
+  - **PASS: net gain as an interleaved A/B** (old `4e7fcea19` built in a scratch target, same client, 3+3
+    processes, n = 9 per arm per setting, warm-up discarded): zkop-mix(3202) compressed `stark_secs`
+    **18.525 → 14.696 s (-20.67 %) at 2^28** (2.70 → **3.40 M c/s**) and **23.617 → 19.706 s (-16.56 %) at
+    the 16 GiB budget** (2.12 → **2.54 M c/s**). Every new proof beat every old proof. The products of
+    the per-item deltas (-21.4 % / -16.5 %) agree.
+  - **PASS: determinism (P1).** In det mode the compressed zkop proof is accepted, i.e. byte-equal to the
+    one CPU golden, on both `4e7fcea19` and `d67ec92bc`, so the two trees' compressed proofs are byte-equal;
+    Metal transcripts identical (13,921 events); core shard accepted on both. Groth16 fixed randomness:
+    B4's oracle **8/8 byte-equal** to CPU gnark on the merged tree (closes the "inferred" Groth16 rows of
+    O4, O6 and O7).
+  - **PASS: no regression (P3).** Every measured stage at both settings is faster or within noise:
+    shrink + wrap STARK 7.80 → 7.68 s; Groth16 gnark phase 7.545 → 5.245 s; O12 shows no drift. (Item-level
+    per-stage checks are in the notes; with O7's overlap on at 2^28 per-stage comparison needs
+    `SP1_METAL_CORE_OVERLAP=0`, E-W6-6.)
+  - **PASS: memory (P4).** Peaks at 2^28: GPU-resident 16.25-16.85 → **14.98-15.77 GiB**, `phys_footprint`
+    lifetime max 19.27-20.26 → 19.41-20.16 GiB; at 16 GiB: 12.85-12.86 → 12.71-12.76 GiB and 14.73-14.97 →
+    14.58-15.13 GiB, inside the 24 GB tier's 14.96-15.25 GiB. Groth16 group bound at 2^28 20.34 → **19.45
+    GiB**. No tier, shard size, pool cap, budget or 2^27/2^28 selection changed in W6.
+  - **PASS: `make metal-gates`** split per setting with `SP1_METALLIB` set: every step of O2, O0, Oz and
+    the three auto-* settings, loops and prod; `metal_audit` 267 kernels, **`sbar=0`** (E-W5-6 holds), tg 0,
+    lane 0, i128 0.
+  - **PASS: T3 from a full run**: **695 tests, 569 pass, 0 fail, 22 unported** (the PAR1/PAR2 tracegen
+    kernels, as before), **104 ignored**; `sp1-gpu-sys` alone 390 pass, 0 fail, 66 ignored (`T3-status.md`).
+  - Not re-run at this gate, covered at the merges: the cross-target and `SP1_GPU_BACKEND=none` checks,
+    `cargo fmt`, per-item G-VAL, clippy, gnark-ffi Go tests.
+- **E-W6-3. Headline numbers (gate, M5 Max).**
+  - `stark_secs` and M c/s: as E-W6-2. Host waits per proof: **13,470 → 3,469** (2^28), **26,508 → 6,759**
+    (16 GiB); blocked time 16.6 → 13.7 s and 20.3 → 16.6 s.
+  - **E2E Groth16 job at 2^28** (worker path: execute, compressed, Groth16 wrap; all verified, seal
+    accepted): **34.03 → 27.65 s (-18.8 %)**; gnark phase warm **7.545 → 5.245 s (-30.5 %)**: solve 3.36 →
+    1.71 s, reads 1.69 → 1.48 s, MSMs 2.01 → 1.84 s. The W5 goal "total Groth16 under 5 s" is **still not
+    met by 0.25 s** (E-W5-3); G16's estimated lever is an opt-in R1CS prestart (E-W6-5).
+  - Where the time goes now (2^28, O1 timeline, merged tree): wall 14.6 s, GPU busy 10.7 s, **GPU idle 3.9 s
+    (26.7 %)**, of which residency-set commits 2.5 s, readback waits 0.95 s, allocator drains 0.33 s.
+- **E-W6-4. O12 sustained run** (one server, 16 compressed proofs back to back at 2^28, 12 scored zkop-mix(3202)):
+  `stark_secs` 14.457-14.789 s, first-3 median 14.637 vs last-3 14.668 s (**no drift**); `phys_footprint`
+  at proof end 12.44-13.59 GiB with no trend, lifetime max 20.44 GiB from proof 2 on (no accumulation);
+  GPU-resident peak 16.02 GiB; **thermal state nominal throughout** (`NSProcessInfo.thermalState`, `pmset`
+  no warning). Idle footprint after `Destroy` is **not settled**: V8's test ends the server 0.5 s after
+  dropping its keys (11.65 GiB at the last sample). O12 stays open for that figure and for the "repeated
+  before RC" run.
+- **E-W6-5. Opt-in knobs left OFF (P4 owner decisions), re-measured at this gate on the merged tree,
+  16 GiB budget, n = 6 per arm, interleaved:**
+  - `SP1_METAL_CORE_OVERLAP=1` (O7) on the 24 GB settings: **19.694 → 18.343 s (-6.86 %)**; GPU-resident
+    12.74 → 12.91 GiB (cached blocks), footprint max 15.10 → 15.08 GiB.
+  - `SP1_METAL_PREP_CACHE_COMMIT_ONLY=1` (O11): **-3.45 %** (19.015 s); peaks unchanged (12.74 / 15.11 GiB).
+  - Both: **-9.94 %** (17.736 s, 2.82 M c/s); GPU-resident 12.92 GiB, footprint max **15.32 GiB** (above the
+    24 GB tier's 12.85-12.89 / 14.96-15.25 GiB figures).
+  - From the items, not re-measured here: overlap with 2^27 on 36 GB Macs -5.93 % for +0.3 GiB GPU-resident
+    (O7); the full preprocessed cache at 16 GiB (`SP1_GPU_PREP_CACHE_MIB=2048`) a further -1.0 % for +0.90 GiB
+    GPU-resident (O11); commit-only at 2^28 as a memory lever, about -1.25 GiB GPU-resident (O11 probe, not
+    timed); the Metal Groth16 helper on the 24 GB tier 7.56 → 5.22 s gnark phase with a 19.19-19.68 GiB group
+    bound (G16 and its reviewer); `SP1_METAL_POOL_CACHE_BYTES=8 GiB` at 2^28: no gain, +4.2 GiB (O1, not
+    viable); the Groth16 R1CS prestart (G16): estimated 4.2 s gnark phase for +4.4 GiB, not implemented.
+- **E-W6-6. GPU-family-gated defaults (P5) and their owner packs.**
+  - **LogUp-GKR device rounds (O2)**: on by default only for GPU names starting "Apple M5" without the word
+    "Ultra"; every other GPU keeps host rounds; `SP1_METAL_GKR_DEVICE_ROUNDS=0/1/auto`. Validated on this
+    M5 Max only; plain M5 and M5 Pro are enabled by inference (same architecture). **O2 pack**:
+    `~/zkminer/scratch/sp1/W6/O2/m2pack/sp1-o2-m2pack.tar.gz`, sha256
+    `8078f077e43bfbf53f9b4d46b942b938096c52517c6259d49bfddf9f0865375a` (11,267,940 B, re-hashed at the gate);
+    `bash run.sh` (~1.5 min on the M5 Max, `--quick` available), send back `results-o2-*.tar.gz`; run on an
+    M1 and an M2 (M3/M4 if available, an M5 Ultra to enable it there). Step 01 (last-threadgroup probe,
+    0 wrong sums in 2,000) and step 04 (negative control must fail) decide it.
+  - **SB1 pack** (unchanged from E-W5-9): `~/zkminer/scratch/sp1/W5/SB1/m2pack/sp1-sb1-m2pack.tar.gz`, sha256
+    `2c8c53a01b8bbe164e5ad4da40c17919d7afb2bdaea90124c00b8a8059c08f3c` (re-hashed at the gate); still not run
+    on an M2/M1.
+  - O4's and O6's kernels use no cross-threadgroup ordering, SIMD lockstep or (O6) threadgroup memory: on
+    for every family, speed measured on the M5 only. O7's overlap is host-side and keyed on the tier, not the
+    GPU family.
+  - With O7's overlap on at 2^28, `SP1_METAL_PROFILE` stage and `metal_phases` records of two shards
+    interleave (E-W2-4): per-stage A/Bs at 2^28 must set `SP1_METAL_CORE_OVERLAP=0` or read O1's per-task
+    timeline split.
+- **E-W6-7. Remaining leads, ranked for W6b/W7** (measured ceilings at 2^28 on the merged tree unless stated;
+  from `scratch/sp1/leads/LEADS.md` plus the gate's merged-tree timeline, appended there as § 5; ceilings
+  overlap, do not add them).
+  1. **Residency-set churn at 2^28** (no W6 row; nearest O9): 2.5 s of GPU idle in `MTLResidencySet commit`
+     plus 0.33 s of allocator drains per proof (19 % of 14.6 s). Levers that keep memory: commit the set off
+     the critical path when the buffer is created, or reuse big blocks across shards by size. A bigger pool
+     cap is not viable (O1).
+  2. **Remaining host waits** (O2 follow-up / O10): 3,469 waits, 0.95 s of readback-drained idle at 2^28;
+     6,759 at 16 GiB.
+  3. **Leaf hash** (O4 hand-off): 2.44 s, 23 % of GPU time, compute-bound at 0.79 G perms/s; sparse
+     partial rounds (bit-exact in field elements) are the remaining lever.
+  4. **LogUp-GKR kernels** (O5, not run): ~2.3 s of GPU time in many tiny dispatches.
+  5. **Zerocheck kernels** (O3, not run): `bivariate_kb_128` 0.87 s + `ext_128` 0.57 s.
+  6. **24 GB tier**: the opt-in knobs of E-W6-5 (-9.9 % together) and the per-shard normalize `setup`
+     (O11 commit-only covers it); O9.
+  7. **Basefold/jagged** (O6 hand-offs): `fri_window_partial` ALU-bound; jagged two-round fix-and-sum and
+     hadamard folds (~0.28 s each).
+  8. **Groth16** (G16 hand-offs): R1CS prestart (opt-in, +4.4 GiB) for the 5 s goal; G2 GLV; a sort cache
+     shared by B1/B2.
+  9. **Cold start** (O8): cold Groth16 helper 12.1 s; Merkle/BN254 PSO builds; archives must include the
+     B2/B3 kernels.
+  10. O13 zero-copy trace view (halves trace memory; changes the tier table, an owner decision); O10's
+      second queue.
+- **E-W6-8. Owner decisions needed.**
+  - **(a)** The 24 GB tier's opt-in knobs (E-W6-5): overlap and/or commit-only cache on by default there
+    (-6.9 % / -3.5 % / -9.9 % together), against +0.17 GiB GPU-resident and up to 15.32 GiB footprint.
+  - **(b)** Run the O2 pack (and the SB1 pack, still owed from E-W5-10c) on an M1/M2 (M3/M4, M5 Ultra if
+    available) before extending device rounds, and confirm that plain M5 and M5 Pro may stay enabled by
+    inference.
+  - **(c)** The Groth16 "under 5 s" goal (5.245 s warm): accept it, or approve the opt-in R1CS prestart
+    (+4.4 GiB during the shrink+wrap STARK).
+  - **(d)** E-W5-4 revisited: with G16 the opt-in Metal helper's group bound on the 24 GB tier is
+    19.19-19.68 GiB, under zk-miner's 20.25 GiB 2^27 figure; the tier still waits on a real 24 GB Mac.
+  - **(e)** An owner for the residency-churn lead (E-W6-7 #1), and the W6b scope among O3, O5, O8, O9, O10,
+    O13.
+  - **(f)** O2's ungated, behaviour-identical `CudaTcsProver` deferred-call refactor (`merkle_tree/src/single_layer.rs`)
+    may stay ungated.
+  - **(g)** O7's overlap on 64 GB+ Macs stays off until measured there.
+  - Carried: E-W5-10 (d), (e); C1 Docker/Windows build owner-blocked; kit rebuild with this tree (E-W5-8 f).
+- **E-W6-9. Process notes for later waves.**
+  - `gpu-run` caps SP1 at 22 GiB by default, which picks the 24 GB tier; the 2^28 setting needs
+    `GPU_RUN_SP1_CEILING=0` with `--no-budget` (28.08 GiB budget).
+  - The item A/Bs ran on a loaded machine (load 2-41, other W6 agents); this gate's quiet-machine net A/B
+    confirms their sum. Lock waits under contention timed out (rc 75) several times; use `--wait 420`.
+  - PARITY: the O1, O4, O6 and O11 rows were added from their notes at this gate, G16 closes two W5-gate
+    §2 rows, and a §2 "Added at the W6 gate" list carries the merge reviews' minor findings.
+- **E-W6-10. Disk.** 48 GiB free on `/System/Volumes/Data` after the gate (before this list is acted on).
+  Deletable:
+  - the 7 merged W6 worktrees `deps/sp1-wt-{G16,O1,O2,O4,O6,O7,O11}` (107 MB each; targets already deleted),
+    plus the 57 older merged `deps/sp1-wt-*` worktrees (E-W5-11);
+  - `target-merge/debug` (2.1 GB), `target-merge/x86_64-unknown-linux-gnu` (0.95 GB), `target-merge/tmp`
+    (0.95 GB);
+  - scratch: `scratch/sp1/W6/{G16,O1,O2,O4,O6,O7,O11}/bin` and `scratch/sp1/W6/merge-*/bin` (A/B server
+    binaries, 2.6 GB together), `scratch/sp1/W6/{O6/r1,O6/gates,GATE/gates}` (IR and libraries, 4.7 GB),
+    `scratch/sp1/W6/GATE/bin` (179 MB), the `fixtures` copies in `scratch/sp1/W6/merge-*` (42 MB each).
+  - Keep `target-merge/release` (32 GB), `scratch/sp1/W6/O2/m2pack`, `scratch/sp1/W5/SB1/m2pack`,
+    `scratch/sp1/leads/LEADS.md` and the `GATE.log` index.
