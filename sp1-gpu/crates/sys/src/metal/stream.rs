@@ -605,11 +605,9 @@ impl Stream {
                     Some((value, cb)) => {
                         // O1: the in-flight back-pressure wait (not a counted host wait,
                         // E-W1b-6) is on the timeline.
-                        let t0 = if timeline::timeline_enabled() { timeline::now_ns() } else { 0 };
+                        let t0 = timeline::wait_start();
                         self.wait_without_lock(value, Some(&cb));
-                        if t0 != 0 {
-                            timeline::wait("backpressure", t0);
-                        }
+                        timeline::uncounted_wait("backpressure", t0);
                     }
                     // Nothing in flight, and the whole budget is command buffers that other
                     // threads are creating (only with 48 or more threads opening work on this
@@ -693,13 +691,16 @@ impl Stream {
         let mut st = self.lock_open()?;
         let open = st.open.as_mut().expect("lock_open opens a command buffer");
         // O1, SP1_GPU_KERNEL_PROFILE: every launch gets an encoder of its own, sampled at its
-        // start and end (Apple GPUs sample counters only at stage boundaries).
-        let sampled = if timeline::kernel_profile_enabled() {
+        // start and end (Apple GPUs sample counters only at stage boundaries). A launch that
+        // cannot be sampled gets a fresh unsampled encoder, so it never runs inside another
+        // launch's sampled interval.
+        let profiling = timeline::kernel_profile_enabled();
+        let sampled = if profiling {
             autoreleasepool(|| open.launch.kernel_profile_pass(&open.cb, self.id))
         } else {
             None
         };
-        if sampled.is_some() || !matches!(open.encoder, Encoder::Compute(_)) {
+        if profiling || !matches!(open.encoder, Encoder::Compute(_)) {
             self.end_encoder(open);
             let enc = autoreleasepool(|| match &sampled {
                 Some(desc) => open.cb.compute_command_encoder_with_descriptor(desc).to_owned(),
@@ -883,9 +884,19 @@ impl Stream {
                 let st = self.lock();
                 st.in_flight.iter().filter(|f| f.value <= value).map(|f| f.cb.clone()).collect()
             };
+            // O1: a settle wait outside a counted host wait (E-W1b-6) is on the timeline.
+            let blocks = timeline::timeline_enabled()
+                && pending.iter().any(|cb| {
+                    !matches!(
+                        cb.status(),
+                        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                    )
+                });
+            let t0 = if blocks { timeline::wait_start() } else { 0 };
             for cb in pending {
                 cb.wait_until_completed();
             }
+            timeline::uncounted_wait("settle", t0);
         }
         let _ = self.poll();
     }
@@ -1159,7 +1170,13 @@ impl Stream {
                 None => Ok(self.flush_locked(&mut st, false).0),
             }
         };
+        // O1: the destroy wait (not a counted host wait, E-W1b-6) is on the timeline.
+        let t0 = match result {
+            Ok(value) if self.timeline.signaled_value() < value => timeline::wait_start(),
+            _ => 0,
+        };
         let result = result.and_then(|value| self.wait_value(value));
+        timeline::uncounted_wait("destroy", t0);
         // After an error too: the stream is gone either way, and the process's GPU state is
         // poisoned (see `AllocOrder`).
         alloc::forget_stream(Arc::as_ptr(&self) as StreamKey);

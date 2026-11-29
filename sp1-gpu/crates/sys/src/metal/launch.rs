@@ -171,17 +171,18 @@ impl CommandBufferState {
 
     /// O1, `SP1_GPU_KERNEL_PROFILE`: the pass descriptor of the compute encoder for the next
     /// launch, which samples the GPU timestamp at the encoder's start and end into the command
-    /// buffer's page (creating the page). `None` when the page is full (the launch flushes and
-    /// retries) or the device cannot sample.
+    /// buffer's page (creating the page). `None` when the page has no sample buffer or the
+    /// launch is past its sampled slots (the launch is not timed and is counted as a dispatch
+    /// without valid samples), or the page is full (the launch flushes and retries).
     pub(crate) fn kernel_profile_pass(
         &mut self,
         cb: &CommandBufferRef,
         stream: u64,
     ) -> Option<metal::ComputePassDescriptor> {
         let page = self.page.get_or_insert_with(|| new_page(cb, stream));
-        let samples = page.samples.as_ref()?;
+        let (samples, slots) = page.samples.as_ref()?;
         let slot = page.used();
-        (slot < page.capacity).then(|| timeline::sampled_pass(samples, slot))
+        (slot < page.capacity && slot < *slots).then(|| timeline::sampled_pass(samples, slot))
     }
 }
 
@@ -198,9 +199,10 @@ struct FaultPage {
     /// The kernel of each launch, in order; its length is the words in use.
     names: Mutex<Vec<&'static str>>,
     capacity: usize,
-    /// O1, `SP1_GPU_KERNEL_PROFILE` only: two GPU timestamps per launch, and each launch's
-    /// thread count and first parameter bytes (for the timeline's per-dispatch records).
-    samples: Option<metal::CounterSampleBuffer>,
+    /// O1, `SP1_GPU_KERNEL_PROFILE` only: two GPU timestamps for each of the first `.1`
+    /// launches, and each launch's thread count and first parameter bytes (for the timeline's
+    /// per-dispatch records).
+    samples: Option<(metal::CounterSampleBuffer, usize)>,
     launches: Mutex<Vec<timeline::Launch>>,
 }
 
@@ -324,9 +326,14 @@ pub fn check_faults() -> usize {
         }
         let words = page.words();
         let names = page.names.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(samples) = &page.samples {
-            let launches = page.launches.lock().unwrap_or_else(|e| e.into_inner());
-            timeline::add_dispatches(samples, &names, &launches);
+        match &page.samples {
+            Some((samples, slots)) => {
+                let launches = page.launches.lock().unwrap_or_else(|e| e.into_inner());
+                timeline::add_dispatches(samples, *slots, &names, &launches);
+            }
+            // O1: a command buffer Metal gave no sample buffer is not silently left out.
+            None if timeline::kernel_profile_enabled() => timeline::add_unsampled(names.len()),
+            None => {}
         }
         for (i, &word) in words.iter().enumerate() {
             if word != 0 {
@@ -1024,35 +1031,110 @@ pub mod profile {
             }
         }
         if enabled() {
+            // O1 (E-W2-4): a thread inside a shard task counts into that task's stage.
+            let task_stage = task_stage();
             let mut guard = STAGES.lock().unwrap_or_else(|e| e.into_inner());
             let s = &mut *guard;
-            match s.table.get_mut(s.current.as_str()) {
+            let stage = task_stage.as_deref().unwrap_or(s.current.as_str());
+            match s.table.get_mut(stage) {
                 Some(c) => c.add(&delta),
                 None => {
                     let mut c = Counters::default();
                     c.add(&delta);
-                    s.table.insert(s.current.clone(), c);
+                    s.table.insert(stage.to_string(), c);
                 }
             }
         }
     }
 
     /// Makes `name` the current stage of the per-stage table (and, with `SP1_METAL_TIMELINE`
-    /// on, writes the change to the timeline, O1).
+    /// on, writes the change to the timeline, O1). On a thread inside a shard [`Task`] it is
+    /// that task's stage too (O1, E-W2-4).
     pub fn set_stage(name: &str) {
         enabled();
         {
             let mut s = STAGES.lock().unwrap_or_else(|e| e.into_inner());
             name.clone_into(&mut s.current);
         }
+        let task = TASK.with(|t| {
+            t.borrow().as_ref().map(|t| {
+                name.clone_into(&mut t.stage.lock().unwrap_or_else(|e| e.into_inner()));
+                t.id
+            })
+        });
         if super::timeline::timeline_enabled() {
-            super::timeline::stage(name);
+            super::timeline::stage(name, task.unwrap_or(0));
         }
     }
 
-    /// The current stage (process-wide; O1's timeline records it with each host wait).
-    pub fn current_stage() -> String {
-        STAGES.lock().unwrap_or_else(|e| e.into_inner()).current.clone()
+    /// The current stage and task of the calling thread: the stage of its shard [`Task`] when
+    /// it is inside one (its id, else 0), else the process-wide stage. O1's timeline records it
+    /// with each host wait and command buffer.
+    pub fn current_stage() -> (String, u64) {
+        let task = TASK.with(|t| {
+            t.borrow()
+                .as_ref()
+                .map(|t| (t.stage.lock().unwrap_or_else(|e| e.into_inner()).clone(), t.id))
+        });
+        match task {
+            Some(s) => s,
+            None => (STAGES.lock().unwrap_or_else(|e| e.into_inner()).current.clone(), 0),
+        }
+    }
+
+    /// The id of the shard [`Task`] the calling thread is in (0: none).
+    pub fn current_task() -> u64 {
+        TASK.with(|t| t.borrow().as_ref().map_or(0, |t| t.id))
+    }
+
+    fn task_stage() -> Option<String> {
+        TASK.with(|t| {
+            t.borrow().as_ref().map(|t| t.stage.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        })
+    }
+
+    /// O1 (E-W2-4, the scoped stage): one shard proof's own profile stage. `set_stage` is
+    /// process-wide, so with two shards in flight each overwrote the other's stage. A shard
+    /// task is entered ([`enter_task`]) on every thread that runs a piece of the shard (the
+    /// prover's blocking sections, and every poll of its tracegen future); while a thread is
+    /// inside it, [`set_stage`] also names the task's stage, and the host waits, the
+    /// `SP1_METAL_PROFILE` per-stage counters and the timeline's waits, stage changes and
+    /// command buffers of that thread are attributed to the task's stage and id. Threads outside
+    /// any task (rayon and `spawn_blocking` helpers the shard code starts itself) keep the
+    /// process-wide stage, with task id 0.
+    pub struct Task {
+        id: u64,
+        stage: Mutex<String>,
+    }
+
+    impl Task {
+        /// The task's id (the shard id of O1's timeline marks).
+        pub fn id(&self) -> u64 {
+            self.id
+        }
+    }
+
+    thread_local! {
+        static TASK: std::cell::RefCell<Option<std::sync::Arc<Task>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A new shard task with id `id`, when `SP1_METAL_PROFILE` or the timeline is on; `None`
+    /// otherwise (nothing is attributed per task then, and entering `None` is free).
+    pub fn new_task(id: u64) -> Option<std::sync::Arc<Task>> {
+        (enabled() || super::timeline::timeline_enabled())
+            .then(|| std::sync::Arc::new(Task { id, stage: Mutex::new(String::new()) }))
+    }
+
+    /// Makes `task` the calling thread's task; returns the previous one (to restore).
+    pub fn enter_task(task: Option<std::sync::Arc<Task>>) -> Option<std::sync::Arc<Task>> {
+        TASK.with(|t| t.replace(task))
+    }
+
+    /// True inside a [`HostWait`] on this thread (O1: the timeline's uncounted waits are only
+    /// recorded outside one, since a counted wait already covers them).
+    pub(crate) fn in_host_wait() -> bool {
+        DEPTH.with(Cell::get) > 0
     }
 
     /// The per-stage table (empty unless [`enabled`]).

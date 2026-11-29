@@ -6,9 +6,12 @@ usage: timeline.py <timeline.tsv> [--proofs 1,2,3] [--json out.json]
 The file (sys/src/metal/timeline.rs) holds, on one host clock (ns):
   A unix_ns host_ns                         clock anchor
   T tid name                                thread name
-  C stream commit start end                 a command buffer: commit, GPU start, GPU end
-  W tid kind start end stage                a host wait (counted ones, plus "backpressure")
-  S tid t stage                             a stage change (SP1_METAL_PROFILE stage, process-wide)
+  C stream commit start end task            a command buffer: commit, GPU start, GPU end, and the
+                                            shard task of the committing thread (0: none)
+  W tid kind start end stage task           a host wait (counted ones, plus the uncounted
+                                            "backpressure", "destroy", "settle"), with the stage
+                                            and shard task of the waiting thread
+  S tid t stage task                        a stage change (task 0: the process-wide stage)
   M tid t text                              a mark: proof_begin/proof_end, shard_begin <path> <air>,
                                             shard_end
   D start end kernel                        a dispatch (only with SP1_GPU_KERNEL_PROFILE on)
@@ -68,8 +71,8 @@ def load(path):
         f = line.rstrip('\n').split('\t')
         k = f[0]
         try:
-            if k == 'C': C.append((int(f[3]), int(f[4]), int(f[2]), int(f[1])))
-            elif k == 'W': W.append((int(f[3]), int(f[4]), f[2], f[5] if len(f) > 5 else '', int(f[1])))
+            if k == 'C': C.append((int(f[3]), int(f[4]), int(f[2]), int(f[1]), int(f[5]) if len(f) > 5 else 0))
+            elif k == 'W': W.append((int(f[3]), int(f[4]), f[2], f[5] if len(f) > 5 else '', int(f[1]), int(f[6]) if len(f) > 6 else 0))
             elif k == 'S': S.append((int(f[2]), f[3] if len(f) > 3 else '', int(f[1])))
             elif k == 'M': M.append((int(f[2]), f[3], int(f[1])))
             elif k == 'D': D.append((int(f[1]), int(f[2]), f[3], f[4] if len(f) > 4 else ''))
@@ -141,11 +144,13 @@ def analyse(path, only=None):
         busy = union(cb_iv, lo, hi)
         busy_ns = sum(b - a for a, b in busy)
         # shards (by id; shards may overlap, e.g. a compose shard's host tracegen beside a core shard)
-        shards = []; opened = {}
+        shards = []; opened = {}; task_kind = {}
         for t, text, tid in M:
             if t < lo or t > hi: continue
             if text.startswith('shard_begin'):
                 sid, k = shard_kind(text); opened[sid] = (t, k)
+                try: task_kind[int(sid)] = k
+                except ValueError: pass
             elif text.startswith('shard_end'):
                 sid = text.split()[1] if len(text.split()) > 1 else None
                 if sid in opened:
@@ -174,8 +179,12 @@ def analyse(path, only=None):
                 key = (kind_at(x), name or '(none)')
                 st[key][0] += y - x; st[key][1] += overlap(busy, x, y)
         Wp = [w for w in W if lo <= w[0] < hi]
+        # E-W2-4: a wait inside a shard task belongs to that shard's kind, also while two shards
+        # are in flight; one outside any task (task 0) gets the kind of the time it happened.
+        def wait_kind(w):
+            return task_kind.get(w[5], kind_at(w[0])) if w[5] else kind_at(w[0])
         for w in Wp:
-            key = (kind_at(w[0]), w[3] or '(none)')
+            key = (wait_kind(w), w[3] or '(none)')
             st[key][2] += 1; st[key][3] += w[1] - w[0]
         # gaps
         gaps = []
@@ -208,7 +217,7 @@ def analyse(path, only=None):
                 g1 = g1 - z
             if best is not None:
                 end = min(best[1], g1)
-                k = (key_kind, best[3] or '(none)', 'wait:' + best[2])
+                k = (wait_kind(best), best[3] or '(none)', 'wait:' + best[2])
                 c = cause[k]; c[0] += 1; c[1] += g1 - g0; c[2] += end - g0; c[3] += g1 - end
             else:
                 k = (key_kind, stage_at(g0) or '(none)', 'host')
@@ -229,7 +238,30 @@ def analyse(path, only=None):
             if lo <= a < hi:
                 e = alloc[(kind_at(a), stage_at(a) or '(none)', k)]; e[0] += n; e[1] += by; e[2] += b - a
                 e[3] += (b - a) - overlap(busy, a, b)
-        results.append(dict(alloc=dict(alloc), proof=pi, wall=hi - lo, busy=busy_ns, gaps=len(gaps),
+        # E-W2-4: the time two shards were in flight, split by shard task: each task's GPU busy
+        # (its command buffers), its host waits, and the GPU idle its waits caused.
+        ov = [(x, y) for x, y, k in segs if k == 'overlap']
+        split = collections.defaultdict(lambda: [0, 0, 0, 0])  # busy, waits, wait ns, idle ns
+        if ov:
+            for task in {c[4] for c in C} | {w[5] for w in Wp}:
+                kind = task_kind.get(task, 'none') if task else 'no task'
+                tb = union([(c[0], c[1]) for c in C if c[4] == task], lo, hi)
+                for x, y in ov:
+                    split[kind][0] += overlap(tb, x, y)
+            for w in Wp:
+                if any(x <= w[0] < y for x, y in ov):
+                    kind = task_kind.get(w[5], 'none') if w[5] else 'no task'
+                    split[kind][1] += 1; split[kind][2] += w[1] - w[0]
+            for g0, g1 in gaps:
+                for x, y in ov:
+                    a, b = max(g0, x), min(g1, y)
+                    if b <= a: continue
+                    j = bisect.bisect_right(wstarts, a); best = None
+                    for w in Wp[max(0, j - 64):j]:
+                        if w[0] <= a <= w[1] and (best is None or w[1] > best[1]): best = w
+                    kind = (task_kind.get(best[5], 'none') if best[5] else 'no task') if best else 'host'
+                    split[kind][3] += b - a
+        results.append(dict(split=dict(split), overlap=sum(y - x for x, y in ov), alloc=dict(alloc), proof=pi, wall=hi - lo, busy=busy_ns, gaps=len(gaps),
                             kinds=kinds, stages=dict(st), causes=dict(cause), kst=dict(kst), kern=dict(kern), longg=dict(longg),
                             shards=len(shards), waits=len(Wp), cbs=sum(1 for c in C if lo <= c[0] < hi)))
     return results
@@ -255,6 +287,11 @@ def report(results):
         print("   GPU idle gaps >= 2 ms (kind / stage when the GPU went idle -> stage when it resumed / cause)   gaps  idle s")
         for (k, a, b, c), (cnt, tot) in sorted(r['longg'].items(), key=lambda x: -x[1][1])[:30]:
             print(f"   {k+' / '+a+' -> '+b+' / '+c:70s} {cnt:6d} {s(tot):7.3f}")
+        if r.get('split'):
+            print(f"   two shards in flight: {s(r['overlap']):.3f} s, split by shard task (E-W2-4)")
+            print("   task kind      GPU busy s   waits  blocked s  GPU idle caused s")
+            for k, (b, n, wn, idle) in sorted(r['split'].items(), key=lambda x: -x[1][0]):
+                print(f"   {k:14s} {s(b):10.3f} {n:7d} {s(wn):10.3f} {s(idle):17.3f}")
         if r['alloc']:
             print("   buffer creations (N) / releases (R) / residency commits (Z)   count   GiB   host s  GPU idle s")
             for (k, n, c), (cnt, by, t, gi) in sorted(r['alloc'].items(), key=lambda x: (x[0][2], -x[1][2])):

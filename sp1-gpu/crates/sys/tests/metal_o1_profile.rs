@@ -33,7 +33,13 @@ fn run_child(name: &str, env: &[(&str, &str)]) -> (bool, String) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"]);
     cmd.env("O1_CHILD", "1");
-    for k in ["SP1_METAL_DEBUG", timeline::KERNEL_PROFILE_ENV, timeline::TIMELINE_ENV] {
+    for k in [
+        "SP1_METAL_DEBUG",
+        "SP1_METAL_PROFILE",
+        "SP1_METAL_DISPATCHES_PER_CB",
+        timeline::KERNEL_PROFILE_ENV,
+        timeline::TIMELINE_ENV,
+    ] {
         cmd.env_remove(k);
     }
     for (k, v) in env {
@@ -154,7 +160,7 @@ fn child_profile_on() {
         assert!(text.contains(needle), "{needle:?} missing from the timeline");
     }
     // Each wait is labelled with its stage.
-    assert!(text.lines().any(|l| l.starts_with("W\t") && l.ends_with("o1-second-half")));
+    assert!(text.lines().any(|l| l.starts_with("W\t") && l.ends_with("\to1-second-half\t0")));
     println!(
         "o1-probe: {} command buffers, {} waits, {} dispatches, kernel {:.3} ms, cb busy {:.3} ms",
         cbs.len(),
@@ -162,6 +168,19 @@ fn child_profile_on() {
         disp.len(),
         ns as f64 / 1e6,
         busy as f64 / 1e6
+    );
+    // A stream destroyed with work in flight: its wait (uncounted by SP1_METAL_PROFILE) is on the
+    // timeline.
+    let s = Stream::new(StreamConfig::default());
+    let a = DeviceMem::new((N * 4) as usize);
+    for _ in 0..50 {
+        must(add(a.addr(), N, 1, &s));
+    }
+    must(s.destroy());
+    let text = timeline::pending_timeline_text();
+    assert!(
+        text.lines().any(|l| l.starts_with("W\t") && l.contains("\tdestroy\t")),
+        "no destroy wait"
     );
     // The files: written by the flush.
     timeline::flush();
@@ -183,6 +202,130 @@ fn child_profile_off() {
     timeline::flush();
     assert!(timeline::kernel_rows().is_empty());
     assert_eq!(timeline::timeline_lines(), 0, "events recorded with the timeline off");
+}
+
+/// Two threads, each inside a shard task of its own, prove "shards" at the same time while
+/// both keep calling `set_stage`; a third thread outside any task waits too.
+fn two_tasks() -> Vec<String> {
+    let run = |task: u64, stage: &'static str| {
+        std::thread::spawn(move || {
+            let t = sp1_gpu_sys::MetalTask::new(task);
+            let _in = t.enter();
+            let s = Stream::new(StreamConfig::default());
+            let a = DeviceMem::new((N * 4) as usize);
+            a.write_u32(&vec![0; N as usize]);
+            for _ in 0..20 {
+                profile::set_stage(stage);
+                for _ in 0..4 {
+                    must(add(a.addr(), N, 1, &s));
+                }
+                must(s.synchronize());
+            }
+            assert!(a.read_u32(N as usize).iter().all(|&w| w == 80));
+        })
+    };
+    let (x, y) = (run(41, "o1-task-a"), run(42, "o1-task-b"));
+    // Outside any task: the process-wide stage, task 0.
+    let s = Stream::new(StreamConfig::default());
+    let a = DeviceMem::new((N * 4) as usize);
+    for _ in 0..10 {
+        must(add(a.addr(), N, 1, &s));
+        must(s.synchronize());
+    }
+    x.join().unwrap();
+    y.join().unwrap();
+    timeline::pending_timeline_text().lines().map(str::to_string).collect()
+}
+
+#[test]
+#[ignore = "child process of shard_tasks_keep_their_own_stage"]
+fn child_tasks() {
+    assert!(is_child());
+    let lines = two_tasks();
+    let waits: Vec<Vec<&str>> =
+        lines.iter().filter(|l| l.starts_with("W\t")).map(|l| fields(l)).collect();
+    let of = |task: &str| waits.iter().filter(|f| f[6] == task).collect::<Vec<_>>();
+    let (a, b) = (of("41"), of("42"));
+    assert!(a.len() >= 10 && b.len() >= 10, "{waits:?}");
+    // Every wait of a task carries that task's stage, however the two threads interleaved.
+    assert!(a.iter().all(|f| f[5] == "o1-task-a"), "{a:?}");
+    assert!(b.iter().all(|f| f[5] == "o1-task-b"), "{b:?}");
+    assert!(!of("0").is_empty(), "no wait outside a task");
+    // Stage changes and command buffers carry the task too.
+    assert!(lines.iter().any(|l| l.starts_with("S\t") && l.ends_with("\to1-task-a\t41")));
+    assert!(lines.iter().any(|l| l.starts_with("C\t") && l.ends_with("\t42")));
+    // SP1_METAL_PROFILE's per-stage table counts each task's waits under its own stage.
+    let table = profile::stage_report();
+    let waits_in = |n: &str| table.iter().find(|r| r.0 == n).map_or(0, |r| r.1.host_waits);
+    assert!(waits_in("o1-task-a") >= 10 && waits_in("o1-task-b") >= 10, "{table:?}");
+    println!("o1-tasks: {} / {} waits", a.len(), b.len());
+}
+
+#[test]
+#[ignore = "child process of shard_tasks_keep_their_own_stage"]
+fn child_tasks_off() {
+    assert!(is_child());
+    assert!(two_tasks().is_empty());
+    let _in = sp1_gpu_sys::MetalTask::new(1).enter();
+    assert_eq!(profile::current_task(), 0, "a task exists with both recorders off");
+}
+
+#[test]
+fn shard_tasks_keep_their_own_stage() {
+    let dir = std::env::temp_dir().join(format!("o1-tasks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tl = dir.join("timeline.tsv");
+    let (ok, out) = run_child(
+        "child_tasks",
+        &[(timeline::TIMELINE_ENV, tl.to_str().unwrap()), ("SP1_METAL_PROFILE", "1")],
+    );
+    assert!(ok && out.contains("o1-tasks:"), "tasks:\n{out}");
+    let (ok, out) = run_child("child_tasks_off", &[]);
+    assert!(ok, "tasks off:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// More dispatches in one command buffer than a sample buffer holds: the ones past it are counted
+/// as dispatches without valid samples, never silently left out.
+#[test]
+#[ignore = "child process of dispatches_past_the_sample_buffer_are_counted"]
+fn child_big_command_buffer() {
+    assert!(is_child());
+    const MANY: u32 = 2500;
+    let s = Stream::new(StreamConfig::default());
+    let a = DeviceMem::new(4096);
+    a.write_u32(&[0; 1024]);
+    for _ in 0..MANY {
+        must(add(a.addr(), 1024, 1, &s));
+    }
+    must(s.synchronize());
+    assert!(a.read_u32(1024).iter().all(|&w| w == MANY));
+    let rows = timeline::kernel_rows();
+    let timed = rows.iter().find(|r| r.0 == "h1c_add").map_or(0, |r| r.2);
+    let (dropped, _) = timeline::kernel_dropped();
+    assert_eq!(timed + dropped, u64::from(MANY), "timed {timed} dropped {dropped}");
+    assert!(dropped > 0, "the command buffer was split: nothing to check");
+    timeline::flush();
+    let kp = std::env::var(timeline::KERNEL_PROFILE_ENV).unwrap();
+    let report = std::fs::read_to_string(format!("{kp}.1")).unwrap();
+    assert!(report.contains(&format!("; {dropped} dispatches without valid samples")), "{report}");
+    println!("o1-big: timed {timed} dropped {dropped}");
+}
+
+#[test]
+fn dispatches_past_the_sample_buffer_are_counted() {
+    let dir = std::env::temp_dir().join(format!("o1-big-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kp = dir.join("kernels.txt");
+    let (ok, out) = run_child(
+        "child_big_command_buffer",
+        &[
+            (timeline::KERNEL_PROFILE_ENV, kp.to_str().unwrap()),
+            ("SP1_METAL_DISPATCHES_PER_CB", "4096"),
+        ],
+    );
+    assert!(ok && out.contains("o1-big:"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

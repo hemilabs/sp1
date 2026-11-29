@@ -18,18 +18,27 @@
 //! - **`SP1_METAL_TIMELINE=<file>`: the CPU/GPU overlap timeline.** On one host clock
 //!   (`mach_absolute_time` in ns), plus a `SystemTime` anchor to line it up with the server log:
 //!   every committed command buffer's GPU start and end (`GPUStartTime`/`GPUEndTime`, read once
-//!   it completed); every counted host wait (`SP1_METAL_PROFILE`'s, with its kind, thread and
-//!   stage) and the wait the counters leave out (the in-flight back-pressure wait of
-//!   `Stream::lock_open`, E-W1b-6); every stage change ([`super::launch::profile::set_stage`]);
-//!   the marks the prover sets (shard and proof boundaries, [`mark`]); and the allocator's buffer
-//!   creations and releases. With the kernel profile on as well, every dispatch's GPU interval is
-//!   written too, with the first bytes of its `Params` struct (hex) for the analysis's
-//!   bytes-moved models. Events are appended to `<file>` at every [`flush`] and at exit.
+//!   it completed) with the shard task of the thread that committed it; every counted host wait
+//!   (`SP1_METAL_PROFILE`'s, with its kind, thread, stage and shard task) and the waits the
+//!   counters leave out (E-W1b-6: the in-flight back-pressure wait of `Stream::lock_open`, the
+//!   wait of `Stream::destroy`, and `Stream::settle`'s command buffer waits outside a counted
+//!   wait); every stage change ([`super::launch::profile::set_stage`], with its task); the marks
+//!   the prover sets (shard and proof boundaries, [`mark`]); and the allocator's buffer creations
+//!   and releases. With the kernel profile on as well, every dispatch's GPU interval is written
+//!   too, with the first bytes of its `Params` struct (hex) for the analysis's bytes-moved
+//!   models. Events are appended to `<file>` at every [`flush`] and at exit.
 //!   `sp1-gpu/tools/metal/o1/timeline.py` turns it into GPU busy and idle time per proof, per
-//!   shard kind and per stage, and attributes each GPU idle gap to the host wait that drained
-//!   the GPU (or to host work when no wait did).
+//!   shard kind and per stage, attributes each GPU idle gap to the host wait that drained the
+//!   GPU (or to host work when no wait did), and splits the time two shards were in flight by
+//!   shard task.
 //!
-//! The SP1_METAL_PROFILE counters themselves are unchanged (`launch::profile`).
+//! **Shard tasks (E-W2-4).** `profile::set_stage` is process-wide; the shard prover enters a
+//! per-shard [`super::launch::profile::Task`] on every thread that runs a piece of the shard,
+//! so with two shards in flight each wait, stage change and command buffer carries its own
+//! shard's stage and id (task 0: a thread outside any shard, which keeps the process-wide
+//! stage). With `SP1_METAL_PROFILE=1` the per-stage counters use the task's stage the same way.
+//!
+//! When both are off, no task is created and the `SP1_METAL_PROFILE` counters are unchanged.
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -222,12 +231,13 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\n'], " ")
 }
 
-/// A stage change (called by `profile::set_stage` when the timeline is on).
-pub fn stage(name: &str) {
+/// A stage change (called by `profile::set_stage` when the timeline is on) on a thread inside
+/// shard task `task` (0: none, the process-wide stage).
+pub fn stage(name: &str, task: u64) {
     let tid = thread_id();
     let t = now_ns();
     let name = clean(name);
-    events().push(format_args!("S\t{tid}\t{t}\t{name}"));
+    events().push(format_args!("S\t{tid}\t{t}\t{name}\t{task}"));
 }
 
 /// A mark set by the prover (shard and proof boundaries); a no-op when the timeline is off.
@@ -241,13 +251,33 @@ pub fn mark(text: &str) {
     events().push(format_args!("M\t{tid}\t{t}\t{text}"));
 }
 
-/// A host wait from `start_ns` to now (called by `profile::HostWait` for every counted wait, and
-/// by the stream for the back-pressure wait the counters leave out).
+/// A host wait from `start_ns` to now (called by `profile::HostWait` for every counted wait), with
+/// the calling thread's stage and shard task (`profile::current_stage`).
 pub fn wait(kind: &str, start_ns: u64) {
     let tid = thread_id();
     let end = now_ns();
-    let stage = super::launch::profile::current_stage();
-    events().push(format_args!("W\t{tid}\t{kind}\t{start_ns}\t{end}\t{}", clean(&stage)));
+    let (stage, task) = super::launch::profile::current_stage();
+    events().push(format_args!("W\t{tid}\t{kind}\t{start_ns}\t{end}\t{}\t{task}", clean(&stage)));
+}
+
+/// A host wait the `SP1_METAL_PROFILE` counters leave out (E-W1b-6: the in-flight back-pressure
+/// wait of `Stream::lock_open`, the wait of `Stream::destroy`, the command buffer waits of
+/// `Stream::settle`), from `start_ns` to now. Recorded only outside a counted wait, which
+/// already covers it; a no-op for `start_ns` 0 (the timeline off).
+pub fn uncounted_wait(kind: &str, start_ns: u64) {
+    if start_ns != 0 && !super::launch::profile::in_host_wait() {
+        wait(kind, start_ns);
+    }
+}
+
+/// The start of a possible uncounted wait: now, or 0 when the timeline is off.
+#[inline]
+pub fn wait_start() -> u64 {
+    if timeline_enabled() {
+        now_ns()
+    } else {
+        0
+    }
 }
 
 /// A buffer creation (`kind` "N": one `newBufferWithLength`), release ("R": `count` buffers
@@ -267,6 +297,8 @@ struct Committed {
     cb: CommandBuffer,
     stream: u64,
     commit_ns: u64,
+    /// The shard task of the committing thread (0: none).
+    task: u64,
 }
 
 // SAFETY: Metal command buffers may be used from any thread; only their status and times are
@@ -288,9 +320,10 @@ fn cf_time(cb: &CommandBufferRef, name: &str) -> f64 {
 /// on). Completed command buffers seen so far are written out.
 pub fn committed(cb: &CommandBufferRef, stream: u64) {
     let commit_ns = now_ns();
+    let task = super::launch::profile::current_task();
     let mut list = COMMITTED.lock().unwrap_or_else(|e| e.into_inner());
     harvest(&mut list);
-    list.push(Committed { cb: cb.to_owned(), stream, commit_ns });
+    list.push(Committed { cb: cb.to_owned(), stream, commit_ns, task });
 }
 
 /// Writes the completed command buffers of `list` as `C` events and drops them.
@@ -304,7 +337,7 @@ fn harvest(list: &mut Vec<Committed>) {
         if finished {
             let start = (cf_time(&c.cb, "GPUStartTime") * 1e9) as u64;
             let end = (cf_time(&c.cb, "GPUEndTime") * 1e9) as u64;
-            done.push((c.stream, c.commit_ns, start, end));
+            done.push((c.stream, c.commit_ns, start, end, c.task));
         }
         !finished
     });
@@ -312,8 +345,8 @@ fn harvest(list: &mut Vec<Committed>) {
         return;
     }
     let mut ev = events();
-    for (stream, commit, start, end) in done {
-        ev.push(format_args!("C\t{stream}\t{commit}\t{start}\t{end}"));
+    for (stream, commit, start, end, task) in done {
+        ev.push(format_args!("C\t{stream}\t{commit}\t{start}\t{end}\t{task}"));
     }
 }
 
@@ -339,6 +372,10 @@ struct Totals {
     latest_at: u64,
     /// Dispatches whose samples were missing or out of order (not counted).
     dropped: u64,
+    /// Of those, the dispatches of command buffers that got no sample buffer at all (Metal
+    /// refused one), and how many such command buffers.
+    unsampled: u64,
+    unsampled_pages: u64,
     /// Flushes written so far.
     flushes: u64,
 }
@@ -349,6 +386,8 @@ static TOTALS: Mutex<Totals> = Mutex::new(Totals {
     latest: None,
     latest_at: 0,
     dropped: 0,
+    unsampled: 0,
+    unsampled_pages: 0,
     flushes: 0,
 });
 
@@ -411,20 +450,60 @@ impl Totals {
     }
 }
 
-/// The counter sample buffer of one command buffer: two timestamps per dispatch, or `None` when
-/// the device cannot sample at stage boundaries (the profile then records nothing).
-pub(crate) fn new_sample_buffer(dispatches: usize) -> Option<CounterSampleBuffer> {
+/// The most dispatches one command buffer's sample buffer holds: Metal accepts a counter sample
+/// buffer of at most 32768 bytes, 4096 timestamps (`SP1_METAL_DISPATCHES_PER_CB`'s default,
+/// 2048, is exactly this). With a larger cap the dispatches past it are not timed, and counted
+/// as dispatches without valid samples.
+pub(crate) const MAX_SAMPLED_DISPATCHES: usize = 2048;
+
+/// The counter sample buffer of one command buffer: two timestamps for each of its first
+/// `min(dispatches, MAX_SAMPLED_DISPATCHES)` dispatches, with that count. `None` when the device
+/// cannot sample at stage boundaries, has no timestamp counter set, or Metal refuses the buffer
+/// (too many alive at once: "Cannot allocate sample buffer"): the command buffer's dispatches
+/// are then counted in the report as dispatches without valid samples, and the first such
+/// failure is written to stderr.
+pub(crate) fn new_sample_buffer(dispatches: usize) -> Option<(CounterSampleBuffer, usize)> {
+    let slots = dispatches.min(MAX_SAMPLED_DISPATCHES);
     let device = super::stream::device();
-    if !device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary) {
-        return None;
+    let made = if !device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary) {
+        Err("the device cannot sample counters at stage boundaries".to_string())
+    } else {
+        let sets = device.counter_sets();
+        match sets.iter().find(|s| s.name() == "timestamp") {
+            None => Err("the device has no timestamp counter set".to_string()),
+            Some(set) => {
+                let desc = CounterSampleBufferDescriptor::new();
+                desc.set_counter_set(set);
+                desc.set_storage_mode(MTLStorageMode::Shared);
+                desc.set_sample_count((2 * slots) as u64);
+                device.new_counter_sample_buffer_with_descriptor(&desc)
+            }
+        }
+    };
+    match made {
+        Ok(b) => Some((b, slots)),
+        Err(e) => {
+            let mut t = totals();
+            t.unsampled_pages += 1;
+            if t.unsampled_pages == 1 {
+                eprintln!(
+                    "sp1-gpu (Metal): {KERNEL_PROFILE_ENV}: no counter sample buffer ({e}); the \
+                     dispatches of such command buffers are not timed (counted in the report)"
+                );
+            }
+            None
+        }
     }
-    let sets = device.counter_sets();
-    let set = sets.iter().find(|s| s.name() == "timestamp")?;
-    let desc = CounterSampleBufferDescriptor::new();
-    desc.set_counter_set(set);
-    desc.set_storage_mode(MTLStorageMode::Shared);
-    desc.set_sample_count((2 * dispatches) as u64);
-    device.new_counter_sample_buffer_with_descriptor(&desc).ok()
+}
+
+/// `count` dispatches of a command buffer that got no sample buffer ([`new_sample_buffer`]
+/// returned `None`): counted as dispatches without valid samples.
+pub(crate) fn add_unsampled(count: usize) {
+    if count > 0 {
+        let mut t = totals();
+        t.dropped += count as u64;
+        t.unsampled += count as u64;
+    }
 }
 
 /// A serial compute pass that samples the GPU timestamp into `samples` at indices `2 * slot` (its
@@ -495,13 +574,15 @@ impl Launch {
 /// writes each dispatch's interval (and its parameter bytes, in hex) as a `D` event.
 pub(crate) fn add_dispatches(
     samples: &CounterSampleBuffer,
+    slots: usize,
     names: &[&'static str],
     launches: &[Launch],
 ) {
     if names.is_empty() {
         return;
     }
-    let n = names.len();
+    // Dispatches past the sample buffer's slots were not sampled (and are counted dropped).
+    let n = names.len().min(slots);
     let data = resolve(samples, 2 * n);
     let mut t = totals();
     t.calibrate();
@@ -547,9 +628,11 @@ fn kernel_report() -> String {
     let _ = writeln!(
         out,
         "# Metal: one compute encoder per dispatch, sampled at its start and end \
-         (MTLCounterSamplingPointAtStageBoundary); {} dispatches without valid samples; \
-         GPU ticks per ns {:.6}",
+         (MTLCounterSamplingPointAtStageBoundary); {} dispatches without valid samples \
+         ({} of them in {} command buffers that got no sample buffer); GPU ticks per ns {:.6}",
         t.dropped,
+        t.unsampled,
+        t.unsampled_pages,
         t.ticks_per_ns()
     );
     let _ = writeln!(
@@ -628,6 +711,15 @@ fn write_out(last: bool) {
 pub fn kernel_rows() -> Vec<(&'static str, u64, u64, u64)> {
     super::launch::check_faults();
     totals().rows.iter().map(|(n, r)| (*n, r.ns, r.count, r.threads)).collect()
+}
+
+/// The kernel profile's dispatches without valid samples, and those of them in command buffers
+/// that got no sample buffer, for tests.
+#[doc(hidden)]
+pub fn kernel_dropped() -> (u64, u64) {
+    super::launch::check_faults();
+    let t = totals();
+    (t.dropped, t.unsampled)
 }
 
 /// Timeline lines not yet written, for tests (does not consume them).

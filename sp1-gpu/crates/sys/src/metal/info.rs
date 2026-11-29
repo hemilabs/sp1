@@ -168,8 +168,9 @@ pub extern "C" fn sp1_hip_arena_scatters() -> u32 {
     0
 }
 
-/// The `SP1_GPU_KERNEL_PROFILE` writer, set by the launch layer (H1c) once it records per-dispatch
-/// timestamps; until then `sp1_profile_flush` has nothing to write.
+/// The first writer of [`sp1_profile_flush`]: the `SP1_METAL_PROFILE` report, set by the launch
+/// layer's profile (H1c) when `SP1_METAL_PROFILE=1`. The `SP1_GPU_KERNEL_PROFILE` profile and the
+/// `SP1_METAL_TIMELINE` events (O1) are written by a hook of [`add_profile_flush_hook`].
 static PROFILE_FLUSH: OnceLock<fn()> = OnceLock::new();
 
 /// Sets the function [`sp1_profile_flush`] calls (once per process; a second call is refused).
