@@ -9,10 +9,12 @@
 //!   threadgroup memory (CUDA 96 KB, HIP and SYCL 64 KB, `lib/zerocheck/sequential.cu:1073-1089`),
 //!   which disables that kernel until PAR4. The fold-metadata geometry is CUDA's
 //!   (`lib/jagged_assist/fold_metadata.cu:29-30,139-145`) until I4b's Metal kernel sets its own.
-//!   LogUp-GKR runs its rounds on the host by default (0, the SYCL value,
-//!   `lib/logup_gkr/round.cu:636-642`): I2c ported the device rounds, but they stay opt-in
-//!   (`SP1_METAL_GKR_DEVICE_ROUNDS=1`, see [`logup_gkr_device_rounds`]) until the owner's
-//!   P1-M14 results show the last-threadgroup fence pattern on M1-M4 and macOS 26 (E-W1b-13).
+//!   LogUp-GKR runs its rounds on the device (I2c's last-threadgroup finalize, CUDA's value 1)
+//!   by default only on the GPUs where that fence pattern is validated on real hardware
+//!   ([`DEVICE_ROUNDS_VERIFIED_CHIPS`]: the M5 family, item O2), and on the host elsewhere (0,
+//!   the SYCL value, `lib/logup_gkr/round.cu:636-642`) until the owner's P1-M14 / O2 pack
+//!   results show the pattern on M1-M4 and macOS 26 (E-W1b-13, PLAN rule P5).
+//!   `SP1_METAL_GKR_DEVICE_ROUNDS` overrides it both ways (see [`logup_gkr_device_rounds`]).
 
 /// The cooperative zerocheck kernel's threadgroup-memory cap on Metal: 32 KiB.
 pub const ZEROCHECK_COOP_SMEM_CAP: u32 = 32 * 1024;
@@ -20,11 +22,44 @@ pub const ZEROCHECK_COOP_SMEM_CAP: u32 = 32 * 1024;
 pub const JAGGED_FOLD_METADATA_SECTION_SIZE: u32 = 512;
 /// `jagged_fold_metadata` block size (CUDA's `BLOCK_DIM = SECTION_SIZE / 2`).
 pub const JAGGED_FOLD_METADATA_BLOCK_DIM: u32 = JAGGED_FOLD_METADATA_SECTION_SIZE / 2;
-/// LogUp-GKR device rounds, the Metal default: 0 (host rounds; see [`logup_gkr_device_rounds`]).
+/// LogUp-GKR device rounds on a GPU outside [`DEVICE_ROUNDS_VERIFIED_CHIPS`]: 0 (host rounds; see
+/// [`logup_gkr_device_rounds`]).
 pub const LOGUP_GKR_DEVICE_ROUNDS: u32 = 0;
 
-/// The environment variable that makes [`logup_gkr_device_rounds`] return 1 on Metal (`1` only).
+/// The environment variable that overrides [`logup_gkr_device_rounds`] on Metal: `1` device
+/// rounds, `0` host rounds, unset, empty or `auto` the per-GPU default.
 pub const LOGUP_GKR_DEVICE_ROUNDS_ENV: &str = "SP1_METAL_GKR_DEVICE_ROUNDS";
+
+/// Device-name prefixes of the GPUs on which LogUp-GKR device rounds are the default (item O2,
+/// PLAN rule P5): their last-threadgroup finalize relies on device-scope fences across
+/// threadgroups, validated on real hardware only on the M5 family (I2c's tests and mutations, the
+/// E7 `LB-LAST` probe, 2,000/2,000; P1-M14). The owner's O2 pack
+/// (`scratch/sp1/W6/O2/m2pack`) adds the M1-M4 rows.
+pub const DEVICE_ROUNDS_VERIFIED_CHIPS: &[&str] = &["Apple M5"];
+
+/// The value of [`logup_gkr_device_rounds`] for a `SP1_METAL_GKR_DEVICE_ROUNDS` value (`None`:
+/// unset) on a GPU called `device_name` (empty without a device): `Ok(1)` device rounds, `Ok(0)`
+/// host rounds. An unknown value is an error naming the accepted ones.
+pub fn select_logup_gkr_device_rounds(
+    value: Option<&str>,
+    device_name: &str,
+) -> Result<u32, String> {
+    match value.map(str::trim) {
+        None | Some("") | Some("auto") => {
+            if DEVICE_ROUNDS_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip)) {
+                Ok(1)
+            } else {
+                Ok(LOGUP_GKR_DEVICE_ROUNDS)
+            }
+        }
+        Some("1") => Ok(1),
+        Some("0") => Ok(0),
+        Some(other) => Err(format!(
+            "{LOGUP_GKR_DEVICE_ROUNDS_ENV}={other:?}: expected `auto`, `1` (device rounds) or `0` \
+             (host rounds)"
+        )),
+    }
+}
 
 /// The cooperative zerocheck kernel's dynamic threadgroup-memory cap: 32 KiB on Metal.
 #[no_mangle]
@@ -45,19 +80,28 @@ pub extern "C" fn jagged_fold_metadata_section_size() -> u32 {
 }
 
 /// Whether the LogUp-GKR fix-and-sum kernels may finalize their rounds on the device
-/// (`GkrRoundFinalize`, `metal/kernels/logup_gkr_round.metal`, I2c): [`LOGUP_GKR_DEVICE_ROUNDS`]
-/// (0, host rounds) unless `SP1_METAL_GKR_DEVICE_ROUNDS=1`, read once per process. CUDA returns 1
-/// (`round.cu:636-642`); the prover then still takes the device path only with CUDA's own opt-in,
-/// `SP1_GPU_GKR_DEVICE_ROUNDS=1` (`logup_gkr/src/sumcheck.rs`), so on Metal both must be set.
+/// (`GkrRoundFinalize`, `metal/kernels/logup_gkr_round.metal`, I2c), read once per process:
+/// [`select_logup_gkr_device_rounds`] for `SP1_METAL_GKR_DEVICE_ROUNDS` and the device's name: 1 on
+/// [`DEVICE_ROUNDS_VERIFIED_CHIPS`] and with `SP1_METAL_GKR_DEVICE_ROUNDS=1`, 0 (host rounds) on
+/// other GPUs, without a device and with `SP1_METAL_GKR_DEVICE_ROUNDS=0`. An unknown value is
+/// reported on stderr and gives host rounds (the path that needs no cross-threadgroup ordering;
+/// this C entry point must not panic). CUDA returns 1 (`round.cu:636-642`) and the prover takes
+/// the device path there only with `SP1_GPU_GKR_DEVICE_ROUNDS=1`; on Metal the prover follows this
+/// value unless `SP1_GPU_GKR_DEVICE_ROUNDS` is set to something other than `1`
+/// (`logup_gkr/src/sumcheck.rs`, O2).
 #[no_mangle]
 pub extern "C" fn logup_gkr_device_rounds() -> u32 {
     static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
-        let opted_in = std::env::var(LOGUP_GKR_DEVICE_ROUNDS_ENV).is_ok_and(|v| v.trim() == "1");
-        if opted_in {
-            1
-        } else {
-            LOGUP_GKR_DEVICE_ROUNDS
+        let value = std::env::var(LOGUP_GKR_DEVICE_ROUNDS_ENV).ok();
+        let name = super::info::device_name().unwrap_or("");
+        let rounds = select_logup_gkr_device_rounds(value.as_deref(), name).unwrap_or_else(|e| {
+            eprintln!("sp1-gpu (Metal): {e}; using host rounds");
+            0
+        });
+        if super::residency::debug_enabled() {
+            eprintln!("sp1-gpu (Metal): LogUp-GKR device rounds {rounds} on {name:?}");
         }
+        rounds
     })
 }

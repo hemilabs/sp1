@@ -237,6 +237,28 @@ pub enum SingleLayerMerkleTreeProverError {
 type ProverError = SingleLayerMerkleTreeProverError;
 pub type MerkleTreeProverData<Digest> = (MerkleTree<Digest, TaskScope>, Digest, usize, usize);
 
+/// A commitment whose hashing is launched but whose root digest is still on the device (item O2):
+/// [`CudaTcsProver::commit_tensors_deferred`] makes it, [`CudaTcsProver::finish_commit`] reads the
+/// root. Between the two the caller can launch more work and read back other values, so that one
+/// host wait covers them all (the Metal backend's FRI commit phase).
+pub struct PendingCommit<Digest> {
+    tree: MerkleTree<Digest, TaskScope>,
+    height: usize,
+    width: usize,
+}
+
+/// An opening proof whose paths are computed on the device but not read back yet (item O2):
+/// [`CudaTcsProver::prove_openings_at_indices_deferred`] and
+/// [`CudaTcsProver::prove_openings_at_windows_deferred`] make it,
+/// [`CudaTcsProver::finish_openings`] reads it (the Metal backend's FRI query phase launches every
+/// round's openings first and then reads them all after one host wait).
+pub struct PendingOpeningProof<Digest> {
+    paths: Tensor<Digest, TaskScope>,
+    log_tensor_height: usize,
+    width: usize,
+    merkle_root: Digest,
+}
+
 /// Because the single implementation of this trait is generic over many parameters that don't need
 /// to be propagated up the stack, this trait defines the minimal API necessary to interact with the
 /// Merkle tree prover and is generic only in the IopCtx.
@@ -275,6 +297,50 @@ pub trait CudaTcsProver<GC: IopCtx>: Send + Sync + 'static {
         tensors: &Tensor<GC::F, TaskScope>,
         indices: &[usize],
     ) -> Tensor<GC::F>;
+
+    /// [`Self::commit_tensors`] without reading the root: the hashing is launched, and
+    /// [`Self::finish_commit`] reads the root and returns what `commit_tensors` returns (O2).
+    fn commit_tensors_deferred(
+        &self,
+        tensor: &Tensor<GC::F, TaskScope>,
+    ) -> Result<PendingCommit<GC::Digest>, ProverError>;
+
+    /// Reads a [`PendingCommit`]'s root (a host wait unless the stream is idle already).
+    fn finish_commit(
+        &self,
+        pending: PendingCommit<GC::Digest>,
+    ) -> (GC::Digest, MerkleTreeProverData<GC::Digest>);
+
+    /// [`Self::prove_openings_at_indices`] without reading the paths back (O2).
+    fn prove_openings_at_indices_deferred(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        leaf_tensor: &Tensor<GC::F, TaskScope>,
+        indices: &[usize],
+    ) -> Result<PendingOpeningProof<GC::Digest>, ProverError>;
+
+    /// [`Self::prove_openings_at_windows`] without reading the paths back (O2).
+    fn prove_openings_at_windows_deferred(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        windows: &Tensor<GC::F, TaskScope>,
+        window_rows: &[usize],
+        indices: &[usize],
+    ) -> Result<PendingOpeningProof<GC::Digest>, ProverError>;
+
+    /// Reads a [`PendingOpeningProof`]'s paths (a host wait unless the stream is idle already).
+    fn finish_openings(
+        &self,
+        pending: PendingOpeningProof<GC::Digest>,
+    ) -> MerkleTreeTcsProof<GC::Digest>;
+
+    /// [`Self::compute_openings_at_indices`] without reading the values back (O2): the caller
+    /// reads the returned device tensor.
+    fn compute_openings_at_indices_deferred(
+        &self,
+        tensors: &Tensor<GC::F, TaskScope>,
+        indices: &[usize],
+    ) -> Tensor<GC::F, TaskScope>;
 }
 
 impl<GC: IopCtx, W, K, H, const WIDTH: usize> MerkleTreeSingleLayerProver<GC, W, K, H, WIDTH>
@@ -301,7 +367,7 @@ where
         leaves: &Tensor<GC::F, TaskScope>,
         window_rows: Option<&[usize]>,
         indices: &[usize],
-    ) -> Result<MerkleTreeTcsProof<GC::Digest>, ProverError> {
+    ) -> Result<PendingOpeningProof<GC::Digest>, ProverError> {
         let tree = &data.0;
         let height = tree.height;
         let bottom = tree.truncated_levels();
@@ -382,9 +448,8 @@ where
             }
             paths
         };
-        let paths = DeviceTensor::from_raw(paths).to_host().unwrap();
 
-        Ok(MerkleTreeTcsProof {
+        Ok(PendingOpeningProof {
             paths,
             log_tensor_height: data.2,
             width: data.3,
@@ -410,6 +475,14 @@ where
         &self,
         tensor: &Tensor<GC::F, TaskScope>,
     ) -> Result<(GC::Digest, MerkleTreeProverData<GC::Digest>), ProverError> {
+        let pending = self.commit_tensors_deferred(tensor)?;
+        Ok(self.finish_commit(pending))
+    }
+
+    fn commit_tensors_deferred(
+        &self,
+        tensor: &Tensor<GC::F, TaskScope>,
+    ) -> Result<PendingCommit<GC::Digest>, ProverError> {
         let scope = tensor.backend();
         let hasher_device = &self.hasher_device;
 
@@ -536,6 +609,15 @@ where
             tree = MerkleTree { digests, height, stored_height };
         }
 
+        Ok(PendingCommit { tree, height, width: tensor.sizes()[0] })
+    }
+
+    fn finish_commit(
+        &self,
+        pending: PendingCommit<GC::Digest>,
+    ) -> (GC::Digest, MerkleTreeProverData<GC::Digest>) {
+        let PendingCommit { tree, height, width: total_width } = pending;
+        let scope = tree.digests.backend();
         let (hasher, compressor) = GC::default_hasher_and_compressor();
 
         // Copy root digest from device to host synchronously
@@ -544,13 +626,12 @@ where
             digests[0].copy_into_host(scope)
         };
 
-        let total_width = tensor.sizes()[0];
         let hash = hasher.hash_iter([
             GC::F::from_canonical_usize(height),
             GC::F::from_canonical_usize(total_width),
         ]);
         let compressed_root = compressor.compress([root, hash]);
-        Ok((compressed_root, (tree, root, height, total_width)))
+        (compressed_root, (tree, root, height, total_width))
     }
 
     fn prove_openings_at_indices(
@@ -559,6 +640,16 @@ where
         leaf_tensor: &Tensor<GC::F, TaskScope>,
         indices: &[usize],
     ) -> Result<MerkleTreeTcsProof<GC::Digest>, ProverError> {
+        let pending = self.prove_openings_at_indices_deferred(data, leaf_tensor, indices)?;
+        Ok(self.finish_openings(pending))
+    }
+
+    fn prove_openings_at_indices_deferred(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        leaf_tensor: &Tensor<GC::F, TaskScope>,
+        indices: &[usize],
+    ) -> Result<PendingOpeningProof<GC::Digest>, ProverError> {
         assert_eq!(
             leaf_tensor.sizes()[1],
             1 << data.0.height,
@@ -574,6 +665,18 @@ where
         window_rows: &[usize],
         indices: &[usize],
     ) -> Result<MerkleTreeTcsProof<GC::Digest>, ProverError> {
+        let pending =
+            self.prove_openings_at_windows_deferred(data, windows, window_rows, indices)?;
+        Ok(self.finish_openings(pending))
+    }
+
+    fn prove_openings_at_windows_deferred(
+        &self,
+        data: &MerkleTreeProverData<GC::Digest>,
+        windows: &Tensor<GC::F, TaskScope>,
+        window_rows: &[usize],
+        indices: &[usize],
+    ) -> Result<PendingOpeningProof<GC::Digest>, ProverError> {
         assert_eq!(window_rows.len(), indices.len(), "one window per query");
         let window = 1usize << data.0.truncated_levels();
         assert!(
@@ -583,12 +686,30 @@ where
         self.prove_openings(data, windows, Some(window_rows), indices)
     }
 
+    fn finish_openings(
+        &self,
+        pending: PendingOpeningProof<GC::Digest>,
+    ) -> MerkleTreeTcsProof<GC::Digest> {
+        let PendingOpeningProof { paths, log_tensor_height, width, merkle_root } = pending;
+        let paths = DeviceTensor::from_raw(paths).to_host().unwrap();
+        MerkleTreeTcsProof { paths, log_tensor_height, width, merkle_root }
+    }
+
     fn compute_openings_at_indices(
         &self,
         tensors: &Tensor<GC::F, TaskScope>,
         indices: &[usize],
     ) -> Tensor<GC::F> {
-        let openings = {
+        let openings = self.compute_openings_at_indices_deferred(tensors, indices);
+        DeviceTensor::from_raw(openings).to_host().unwrap()
+    }
+
+    fn compute_openings_at_indices_deferred(
+        &self,
+        tensors: &Tensor<GC::F, TaskScope>,
+        indices: &[usize],
+    ) -> Tensor<GC::F, TaskScope> {
+        {
             let num_opening_values = tensors.sizes()[0];
             let (tensor_ptrs_host, widths_host): (Vec<_>, Vec<usize>) =
                 (vec![tensors.as_ptr()], vec![num_opening_values]);
@@ -644,8 +765,7 @@ where
                     .unwrap();
             }
             openings
-        };
-        DeviceTensor::from_raw(openings).to_host().unwrap()
+        }
     }
 }
 
