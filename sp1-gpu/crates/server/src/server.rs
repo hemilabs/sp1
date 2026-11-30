@@ -162,10 +162,12 @@ impl Server {
             };
 
             let proved = matches!(request, Request::ProveWithMode { .. });
-            // Metal (IT1): in flight until its response is sent; waits for a trim under way.
+            // Metal (IT1): in flight until its response is sent and, after a proof, until the host
+            // memory release below ends; waits for a trim under way, and a proof after a trim
+            // refills what the trim released first.
             #[cfg(target_os = "macos")]
-            let _in_flight = match &ctx.idle {
-                Some(idle) => Some(idle.begin().await),
+            let in_flight = match &ctx.idle {
+                Some(idle) => Some(idle.begin(proved).await),
                 None => None,
             };
             let response = Self::handle_request(&mut ctx, request).await;
@@ -175,11 +177,13 @@ impl Server {
             // the proof is sent, and off the runtime's worker threads. Also when the client has
             // gone and the proof could not be sent.
             if proved {
-                tokio::task::spawn_blocking(|| {
+                tokio::task::spawn_blocking(move || {
                     if !sp1_gpu_host_alloc::keep_warm() {
                         sp1_core_executor::release_recycled_event_buffers();
                     }
                     sp1_gpu_host_alloc::release_free_memory();
+                    #[cfg(target_os = "macos")]
+                    drop(in_flight);
                 });
             }
             sent?;

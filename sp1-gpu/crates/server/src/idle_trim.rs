@@ -6,13 +6,19 @@
 //! no request has been in flight for [`IDLE_TRIM_ENV`] seconds (default
 //! [`DEFAULT_IDLE_TRIM`]), or for [`KEYLESS_GRACE`] after the last proving key is gone (destroyed,
 //! or its connection closed), the server releases them (`sp1_gpu_prover::metal_idle::trim`). The
-//! prover, its keys and its device caches stay; the next proof allocates what was released again.
+//! prover, its keys and its device caches stay. Before the next proof the server creates the
+//! released blocks and chunks again, the same sizes (`metal_idle::refill`), so that the proof
+//! starts from a warm proof's pool and reaches the same peak: a proof that refilled the empty cache
+//! itself kept another mix of size classes and held about 0.5 GiB more at the 16 GiB budget with
+//! the arena off (notes/IT1.md, review round 1).
 //!
 //! Never while a request is in flight: a request that arrives during a trim waits for it to end
 //! before it runs ([`IdleTrim::begin`]). A busy worker never trims between back-to-back proofs:
 //! each request restarts the idle clock, and the worker's scoring loop leaves well under a second
-//! between them (V8), far below the default. `SP1_METAL_IDLE_TRIM_SECS=0` (or `off`) turns the
-//! trim off. Compiled for macOS; the server starts it on the Metal backend only.
+//! between them (V8), far below the default; a value under [`MIN_IDLE_TRIM`] is raised to it, so
+//! that a small setting cannot trim between the proofs of a busy worker (each trim costs the next
+//! proof about 0.1-0.2 s). `SP1_METAL_IDLE_TRIM_SECS=0` (or `off`) turns the trim off. Compiled
+//! for macOS; the server starts it on the Metal backend only.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -26,6 +32,9 @@ pub(crate) const IDLE_TRIM_ENV: &str = "SP1_METAL_IDLE_TRIM_SECS";
 /// the user's apps) holds less.
 pub(crate) const DEFAULT_IDLE_TRIM: Duration = Duration::from_secs(30);
 
+/// The smallest idle time [`IDLE_TRIM_ENV`] can set (a smaller value is raised to it).
+pub(crate) const MIN_IDLE_TRIM: Duration = Duration::from_secs(5);
+
 /// The idle time after which a server with no proving key left trims (at most the configured idle
 /// time): a client that destroys its key and sets up the next at once does not see a trim between.
 pub(crate) const KEYLESS_GRACE: Duration = Duration::from_secs(1);
@@ -33,16 +42,21 @@ pub(crate) const KEYLESS_GRACE: Duration = Duration::from_secs(1);
 /// How often the trimmer looks at the server's activity.
 const POLL: Duration = Duration::from_millis(250);
 
-/// How long the trimmer waits before it reads `phys_footprint` again for its log line.
-const FOOTPRINT_SETTLE: Duration = Duration::from_secs(1);
+/// For its log line, the trimmer reads `phys_footprint` again every [`FOOTPRINT_POLL`] until two
+/// readings differ by less than [`FOOTPRINT_STEADY`], for at most [`FOOTPRINT_SETTLE`], and stops
+/// when a request arrives (the figure would include that request's memory).
+const FOOTPRINT_POLL: Duration = Duration::from_millis(250);
+const FOOTPRINT_STEADY: u64 = 16 << 20;
+const FOOTPRINT_SETTLE: Duration = Duration::from_secs(5);
 
 /// The idle time [`IDLE_TRIM_ENV`] asks for: [`DEFAULT_IDLE_TRIM`] when unset or empty, `None`
-/// (no trim) for `0`, `off` or a value that is not a number of seconds.
+/// (no trim) for `0`, `off` or a value that is not a number of seconds, at least
+/// [`MIN_IDLE_TRIM`] otherwise.
 pub(crate) fn idle_trim_after(value: Option<&str>) -> Option<Duration> {
     let value = value.map(str::trim).filter(|v| !v.is_empty());
     let Some(value) = value else { return Some(DEFAULT_IDLE_TRIM) };
     let secs: f64 = value.parse().ok()?;
-    (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs))
+    (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs).max(MIN_IDLE_TRIM))
 }
 
 /// The server's activity, as the trimmer sees it.
@@ -56,6 +70,8 @@ struct Activity {
     last: Instant,
     /// Whether the server has trimmed since then (or has served no request yet).
     trimmed: bool,
+    /// Whether a trim released memory that no proof has refilled yet.
+    refill: bool,
 }
 
 impl Activity {
@@ -101,6 +117,7 @@ impl IdleTrim {
                 keys: 0,
                 last: Instant::now(),
                 trimmed: true,
+                refill: false,
             }),
             trimming: tokio::sync::Mutex::new(()),
         }
@@ -112,11 +129,27 @@ impl IdleTrim {
 
     /// Marks a request in flight, then waits for a trim under way to end. Counted first, so the
     /// trimmer, which checks the count with its lock held, either sees it and skips, or holds the
-    /// lock already and this waits.
-    pub(crate) async fn begin(self: &Arc<Self>) -> InFlight {
+    /// lock already and this waits. A proof (`prove`) that follows a trim first refills what the
+    /// trim released (see the module).
+    pub(crate) async fn begin(self: &Arc<Self>, prove: bool) -> InFlight {
         self.activity().in_flight += 1;
         let guard = InFlight(self.clone());
         drop(self.trimming.lock().await);
+        if prove && std::mem::take(&mut self.activity().refill) {
+            let refill = tokio::task::spawn_blocking(sp1_gpu_prover::metal_idle::refill).await;
+            if let Ok(Some(r)) = refill {
+                let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                eprintln!(
+                    "metal-idle-trim: refill before the proof: {} buffers, {:.2} GiB in {:.1} ms; \
+                     {:.2} GiB not created (already cached, or no room under the cache cap or \
+                     the budget)",
+                    r.buffers,
+                    gib(r.bytes),
+                    r.elapsed.as_secs_f64() * 1e3,
+                    gib(r.skipped_bytes)
+                );
+            }
+        }
         guard
     }
 
@@ -141,6 +174,31 @@ impl IdleTrim {
         Some((now.saturating_duration_since(a.last), a.keys))
     }
 
+    /// `phys_footprint` once released pages have left it (see [`FOOTPRINT_SETTLE`]), and how the
+    /// reading ended, for the log line.
+    async fn settled_footprint(&self) -> (u64, String) {
+        let started = Instant::now();
+        let mut last = crate::server::phys_footprint().0;
+        loop {
+            tokio::time::sleep(FOOTPRINT_POLL).await;
+            let waited = started.elapsed().as_secs_f64();
+            if self.activity().in_flight > 0 {
+                return (
+                    last,
+                    format!("read {waited:.2} s after the trim: a request arrived, not settled"),
+                );
+            }
+            let now = crate::server::phys_footprint().0;
+            if now.abs_diff(last) < FOOTPRINT_STEADY {
+                return (now, format!("settled {waited:.2} s after the trim"));
+            }
+            last = now;
+            if started.elapsed() >= FOOTPRINT_SETTLE {
+                return (now, format!("read {waited:.2} s after the trim, still moving"));
+            }
+        }
+    }
+
     /// The trimmer: runs for the life of the server.
     pub(crate) async fn run(self: Arc<Self>) {
         eprintln!(
@@ -154,18 +212,20 @@ impl IdleTrim {
             let Some((idle, keys)) = self.take_due() else { continue };
             let (footprint_before, _) = crate::server::phys_footprint();
             let trimmed = tokio::task::spawn_blocking(sp1_gpu_prover::metal_idle::trim).await;
+            if matches!(&trimmed, Ok(Some(_))) {
+                self.activity().refill = true;
+            }
             // Requests waiting for the trim go on now, before the log line below.
             drop(trimming);
             let Ok(Some(t)) = trimmed else { continue };
             // The pages of released buffers leave `phys_footprint` a little later (measured: not
-            // at once; within 0.5 s at 2^28 and at 16 GiB, notes/IT1.md).
-            tokio::time::sleep(FOOTPRINT_SETTLE).await;
-            let (footprint_after, _) = crate::server::phys_footprint();
+            // at once; mostly within 0.5 s, the first trim of a server later, notes/IT1.md).
+            let (footprint_after, settled) = self.settled_footprint().await;
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             eprintln!(
                 "metal-idle-trim: after {:.1} s idle, {keys} key(s) held; released {:.2} GiB \
                  (idle trace buffers {:.2} GiB) in {:.1} ms; GPU-resident {:.2} -> {:.2} GiB; \
-                 phys_footprint {:.2} -> {:.2} GiB; {}",
+                 phys_footprint {:.2} -> {:.2} GiB ({settled}); {}",
                 idle.as_secs_f64(),
                 gib(t.released()),
                 gib(t.trace_buffer_bytes),
@@ -189,7 +249,10 @@ mod tests {
         assert_eq!(idle_trim_after(None), Some(DEFAULT_IDLE_TRIM));
         assert_eq!(idle_trim_after(Some("")), Some(DEFAULT_IDLE_TRIM));
         assert_eq!(idle_trim_after(Some(" 5 ")), Some(Duration::from_secs(5)));
-        assert_eq!(idle_trim_after(Some("0.5")), Some(Duration::from_millis(500)));
+        assert_eq!(idle_trim_after(Some("12.5")), Some(Duration::from_millis(12_500)));
+        // Raised to the floor, so that it cannot trim between back-to-back proofs.
+        assert_eq!(idle_trim_after(Some("0.3")), Some(MIN_IDLE_TRIM));
+        assert_eq!(idle_trim_after(Some("1")), Some(MIN_IDLE_TRIM));
         assert_eq!(idle_trim_after(Some("0")), None);
         assert_eq!(idle_trim_after(Some("off")), None);
         assert_eq!(idle_trim_after(Some("-3")), None);
@@ -200,7 +263,7 @@ mod tests {
     fn the_trim_is_due_only_when_idle_long_enough() {
         let t0 = Instant::now();
         let after = Duration::from_secs(30);
-        let a = Activity { in_flight: 0, keys: 2, last: t0, trimmed: false };
+        let a = Activity { in_flight: 0, keys: 2, last: t0, trimmed: false, refill: false };
         assert!(!a.trim_due(t0 + Duration::from_secs(29), after));
         assert!(a.trim_due(t0 + after, after));
         // Never with a request in flight, and once per idle period.
@@ -218,13 +281,13 @@ mod tests {
         let idle = Arc::new(IdleTrim::new(Duration::from_secs(3600)));
         // Nothing to trim before the first request.
         assert!(idle.take_due().is_none());
-        let req = idle.begin().await;
+        let req = idle.begin(false).await;
         idle.keys_changed(1, 0);
         assert!(idle.take_due().is_none(), "in flight");
         drop(req);
         assert!(idle.take_due().is_none(), "a key is held: the long idle time");
         // The last key goes: due after the grace.
-        let req = idle.begin().await;
+        let req = idle.begin(false).await;
         idle.keys_changed(0, 1);
         drop(req);
         idle.activity().last -= KEYLESS_GRACE;
@@ -242,7 +305,7 @@ mod tests {
         let lock = idle.trimming.lock().await;
         let waiter = {
             let idle = idle.clone();
-            tokio::spawn(async move { idle.begin().await })
+            tokio::spawn(async move { idle.begin(false).await })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         // Counted, but not running.

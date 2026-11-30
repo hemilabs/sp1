@@ -7,9 +7,12 @@
 //! of `phys_footprint` after every key was destroyed (BASELINES-SP1.md "Wave 6b gate"). [`trim`]
 //! hands that memory back: the provers' idle trace buffers (as the release before shrink-wrap
 //! does, `idle_trace_buffers::release`) and every cached block and empty arena chunk
-//! (`cuda_release_cached_memory`, which waits for every stream first and commits the residency
+//! (`alloc::release_cached_for_idle`, which waits for every stream first and commits the residency
 //! set's removals before the buffers are dropped). The prover itself, its keys and its device
-//! caches stay: the next proof allocates the released memory again.
+//! caches stay. Before the next proof, [`refill`] creates the released blocks and chunks again,
+//! the same sizes, so that the proof starts from a warm proof's pool and reaches the same peak: a
+//! proof that refilled an empty cache itself kept another mix of size classes and held about
+//! 0.5 GiB more at the 16 GiB budget with the arena off (notes/IT1.md, review round 1).
 //!
 //! The server decides when (`sp1-gpu-server`, `SP1_METAL_IDLE_TRIM_SECS`). macOS only; nothing on
 //! the macOS builds of the other backends.
@@ -47,8 +50,8 @@ pub fn trim() -> Option<MetalIdleTrim> {
     let resident_before = resident()?;
     let started = Instant::now();
     let freed = sp1_gpu_shard_prover::idle_trace_buffers::release();
-    // SAFETY: takes nothing; waits for every stream and frees blocks no one holds.
-    unsafe { sp1_gpu_cudart::sys::runtime::cuda_release_cached_memory() };
+    // Waits for every stream and frees blocks no one holds; remembers them for `refill`.
+    sp1_gpu_cudart::sys::metal_release_cached_for_idle();
     let elapsed = started.elapsed();
     let trace_buffer_bytes =
         freed.iter().map(|n| (n * std::mem::size_of::<u32>()) as u64).sum::<u64>();
@@ -58,6 +61,28 @@ pub fn trim() -> Option<MetalIdleTrim> {
         trace_buffer_bytes,
         elapsed,
     })
+}
+
+/// What one [`refill`] created.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetalIdleRefill {
+    /// Cached blocks and empty arena chunks created, and their bytes.
+    pub buffers: u64,
+    pub bytes: u64,
+    /// Bytes of the released pool not created: already cached again, or no room under the cache
+    /// cap or the budget (nothing is evicted for it).
+    pub skipped_bytes: u64,
+    /// The time it took.
+    pub elapsed: Duration,
+}
+
+/// Before a proof: creates again the cached blocks and empty arena chunks the trims since the
+/// last refill released (`alloc::refill_idle_pool`). `None` when no trim released any, and on
+/// macOS builds of the other backends. The caller makes sure that no proof is in flight.
+pub fn refill() -> Option<MetalIdleRefill> {
+    let started = Instant::now();
+    let (buffers, bytes, skipped_bytes) = sp1_gpu_cudart::sys::metal_refill_idle_pool()?;
+    Some(MetalIdleRefill { buffers, bytes, skipped_bytes, elapsed: started.elapsed() })
 }
 
 #[cfg(test)]

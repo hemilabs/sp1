@@ -581,6 +581,8 @@ struct State {
     phase: PhaseStats,
     /// The last [`PHASE_HISTORY`] ended phases.
     phases: VecDeque<PhaseStats>,
+    /// IT1: what the idle trims released since the last [`refill_idle_pool`].
+    idle_shape: Option<PoolShape>,
 }
 
 /// Counts since process start (see [`MemStats`]).
@@ -897,6 +899,16 @@ impl State {
             merge_streams(&mut e.freed_on, next.freed_on);
         }
         chunk.free.insert(start, e);
+    }
+
+    /// R1: a new arena chunk of `size` bytes, all free.
+    fn insert_chunk(&mut self, buffer: Buffer, size: u64) {
+        let mut free = BTreeMap::new();
+        free.insert(0, Extent { len: size, freed_on: Vec::new() });
+        self.chunks.insert(buffer.gpu_address(), Chunk { buffer, size, used: 0, free });
+        self.arena_bytes += size;
+        self.counters.arena_chunks_created += 1;
+        self.counters.arena_chunk_bytes += size;
     }
 
     /// R1: the arena chunks that hold no block, removed and moved to `releasing`.
@@ -1222,12 +1234,7 @@ fn alloc_from_arena(
     trace_block("c", size, base);
     let mut s = state();
     s.pending_bytes -= pending;
-    let mut free = BTreeMap::new();
-    free.insert(0, Extent { len: size, freed_on: Vec::new() });
-    s.chunks.insert(base, Chunk { buffer, size, used: 0, free });
-    s.arena_bytes += size;
-    s.counters.arena_chunks_created += 1;
-    s.counters.arena_chunk_bytes += size;
+    s.insert_chunk(buffer, size);
     s.counters.fresh_allocs += 1;
     s.counters.fresh_bytes += size;
     s.phase.fresh_bytes += size;
@@ -1341,6 +1348,143 @@ pub fn free_device(gpu: u64, stream: Option<StreamKey>) -> Result<(), AllocError
 pub fn release_cached() -> u64 {
     let all = state().drain();
     release_moved(all)
+}
+
+/// IT1 (docs/metal-port/PLAN.md E-W6b-16): the cached blocks (size and count) and the empty arena
+/// chunks (sizes) an idle trim released, for [`refill_idle_pool`] to create again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolShape {
+    pub blocks: BTreeMap<u64, usize>,
+    pub chunks: BTreeMap<u64, usize>,
+}
+
+impl PoolShape {
+    /// The bytes of the blocks and chunks.
+    pub fn bytes(&self) -> u64 {
+        let sum = |m: &BTreeMap<u64, usize>| m.iter().map(|(&b, &n)| b * n as u64).sum::<u64>();
+        sum(&self.blocks) + sum(&self.chunks)
+    }
+
+    /// The larger count of each size, of `self` and `other`.
+    fn merge_max(&mut self, other: PoolShape) {
+        for (mine, theirs) in [(&mut self.blocks, other.blocks), (&mut self.chunks, other.chunks)] {
+            for (size, n) in theirs {
+                let e = mine.entry(size).or_default();
+                *e = (*e).max(n);
+            }
+        }
+    }
+}
+
+impl State {
+    /// IT1: the cache's blocks and the empty arena chunks, by size.
+    fn pool_shape(&self) -> PoolShape {
+        let mut shape = PoolShape::default();
+        for (&size, blocks) in &self.cache {
+            if !blocks.is_empty() {
+                shape.blocks.insert(size, blocks.len());
+            }
+        }
+        for chunk in self.chunks.values().filter(|c| c.used == 0) {
+            *shape.chunks.entry(chunk.size).or_default() += 1;
+        }
+        shape
+    }
+}
+
+/// IT1: [`release_cached`] for an idle server, which also remembers what it released (merged with
+/// what an earlier idle trim released, when no [`refill_idle_pool`] came between), so that the
+/// next proof can start from the same pool as a warm one. Returns the bytes released.
+pub fn release_cached_for_idle() -> u64 {
+    let mut s = state();
+    let shape = s.pool_shape();
+    s.idle_shape.get_or_insert_with(PoolShape::default).merge_max(shape);
+    let all = s.drain();
+    drop(s);
+    release_moved(all)
+}
+
+/// IT1: what [`refill_idle_pool`] created.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdleRefill {
+    /// Cached blocks and empty arena chunks created, and their bytes.
+    pub buffers: u64,
+    pub bytes: u64,
+    /// Bytes not created: the cache already held them, or the cache cap or the budget left no
+    /// room (never evicts), or Metal refused the buffer.
+    pub skipped_bytes: u64,
+}
+
+/// IT1: creates again, fresh, the cached blocks and the empty arena chunks that the idle trims
+/// released since the last call (`None` when none did), so that the proof that follows starts
+/// from the pool a warm proof starts from and reaches the same peak. Without it, a proof that
+/// refills an empty cache keeps a different mix of size classes and holds about 0.5 GiB more at
+/// the 16 GiB budget with the arena off (IT1 note §4). Sizes the cache already holds count; a
+/// block is created only while the cache stays within its cap and the budget has room (nothing is
+/// evicted); every block is created with no stream to wait for. The caller makes sure that no
+/// proof is in flight.
+pub fn refill_idle_pool() -> Option<IdleRefill> {
+    let shape = state().idle_shape.take()?;
+    let mut out = IdleRefill { skipped_bytes: shape.bytes(), ..IdleRefill::default() };
+    let (Some(device), Some(budget)) = (device(), budget::budget()) else { return Some(out) };
+    let have = state().pool_shape();
+    // The sizes missing from the pool, largest first; each is counted skipped until created.
+    let missing = |shape: &BTreeMap<u64, usize>, have: &BTreeMap<u64, usize>| {
+        let mut sizes = Vec::new();
+        for (&size, &n) in shape.iter().rev() {
+            let held = have.get(&size).copied().unwrap_or(0);
+            sizes.extend(std::iter::repeat_n(size, n.saturating_sub(held)));
+        }
+        sizes
+    };
+    let blocks = missing(&shape.blocks, &have.blocks).into_iter().map(|size| (size, false));
+    let chunks = missing(&shape.chunks, &have.chunks).into_iter().map(|size| (size, true));
+    for (size, chunk) in blocks.chain(chunks) {
+        if refill_one(device, &budget, size, chunk) {
+            out.buffers += 1;
+            out.bytes += size;
+            out.skipped_bytes -= size;
+        }
+    }
+    Some(out)
+}
+
+/// IT1: creates one cached block (or, `chunk`, one empty arena chunk) of `size` bytes for
+/// [`refill_idle_pool`], when the cache cap and the budget have room; whether it did.
+fn refill_one(device: &Device, budget: &Budget, size: u64, chunk: bool) -> bool {
+    let mut s = state();
+    let pooled = s.cached_bytes + if chunk { s.arena_idle() } else { 0 };
+    if pooled.saturating_add(size) > budget.pool_cap {
+        return false;
+    }
+    let charge = s.fresh_charge(size, budget, device);
+    if !s.fits_charge(charge, budget, device) {
+        return false;
+    }
+    let pending = charge.pending();
+    s.pending_bytes += pending;
+    drop(s);
+    let Some(buffer) = new_shared_buffer(device, size, charge.max_new_heap) else {
+        state().pending_bytes -= pending;
+        return false;
+    };
+    // Still counted as pending, so that a concurrent budget check sees these bytes.
+    observe_created(&buffer);
+    let mut s = state();
+    s.pending_bytes -= pending;
+    s.counters.fresh_allocs += 1;
+    s.counters.fresh_bytes += size;
+    s.phase.fresh_bytes += size;
+    if chunk {
+        trace_block("c", size, buffer.gpu_address());
+        s.insert_chunk(buffer, size);
+    } else {
+        trace_block("f", size, buffer.gpu_address());
+        s.cache.entry(size).or_default().push(Cached { buffer, freed_on: None });
+        s.cached_bytes += size;
+    }
+    s.note_peaks(device);
+    true
 }
 
 /// R1: releases arena chunks that hold no block, largest first, until the cache and the
