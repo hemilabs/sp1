@@ -2148,3 +2148,6 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
 - **E-W6b-13. Owner decision (2026-11-30): Groth16 at 5.25 s is accepted; the "under 5 s" goal is closed.**
   This closes E-W6-8 (c) and G16 owner decisions 1 and 3. The opt-in R1CS prestart (about -1.0 s, +4.4 GiB
   during shrink+wrap) will not be built.
+- **E-W6b-14. Owner decision (2026-11-30): the 24 GB tier keeps CPU gnark for Groth16** (`groth16_gpu: false`,
+  unchanged). This closes E-W5-4 and E-W6-8 (d) for now. `SP1_METAL_GROTH16=1` stays opt-in. Revisit with
+  measurements on a real 24 GB Mac.
