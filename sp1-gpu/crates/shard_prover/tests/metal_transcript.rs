@@ -3191,8 +3191,15 @@ async fn prove_compressed(
     label: &str,
 ) -> (sp1_hypercube::SP1VerifyingKey, Vec<CompressRun>) {
     let vk = node.setup(elf).await.expect("setup");
+    // IT1 (PLAN E-W6b-16): with `T2P_TRIM_BETWEEN=1`, the server's idle trim before every run
+    // after the first, so that those runs are proofs made after a trim (det: byte-equal).
+    let trim_between = std::env::var("T2P_TRIM_BETWEEN").is_ok_and(|v| v == "1");
     let mut out = Vec::new();
     for i in 0..runs {
+        if trim_between && i > 0 {
+            let t = sp1_gpu_prover::metal_idle::trim();
+            eprintln!("t2p: idle trim before {label} compressed run {i}: {t:?}");
+        }
         let t = Instant::now();
         let proof = node
             .prove_with_mode(
