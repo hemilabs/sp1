@@ -9,7 +9,7 @@
 //! owner's M1–M4 runs).
 //!
 //! `SP1_METAL_LOOKBACK` ([`MODE_ENV`]):
-//! - unset, empty or `auto`: [`Mode::Ticketed`] on [`VERIFIED_CHIPS`] (the M5 family), else
+//! - unset, empty or `auto`: [`Mode::Ticketed`] on [`VERIFIED_CHIPS`] (the M5 Max), else
 //!   [`Mode::Multipass`];
 //! - `ticketed`: the look-back kernel everywhere;
 //! - `multipass`: the fallback everywhere (the kill switch of PLAN 3.7).
@@ -37,8 +37,10 @@ pub const MODE_ENV: &str = "SP1_METAL_LOOKBACK";
 
 /// Device-name prefixes of the chips on which the P1-M14 look-back probes (LB-TICKET at 1K, 16K
 /// and 64K threadgroups) passed (`BASELINES-SP1.md` section 1). `auto` uses the ticketed kernel
-/// only on these. P1-M14 adds the M1–M4 rows when the owner has run the pack there.
-pub const VERIFIED_CHIPS: &[&str] = &["Apple M5"];
+/// only on these. P1-M14 adds the M1–M4 rows when the owner has run the pack there. Owner decision
+/// (2026-11-30, PLAN E-W6b-12): the plain M5 and the M5 Pro, the same family but untested, use the
+/// multipass scan until the pack passes on one (it costs ~0.4 % at 2^28 on the M5 Max).
+pub const VERIFIED_CHIPS: &[&str] = &["Apple M5 Max"];
 
 /// The getter whose launches this module routes.
 pub const FOLD_METADATA_KERNEL: &str = "jagged_fold_metadata_kernel";
@@ -197,9 +199,10 @@ mod tests {
     #[test]
     fn auto_is_ticketed_only_on_verified_chips() {
         assert_eq!(Mode::select(None, "Apple M5 Max").unwrap(), Mode::Ticketed);
-        assert_eq!(Mode::select(Some("auto"), "Apple M5").unwrap(), Mode::Ticketed);
-        assert_eq!(Mode::select(Some(""), "Apple M5 Pro").unwrap(), Mode::Ticketed);
-        for chip in ["Apple M1", "Apple M2 Max", "Apple M3 Pro", "Apple M4", ""] {
+        assert_eq!(Mode::select(Some("auto"), "Apple M5 Max").unwrap(), Mode::Ticketed);
+        for chip in
+            ["Apple M5", "Apple M5 Pro", "Apple M1", "Apple M2 Max", "Apple M3 Pro", "Apple M4", ""]
+        {
             assert_eq!(Mode::select(None, chip).unwrap(), Mode::Multipass, "{chip}");
         }
     }

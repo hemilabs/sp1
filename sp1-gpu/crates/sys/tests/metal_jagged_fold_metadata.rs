@@ -16,7 +16,7 @@
 //! (n + 1 words, u32 wrap-around as on CUDA) and `scan_values[t + 1]` the inclusive prefix of the
 //! tile sums. Column counts: 0, 1, the tile edges 255..1025, more than 512 and 1024 tiles (the
 //! multi-pass scan's chunk loop), and 2^22 columns (8192 threadgroups chained by the look-back).
-//! The parent runs the suite in the default mode (`auto`: ticketed on the M5 family). Run under
+//! The parent runs the suite in the default mode (`auto`: ticketed on the M5 Max). Run under
 //! `gpu-run --light`.
 #![cfg(all(target_os = "macos", metal_backend))]
 
@@ -268,7 +268,7 @@ fn run_child(lookback: &str, test: &str) {
 fn fold_metadata_default_mode() {
     let mode = lookback::mode();
     let name = sp1_gpu_sys::metal::alloc::device().map(|d| d.name().to_owned()).unwrap_or_default();
-    if name.starts_with("Apple M5") && std::env::var(lookback::MODE_ENV).is_err() {
+    if name.starts_with("Apple M5 Max") && std::env::var(lookback::MODE_ENV).is_err() {
         assert_eq!(mode, Mode::Ticketed, "auto is ticketed on {name}");
     }
     fold_suite(mode);

@@ -2137,3 +2137,11 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
   one. They lose O2's device-round gain (about -5 % at 2^28, -8 % at 16 GiB). `SP1_METAL_GKR_DEVICE_ROUNDS=1`
   still forces device rounds. Not changed: the look-back (`lookback::VERIFIED_CHIPS`) and residency-set
   (`residency::VERIFIED_CHIPS`) defaults, which also match the whole "Apple M5" family by inference.
+- **E-W6b-12. Owner decision (2026-11-30): ticketed look-back by default on the M5 Max only; residency set stays
+  on the whole M5 family.**
+  - `lookback::VERIFIED_CHIPS` is now `["Apple M5 Max"]`. The plain M5 and the M5 Pro use the multipass scan
+    until the P1-M14 pack passes on one. Cost on the M5 Max at 2^28, 2+2 runs alternating: ticketed 11.982 / 11.992 s,
+    multipass 12.041 / 12.026 s (+0.4 %).
+  - `residency::VERIFIED_CHIPS` stays `["Apple M5"]` (by inference). Residency sets are an OS API, not a
+    GPU-hardware behaviour. Heap mode is untimed at full proof scale, and it would turn off the arena (E-W6b-9)
+    on those Macs.
