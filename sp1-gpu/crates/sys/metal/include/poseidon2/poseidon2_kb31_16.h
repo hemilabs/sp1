@@ -32,12 +32,6 @@
 //   S-box outputs stay lazy in (0, 2p) (int_layer takes them); the external layer that feeds the
 //   partial rounds leaves words 1..15 in [0, 2p); and the state leaves the partial rounds with one
 //   subtraction, in [0, p + 2^15 + 16), which ext_round's input bound covers.
-// - LH1 (Wave 7) removes ALU work, which bounds this kernel (the multiplies run beside it), without
-//   changing any field element: REDC(2^k s_i) takes m = s_i (MU 2^k) directly and the shared
-//   REDC(S) + p once per round; the S-box's last reduction is min(r, r + p); the S-boxes of the
-//   partial rounds stay lazy in (0, 2p) (int_layer takes them); the external layer that feeds the
-//   partial rounds leaves words 1..15 in [0, 2p); and the state leaves the partial rounds with one
-//   subtraction, in [0, p + 2^15 + 16), which the S-box input bound covers.
 // - The quad version reads the external round constants from a table the caller provides
 //   (threadgroup memory in the Merkle kernels, as CUDA's KBQUAD_SETUP does).
 //
