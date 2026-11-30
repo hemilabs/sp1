@@ -300,6 +300,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_proof_after_a_trim_refills() {
+        let idle = Arc::new(IdleTrim::new(Duration::from_secs(3600)));
+        idle.activity().refill = true;
+        drop(idle.begin(false).await);
+        assert!(idle.activity().refill, "a setup or destroy leaves the refill to the proof");
+        drop(idle.begin(true).await);
+        assert!(!idle.activity().refill, "the proof refilled");
+    }
+
+    #[tokio::test]
     async fn a_request_waits_for_a_trim_under_way() {
         let idle = Arc::new(IdleTrim::new(Duration::from_secs(1)));
         let lock = idle.trimming.lock().await;
