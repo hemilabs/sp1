@@ -2151,3 +2151,6 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
 - **E-W6b-14. Owner decision (2026-11-30): the 24 GB tier keeps CPU gnark for Groth16** (`groth16_gpu: false`,
   unchanged). This closes E-W5-4 and E-W6-8 (d) for now. `SP1_METAL_GROTH16=1` stays opt-in. Revisit with
   measurements on a real 24 GB Mac.
+- **E-W6b-15. Owner decision (2026-11-30): O2's deferred-call refactor in `merkle_tree/src/single_layer.rs` stays
+  unfenced** (closes E-W6-8 (f), O2 owner decision 2). Condition: the CUDA build must compile with it before any
+  of this goes upstream or runs on NVIDIA (through CI or C1).
