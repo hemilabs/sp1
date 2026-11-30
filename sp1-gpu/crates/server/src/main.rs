@@ -6,6 +6,8 @@ use clap::Parser;
 use server::Server;
 use sp1_gpu_cudart::run_in_place;
 
+#[cfg(target_os = "macos")]
+mod idle_trim;
 mod server;
 
 #[derive(Debug, Parser)]

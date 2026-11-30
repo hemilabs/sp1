@@ -26,6 +26,7 @@
 //! SP1_V8_SERVER=<target>/release/sp1-gpu-server  # the Metal build
 //! SP1_V8_HOME=<scratch dir>                       # HOME for the client and the server
 //! SP1_V8_REPEAT=1                                 # whole measurements in this process (default 1)
+//! SP1_V8_TRIM_ROUNDS=<n> SP1_V8_TRIM_WAIT_SECS=<s> # IT1: n rounds of [idle s, proof, warm proof]
 //! cargo test --release -p sp1-sdk --features blocking,cuda --test metal_worker_bench \
 //!     -- --ignored --nocapture
 //! ```
@@ -237,6 +238,51 @@ fn metal_worker_zkop_mix_benchmark() {
         eprintln!(
             "V8: medians over {repeat} measurements [{}] s",
             medians.iter().map(|m| format!("{m:.3}")).collect::<Vec<_>>().join(", ")
+        );
+    }
+    // IT1 (Wave 7, PLAN E-W6b-16): `SP1_V8_TRIM_ROUNDS=<n>` with `SP1_V8_TRIM_WAIT_SECS=<s>`
+    // measures the first proof after an idle period against a warm one, in this server: each
+    // round waits `s` seconds with the keys held (a server started with
+    // `SP1_METAL_IDLE_TRIM_SECS` below `s` trims meanwhile and prints a `metal-idle-trim` line;
+    // one started with `SP1_METAL_IDLE_TRIM_SECS=0` only idles, the control), then proves
+    // zkop-mix(3202) twice with the last key, as the worker proves a job with a cached key: the
+    // first proof after the wait, then a warm one at once.
+    let trim_rounds: usize = std::env::var("SP1_V8_TRIM_ROUNDS").map_or(0, |v| v.parse().unwrap());
+    if trim_rounds > 0 {
+        let wait: f64 = std::env::var("SP1_V8_TRIM_WAIT_SECS")
+            .expect("SP1_V8_TRIM_ROUNDS needs SP1_V8_TRIM_WAIT_SECS")
+            .parse()
+            .expect("SP1_V8_TRIM_WAIT_SECS");
+        let pk = keys.last().expect("a key from the measurement");
+        let mut stdin = SP1Stdin::new();
+        stdin.write_slice(&ZKOP_MIX_ITERATIONS.to_le_bytes());
+        let prove = || {
+            let t = Instant::now();
+            let proof = prover.prove(pk, stdin.clone()).compressed().run().expect("prove failed");
+            let secs = t.elapsed().as_secs_f64();
+            prover.verify(&proof, pk.verifying_key(), None).expect("proof verification FAILED");
+            secs
+        };
+        let (mut after_idle, mut warm) = (Vec::new(), Vec::new());
+        for round in 0..trim_rounds {
+            std::thread::sleep(Duration::from_secs_f64(wait));
+            let first = prove();
+            let next = prove();
+            eprintln!(
+                "V8: idle round {round}: after {wait:.1} s idle, stark_secs {first:.3} s; warm \
+                 {next:.3} s (+{:.3} s); both verified",
+                first - next
+            );
+            after_idle.push(first);
+            warm.push(next);
+        }
+        let list = |v: &[f64]| v.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(", ");
+        eprintln!(
+            "V8: idle rounds: after-idle [{}] median {:.3} s; warm [{}] median {:.3} s",
+            list(&after_idle),
+            median(after_idle.clone()),
+            list(&warm),
+            median(warm.clone())
         );
     }
     // Z0 (Wave 4): `SP1_Z0_GROTH16=<input>` ends the run with one Groth16 proof of zkop-mix(input)
