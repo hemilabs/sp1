@@ -1835,16 +1835,16 @@ fn run_child(name: &str) -> (bool, String) {
 }
 
 /// `logup_gkr_device_rounds()` (read once per process; in child processes): by default 1 on the
-/// GPUs where device rounds are validated (`DEVICE_ROUNDS_VERIFIED_CHIPS`, the single-die M5
-/// family; O2) and
+/// GPUs where device rounds are validated (`DEVICE_ROUNDS_VERIFIED_CHIPS`, the M5 Max; O2,
+/// owner decision E-W6b-11) and
 /// 0 (host rounds) elsewhere; `SP1_METAL_GKR_DEVICE_ROUNDS=1` / `=0` override it both ways (I2c's
 /// opt-in, O2's opt-out); an unknown value gives host rounds with a message.
 #[test]
 fn device_rounds_entry_point_default_and_overrides() {
     let name = sp1_gpu_sys::metal::info::device_name().unwrap_or("");
-    // Spelled out, not taken from `select_logup_gkr_device_rounds`: single-die M5 GPUs default
-    // to device rounds, every other GPU to host rounds.
-    let m5 = name.starts_with("Apple M5") && !name.split_whitespace().any(|w| w == "Ultra");
+    // Spelled out, not taken from `select_logup_gkr_device_rounds`: the M5 Max defaults to
+    // device rounds, every other GPU to host rounds.
+    let m5 = name.starts_with("Apple M5 Max") && !name.split_whitespace().any(|w| w == "Ultra");
     let default = if m5 { "1" } else { "0" }.to_string();
     for (value, want) in [
         (None, default.as_str()),

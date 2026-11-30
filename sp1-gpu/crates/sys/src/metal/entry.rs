@@ -11,7 +11,7 @@
 //!   (`lib/jagged_assist/fold_metadata.cu:29-30,139-145`) until I4b's Metal kernel sets its own.
 //!   LogUp-GKR runs its rounds on the device (I2c's last-threadgroup finalize, CUDA's value 1)
 //!   by default only on the GPUs where that fence pattern is validated on real hardware
-//!   ([`DEVICE_ROUNDS_VERIFIED_CHIPS`]: the M5 family, item O2), and on the host elsewhere (0,
+//!   ([`DEVICE_ROUNDS_VERIFIED_CHIPS`]: the M5 Max, item O2), and on the host elsewhere (0,
 //!   the SYCL value, `lib/logup_gkr/round.cu:636-642`) until the owner's P1-M14 / O2 pack
 //!   results show the pattern on M1-M4 and macOS 26 (E-W1b-13, PLAN rule P5).
 //!   `SP1_METAL_GKR_DEVICE_ROUNDS` overrides it both ways (see [`logup_gkr_device_rounds`]).
@@ -32,11 +32,12 @@ pub const LOGUP_GKR_DEVICE_ROUNDS_ENV: &str = "SP1_METAL_GKR_DEVICE_ROUNDS";
 
 /// Device-name prefixes of the GPUs on which LogUp-GKR device rounds are the default (item O2,
 /// PLAN rule P5): their last-threadgroup finalize relies on device-scope fences across
-/// threadgroups, validated on real hardware only on the M5 family (I2c's tests and mutations, the
-/// E7 `LB-LAST` probe, 2,000/2,000; P1-M14). The owner's O2 pack
-/// (`scratch/sp1/W6/O2/m2pack`) adds the M1-M4 rows. Names containing one of
-/// [`DEVICE_ROUNDS_UNVERIFIED_MARKERS`] are left out.
-pub const DEVICE_ROUNDS_VERIFIED_CHIPS: &[&str] = &["Apple M5"];
+/// threadgroups, validated on real hardware only on the M5 Max (I2c's tests and mutations, the
+/// E7 `LB-LAST` probe, 2,000/2,000; P1-M14). Owner decision (2026-11-30, PLAN E-W6b-11): the plain
+/// M5 and the M5 Pro, the same family but untested, keep host rounds until the O2 pack
+/// (`scratch/sp1/W6/O2/m2pack`) is accepted on one; the pack also adds the M1-M4 rows. Names
+/// containing one of [`DEVICE_ROUNDS_UNVERIFIED_MARKERS`] are left out.
+pub const DEVICE_ROUNDS_VERIFIED_CHIPS: &[&str] = &["Apple M5 Max"];
 
 /// Device-name words that keep a GPU on host rounds although its name starts with one of
 /// [`DEVICE_ROUNDS_VERIFIED_CHIPS`]: `Ultra` parts join two dies (UltraFusion), and device-scope

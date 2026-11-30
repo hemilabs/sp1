@@ -2131,3 +2131,9 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
 - **E-W6b-10. Owner decision (2026-11-30): Macs under 32 GB stay conservative.** On the 24 GB tier the
   arena, `SP1_METAL_CORE_OVERLAP` and `SP1_METAL_PREP_CACHE_COMMIT_ONLY` all stay off by default (closes E-W6-8 (a)).
   They remain opt-in. Revisit only with measurements on a real 24 GB Mac.
+- **E-W6b-11. Owner decision (2026-11-30): LogUp-GKR device rounds by default on the M5 Max only.**
+  `DEVICE_ROUNDS_VERIFIED_CHIPS` is now `["Apple M5 Max"]` (was `["Apple M5"]`). The plain M5 and the
+  M5 Pro, which were enabled by inference without testing, keep host rounds until the O2 pack is accepted on
+  one. They lose O2's device-round gain (about -5 % at 2^28, -8 % at 16 GiB). `SP1_METAL_GKR_DEVICE_ROUNDS=1`
+  still forces device rounds. Not changed: the look-back (`lookback::VERIFIED_CHIPS`) and residency-set
+  (`residency::VERIFIED_CHIPS`) defaults, which also match the whole "Apple M5" family by inference.
