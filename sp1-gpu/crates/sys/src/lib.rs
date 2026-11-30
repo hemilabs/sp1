@@ -401,8 +401,8 @@ pub fn metal_pool_cache_cap() -> Option<u64> {
     None
 }
 
-/// R1: with `SP1_METAL_POOL_ARENA=auto`, turns the Metal allocator's arena on (or off) for this
-/// process (`metal::alloc::set_arena_auto`; the arena is off by default, an owner decision);
+/// R1: with `SP1_METAL_POOL_ARENA=auto` (or unset on a Mac with 32 GiB or more), turns the Metal
+/// allocator's arena on (or off) for this process (`metal::alloc::set_arena_auto`);
 /// nothing on macOS builds of the other backends. The shard prover's worker builder calls it
 /// with `true`.
 #[cfg(all(target_os = "macos", metal_backend))]

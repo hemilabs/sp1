@@ -2120,3 +2120,11 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
     all, except the keepers).
   - Keep: `target-merge/release` (32 GB), `scratch/sp1/W6/O2/m2pack`, `scratch/sp1/W5/SB1/m2pack`,
     `scratch/sp1/leads/LEADS.md` and the `GATE.log` indexes.
+- **E-W6b-9. Owner decision (2026-11-30): the arena is the default on 32 GB+ Macs.** With
+  `SP1_METAL_POOL_ARENA` unset, the allocator now follows `auto` when `hw.memsize` is at least 32 GiB
+  (`alloc::ARENA_DEFAULT_MIN_RAM_BYTES`). That means the shard prover's process uses the arena in residency-set mode,
+  the Groth16 helper does not, and heap mode (M1-M4 by default) stays off. Below 32 GiB, or when the
+  memory is unknown, the arena stays off. `0` and `1` still force it either way. The Groth16 group bound at 2^28 is
+  accepted at ~19.6 GiB (was 19.455). Check on this M5 Max (36 GiB) with the variable unset: the server log says
+  "arena on"; zkop-mix(3202) compressed at 2^28 scored 12.106 / 12.020 / 11.970 s (median 12.020 s, 4.16 M c/s),
+  matching R1's `auto` figure (12.006 s). One run only; the gate's alternating runs were R1's.

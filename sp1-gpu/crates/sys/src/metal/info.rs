@@ -37,6 +37,19 @@ pub fn device() -> Option<&'static Device> {
     device
 }
 
+/// The Mac's physical memory in bytes (`hw.memsize`, which the GPU shares), read once; None
+/// when sysctl does not answer.
+pub fn physical_memory_bytes() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+    })
+}
+
 /// The device's name, e.g. `Apple M5 Max` (`MTLDevice.name`).
 pub fn device_name() -> Option<&'static str> {
     static NAME: OnceLock<Option<String>> = OnceLock::new();

@@ -338,3 +338,17 @@ fn fragmented_chunks_refuse_cleanly_under_a_tight_budget() {
     alloc::release_cached();
     assert_eq!(alloc::stats().arena_chunks, 0);
 }
+
+/// Owner decision after W6b: with `SP1_METAL_POOL_ARENA` unset the arena follows `auto` on Macs
+/// with 32 GiB of memory or more, and stays off below that and when the memory is unknown.
+#[test]
+fn the_unset_default_is_auto_from_32_gib() {
+    let gib = 1u64 << 30;
+    assert!(!alloc::arena_default_auto(None));
+    assert!(!alloc::arena_default_auto(Some(16 * gib)));
+    assert!(!alloc::arena_default_auto(Some(24 * gib)));
+    assert!(!alloc::arena_default_auto(Some(32 * gib - 1)));
+    assert!(alloc::arena_default_auto(Some(32 * gib)));
+    assert!(alloc::arena_default_auto(Some(36 * gib)));
+    assert!(alloc::arena_default_auto(Some(128 * gib)));
+}

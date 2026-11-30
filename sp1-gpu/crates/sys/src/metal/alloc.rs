@@ -28,7 +28,8 @@
 //! classes) overflowed the 4 GiB cache cap, and cached blocks of one size could not serve the
 //! next stage's other sizes, so every core shard released and re-created ~13 GiB of buffers and
 //! the commits idled the GPU for ~2.5 s per proof. So, when the arena is on ([`arena_enabled`],
-//! `SP1_METAL_POOL_ARENA`: **off by default**, an owner decision under PLAN W6 rule P4, since it
+//! `SP1_METAL_POOL_ARENA`: unset, it is `auto` on Macs with at least
+//! [`ARENA_DEFAULT_MIN_RAM_BYTES`] of memory and off below, an owner decision after W6b since it
 //! raises the Groth16 group bound at 2^28 by ~0.15 GiB; `auto` turns it on in the shard prover's
 //! process, [`set_arena_auto`]), blocks of at least [`ARENA_MIN_BYTES`] are carved out of a few
 //! large shared buffers, the
@@ -934,12 +935,24 @@ fn merge_streams(into: &mut Vec<StreamKey>, more: Vec<StreamKey>) {
     }
 }
 
-/// R1: the arena's switch. Unset (the default), `0`/`off`/`false`: off, the W6 allocator (PLAN
-/// W6 rule P4: the arena raises the Groth16 group bound at 2^28, so it is the owner's to turn
-/// on). `auto`: on in a process that asked for it ([`set_arena_auto`]: the shard prover's worker
+/// R1: the arena's switch. Unset (the default): `auto` on a Mac with at least
+/// [`ARENA_DEFAULT_MIN_RAM_BYTES`] of physical memory, else off (owner decision after W6b: the
+/// arena raises the Groth16 group bound at 2^28 by ~0.15 GiB, accepted on 32 GB+ Macs).
+/// `0`/`off`/`false`: off, the W6 allocator. `auto`: on in a process that asked for it ([`set_arena_auto`]: the shard prover's worker
 /// builder does, the Groth16 helper does not) while the residency set is in use (the verified
 /// chips), not in heap mode: the R1 note's measured shape. `1`/`on`/`true`: on everywhere.
 pub const ARENA_ENV: &str = "SP1_METAL_POOL_ARENA";
+
+/// R1: with [`ARENA_ENV`] unset, the arena follows `auto` on Macs with at least this much
+/// physical memory (`hw.memsize`): 32 GiB, the 32 GB Macs and up. Below it, and when the memory
+/// is unknown, it stays off.
+pub const ARENA_DEFAULT_MIN_RAM_BYTES: u64 = 32 << 30;
+
+/// Whether the arena follows `auto` with [`ARENA_ENV`] unset, on a Mac with `ram` bytes of
+/// physical memory (None: unknown).
+pub fn arena_default_auto(ram: Option<u64>) -> bool {
+    ram.is_some_and(|ram| ram >= ARENA_DEFAULT_MIN_RAM_BYTES)
+}
 
 /// [`set_arena_auto`]'s value.
 static ARENA_AUTO: AtomicBool = AtomicBool::new(false);
@@ -968,14 +981,15 @@ pub const ARENA_MIN_BYTES: u64 = 64 << 20;
 pub const ARENA_CHUNK_BYTES: u64 = 512 << 20;
 
 /// R1: whether blocks of at least [`ARENA_MIN_BYTES`] come from the arena ([`ARENA_ENV`], read
-/// once: off unless it says `1` or `auto`; with `auto`, [`set_arena_auto`] in residency-set
-/// mode).
+/// once: `1` on, `auto` [`set_arena_auto`] in residency-set mode, unset `auto` on Macs with at
+/// least [`ARENA_DEFAULT_MIN_RAM_BYTES`], anything else off).
 pub fn arena_enabled() -> bool {
     static FORCED: OnceLock<Option<bool>> = OnceLock::new();
     let forced =
         *FORCED.get_or_init(|| match std::env::var(ARENA_ENV).ok().as_deref().map(str::trim) {
             Some("1") | Some("on") | Some("true") => Some(true),
             Some("auto") => None,
+            None if arena_default_auto(super::info::physical_memory_bytes()) => None,
             _ => Some(false),
         });
     forced.unwrap_or_else(|| {
