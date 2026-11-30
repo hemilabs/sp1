@@ -2006,3 +2006,117 @@ no action. The numbers are in `BASELINES-SP1.md` § "Wave 6 gate".
     `scratch/sp1/W6/GATE/bin` (179 MB), the `fixtures` copies in `scratch/sp1/W6/merge-*` (42 MB each).
   - Keep `target-merge/release` (32 GB), `scratch/sp1/W6/O2/m2pack`, `scratch/sp1/W5/SB1/m2pack`,
     `scratch/sp1/leads/LEADS.md` and the `GATE.log` index.
+
+## Errata after Wave 6b (2026-11-29)
+
+The W6b gate ran on 2026-11-29, 17:43-18:40 local (2026-11-30 00:43-01:40 UTC). It ran on this fork at
+`dee7bd8b4` (the R1 merge), against the W6b start `6d8d34606` (the W6 gate commit). **Verdict: PASSED.** The
+plan body and the earlier errata are unchanged. Logs are in `scratch/sp1/W6b/GATE/` (`GATE.log` is the index),
+and R1's merge log is `scratch/sp1/W6b/merge-R1.log`. Every timed run was under exclusive `gpu-run --huge`, with
+memguard running and taking no action. The 1-minute load at the scored A/B starts was 2.5-5.4, with no other
+agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-SP1.md` § "Wave 6b gate".
+
+- **E-W6b-1. Merged: 1 item.**
+  - R1 `dee7bd8b4`: an allocator arena for device blocks of 64 MiB and up, carved from 512 MiB shared chunks
+    to remove the residency-set churn of E-W6-7 #1. It is **opt-in: `SP1_METAL_POOL_ARENA=auto`, default off**
+    (P4: it raises the Groth16 group bound at 2^28). It passed its merge gate: metal, none and Linux-cross sys
+    checks; strict ABI tests; fmt; an A/B at +0.06 %; and det byte equality both off and `auto`. The merge was
+    clean, with no follow-up commit.
+  - No other W6b item ran. O3, O5, O8, O9, O10 and O13 (and O12's "repeated before RC" run) carry to W7.
+  - At this gate, `crates/sdk/tests/metal_worker_bench.rs` gains the opt-in `SP1_V8_IDLE_SECS`. It is a
+    test-only knob that awaits after the keys are dropped, so their `Destroy` reaches the server (E-W6b-4).
+    The default path is unchanged, and the test builds without warnings.
+- **E-W6b-2. Gate bullets, each verified on the merged tree at this gate.**
+  - **PASS: no regression (P3) as an interleaved A/B.** Old `6d8d34606` was built in a scratch target, both
+    arms used the same client, 3+3 processes with n = 9 per arm per setting, and the warm-up was discarded.
+    zkop-mix(3202) compressed `stark_secs`:
+    - 2^28: **14.726 → 14.713 s (-0.09 %)**, 3.396 → **3.399 M c/s**.
+    - 16 GiB budget: **19.743 → 19.728 s (-0.08 %)**, 2.533 → **2.535 M c/s**.
+    - Host waits per proof are unchanged: 3,467-3,480 at 2^28 and 6,759 at 16 GiB.
+  - **PASS: determinism (P1).** In det mode the compressed zkop proof is accepted (byte-equal to the CPU
+    golden) on both trees, so the two trees' proofs are byte-equal. Transcripts are identical (sha256
+    `69e9fb47...`, unchanged since the W6 gate), and the core shard is accepted on both.
+  - **PASS: memory (P4).** At 2^28, GPU-resident is 15.03-15.91 GiB old against 15.06-15.94 GiB new, and the
+    `phys_footprint` max is 19.45-20.35 against 19.49-20.36 GiB. At 16 GiB the figures are 12.71-12.74 against
+    12.74 GiB and 14.59-15.11 against 14.61-15.12 GiB.
+    - Both 2^28 arms reach slightly above the W6 gate's figures, and the old arm runs the W6 code. This is
+      variance in the W6 path, inside O7's 20.36-20.44 GiB.
+    - W6b changed no tier, shard size, pool cap, budget or 2^27/2^28 selection.
+  - **PASS: `sp1-gpu-sys` suite**: 403 pass, 0 fail, 68 ignored.
+  - **PASS: `make metal-gates`**, split per setting with `SP1_METALLIB` set: every step of the six settings,
+    loops and prod pass. `metal_audit` reports 267 kernels and **`sbar=0`** (E-W5-6 holds).
+  - Not re-run at this gate, covered at R1's merge: the cross-target and `SP1_GPU_BACKEND=none` checks,
+    Groth16 fixed-randomness bytes (R1 changes no Groth16 code), and full T3 (R1 round 1: 400/0/68).
+    `cargo clippy` of the edited test is blocked by a pre-existing upstream `uninit_vec` deny in
+    `sp1-gpu-plonk` (PARITY § 2, W6b list).
+- **E-W6b-3. Headline numbers (gate, M5 Max, shipped defaults).**
+  - `stark_secs` is **14.71 s at 2^28 (3.40 M c/s)** and **19.73 s at 16 GiB (2.54 M c/s)**, the same as the
+    W6 gate.
+  - **Residency-set commits per proof** at 2^28, server counter: **210-256 commits, 2.55-2.62 s**. The timeline
+    gives old 215-244 and new 190-232 (2.45-2.60 s). GPU idle is 3.9-4.1 s (27 %).
+  - At 16 GiB there are 0 commits per proof after the first (the 8 GiB pool cap keeps every block).
+  - With `SP1_METAL_POOL_ARENA=auto` (R1's measurements, not re-timed here), 2^28 is **12.006 s (-18.1 %,
+    4.17 M c/s)**. Every peak is lower: GPU-resident 13.56 GiB, `phys_footprint` 16.05 GiB, and at 16 GiB
+    9.38 / 11.74 GiB. The Groth16 job takes 25.4-25.6 s (-7.8 % to -9.1 %), but the **Groth16 group bound
+    rises from 19.455 to 19.605 GiB**.
+- **E-W6b-4. Sustained run** (one server, 16 compressed proofs back to back at 2^28, 12 scored, quiet run
+  `o12b`).
+  - `stark_secs` is 14.536-14.774 s, first-3 median 14.727 against last-3 median 14.698 s: **no drift**.
+  - `phys_footprint` at proof end is 12.68-13.53 GiB with no trend. The lifetime max is 20.28 GiB from proof 2
+    and 20.42 GiB by proof 14 (+0.14 GiB, inside O7's range).
+  - The thermal state was nominal throughout.
+  - **Idle after `Destroy` is now measured: 11.29 GiB**, settled 1.4 s after the 16 keys were destroyed
+    (11.23 GiB in the first run). Closes the O12 / W6-gate hand-off (E-W6-4).
+- **E-W6b-5. Remaining leads, ranked for W7.** Ceilings are measured at 2^28 on the merged tree unless stated.
+  They overlap, so do not add them.
+  1. **Residency-set churn: decide the arena default** (E-W6b-6 a). It is 2.55-2.62 s of commits per proof by
+     default, and R1's `auto` removes it (-18.1 %). The blocker is +0.15 GiB on the Groth16 group bound,
+     because chunks that hold long-lived blocks (setup keys, shrink/wrap outputs) are never released. R1's
+     hand-off is a caller lifetime hint that keeps those blocks out of transient chunks. It should allow
+     default-on without raising the bound (not measured).
+  2. **Remaining host waits and the between-shard hand-off** (O2 follow-up / O10). R1 measured that with the
+     arena on and the overlap off, the GPU idle left at 2^28 is 2.31 s per proof, mostly readback waits
+     (1.86 s) and the between-shard hand-off (1.07 s); the two overlap.
+     By default there are 3,469 waits.
+  3. **Leaf hash** (O4 hand-off): 2.44 s, 23 % of GPU time.
+  4. **LogUp-GKR kernels** (O5): about 2.3 s in many tiny dispatches.
+  5. **Zerocheck kernels** (O3): 1.44 s.
+  6. **24 GB tier.**
+     - E-W6-5's opt-in knobs give -9.9 % together, at up to 15.32 GiB footprint.
+     - At 16 GiB, `auto` frees 3.3 GiB of GPU-resident and footprint (R1). That might pay for those knobs
+       inside the tier's figures. Unmeasured; O9 / O13.
+  7. **Idle footprint** (new): an idle 2^28 server holds 11.3 GiB after every `Destroy`. Trimming the pool
+     cache or trace buffers on idle would help a worker that shares the Mac. It changes what an idle worker
+     holds and costs a warm-up, so it is an owner decision (E-W6b-6 c).
+  8. Basefold/jagged (O6 hand-offs). 9. Groth16 (R1CS prestart, G2 GLV). 10. Cold start (O8). 11. O13
+     zero-copy trace view and O10's second queue.
+- **E-W6b-6. Owner decisions needed.**
+  - **(a)** Make `SP1_METAL_POOL_ARENA=auto` the default on the 36 GB tier? For: -18.1 % compressed at 2^28,
+    -7.8 % to -9.1 % Groth16 job, and lower GPU-resident and footprint peaks at both settings. Against: the
+    Groth16 group bound at 2^28 rises 19.455 → 19.605 GiB (BASELINES: 19.45). Also note:
+    - Fragmentation can still refuse under tight budgets (tested, documented).
+    - Shrink+wrap STARK per-stage deltas are within noise (about 8 % spread within one arm).
+    - Heap mode (M1-M4 by default) keeps the arena off. An owner-pack run with `SP1_METAL_POOL_ARENA=1` is
+      needed before enabling it there (R1 hand-off, P1-M14).
+  - **(b)** Carried from E-W6-8: (a) the 24 GB opt-in knobs, (b) the O2 and SB1 packs on M1/M2, (c) the
+    Groth16 5 s goal, (d) the 24 GB Metal helper, (f) O2's ungated refactor, (g) overlap on 64 GB+.
+  - **(c)** Idle trim after `Destroy` (lead 7).
+  - **(d)** W7 scope among O3, O5, O8, O9, O10, O13 and R1's lifetime hint.
+- **E-W6b-7. Process notes.**
+  - V8's `metal_worker_bench` never sent `Destroy` before this gate: its spawned drop tasks were not awaited.
+    Use `SP1_V8_IDLE_SECS` for idle figures.
+  - R1's server prints a `metal-pool` line after every proof, even with the arena off (PARITY, W6b list).
+    It carries the residency-commit counter used above.
+  - The sys suite fits in two `t3_status.sh --only` groups: `^sp1-gpu-sys (lib|test:free|test:metal_[a-l])`
+    and `^sp1-gpu-sys test:metal_[m-z]`.
+  - PARITY: R1's five rows came in with its merge. This gate adds a § 2 "Added at the W6b gate" list (7 rows)
+    and annotates the W6 gate's idle-footprint row.
+- **E-W6b-8. Disk.** See the gate report for the free space after the commit. The following can be deleted:
+  - the merged R1 worktree `deps/sp1-wt-R1` (107 MB, target already deleted), plus the 64 older merged
+    `deps/sp1-wt-*` worktrees (E-W6-10);
+  - `target-merge/tmp` (0.95 GB) and `target-merge/x86_64-unknown-linux-gnu` (41 MB);
+  - scratch: `scratch/sp1/W6b/R1` (1.5 GB: bins and review dirs), `scratch/sp1/W6b/merge-R1/{bin,fixtures}`
+    (211 MB), `scratch/sp1/W6b/GATE/{bin,gates,fixtures}` (1.7 GB), and `scratch/sp1/W6` item dirs (3.8 GB in
+    all, except the keepers).
+  - Keep: `target-merge/release` (32 GB), `scratch/sp1/W6/O2/m2pack`, `scratch/sp1/W5/SB1/m2pack`,
+    `scratch/sp1/leads/LEADS.md` and the `GATE.log` indexes.

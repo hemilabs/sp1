@@ -1531,3 +1531,102 @@ GiB figures, which is why they stay off (P4).
 - `make metal-gates` split per setting with `SP1_METALLIB` set: PASS (six settings, loops, prod); `metal_audit`
   267 kernels, `sbar=0`, tg 0, lane 0, i128 0.
 - T3 full run: 695 tests, 569 pass, 0 fail, 22 unported, 104 ignored; `sp1-gpu-sys` 390 pass, 0 fail, 66 ignored.
+
+## Wave 6b gate (2026-11-29, `zkminer/metal` at `dee7bd8b4`): net A/B against the W6b start `6d8d34606`
+
+W6b merged one item, R1 (allocator arena for large blocks, `SP1_METAL_POOL_ARENA`, **default off**, owner
+decision P4). Gate runs on the M5 Max 36 GB, macOS 27.2.1, 2026-11-29 17:43-18:40 local (2026-11-30 00:43-01:40
+UTC). Every timed run was under exclusive `gpu-run --huge` with memguard running, and memguard took no action.
+The 1-minute load at the scored run starts was 2.5-5.4. The floor is the two system daemons of the W6 gate
+(`audiomxd`, `configd`, about 1.1 cores), and no other agent ran during the A/B. The discarded 2^28 warm-up
+started at 10.3, right after this gate's build, and the first sustained run at 13.9 (see W6b.4). Old = a release
+server built from `6d8d34606` in a separate scratch target (`scratch/sp1/W6b/GATE/target`, deleted after the
+runs). New = the merged tree's server (`target-merge`, sha256 `968cdb14a165`, the same binary as merge-R1's
+`server-post`). Both arms use the same client (V8's `metal_worker_bench`). Logs and scripts are in
+`scratch/sp1/W6b/GATE/`, and `GATE.log` is the index.
+
+### W6b.1 Worker scoring benchmark (`stark_secs`, zkop-mix(3202) compressed, 50,007,139 cycles)
+
+Per setting: one old warm-up process (discarded), then old new / new old / old new. That is 3 processes per
+arm with 3 scored proofs each.
+
+| setting | old `6d8d34606` median (range, n) | new `dee7bd8b4` median (range, n) | new vs old | M c/s old → new | GPU-resident peak old / new | `phys_footprint` lifetime max old / new |
+|---|---|---|---|---|---|---|
+| 2^28 (`--no-budget`, `GPU_RUN_SP1_CEILING=0`: 32-48 GB tier, 28.08 GiB) | 14.726 s (14.601-14.783, 9) | **14.713 s** (14.654-14.823, 9) | **-0.09 %** | 3.396 → 3.399 | 15.03-15.91 / 15.06-15.94 GiB | 19.45-20.35 / 19.49-20.36 GiB |
+| 16 GiB budget (24 GB tier, 2^27) | 19.743 s (19.677-19.772, 9) | **19.728 s** (19.678-19.808, 9) | **-0.08 %** | 2.533 → 2.535 | 12.71-12.74 / 12.74 GiB | 14.59-15.11 / 14.61-15.12 GiB |
+
+Per-process medians: 2^28 old 14.735 / 14.726 / 14.689, new 14.709 / 14.713 / 14.722. 16 GiB old 19.715 /
+19.744 / 19.709, new 19.728 / 19.728 / 19.700. The merged default is the W6 allocator (arena off), so the result
+is neutral, as expected. Both arms reproduce the W6 gate's figures (14.696 / 19.706 s).
+
+The 2^28 peaks of **both** arms reach slightly above the W6 gate's 14.98-15.77 / 19.41-20.16 GiB, and the old
+arm runs the W6 gate's code. This is run-to-run variance of the W6 path, also seen by the R1 reviewer, and stays
+inside the O7 row's 2^28 range (20.36-20.44 GiB). The 16 GiB peaks are inside the 24 GB tier's figures
+(12.71-12.76 / 14.58-15.13 GiB at the W6 gate, 14.96-15.25 GiB tier).
+
+The opt-in `SP1_METAL_POOL_ARENA=auto` was not re-timed at this gate. R1's figures, from its note and review, are
+below. They are an owner decision.
+
+| | default (off) | `auto` |
+|---|---|---|
+| `stark_secs` 2^28 | 14.686 s | **12.006 s (-18.1 %)** |
+| `stark_secs` 16 GiB | 19.710 s | 19.655 s (-0.2 %) |
+| GPU-resident peak, 2^28 | 15.06-16.01 GiB | 13.56-13.57 GiB |
+| GPU-resident peak, 16 GiB | 12.71-12.74 GiB | 9.37-9.38 GiB |
+| `phys_footprint` max, 2^28 | 19.52-20.34 GiB | 16.02-16.05 GiB |
+| `phys_footprint` max, 16 GiB | 14.59-15.11 GiB | 11.26-11.74 GiB |
+| Groth16 job, 2^28 | 27.88 s | 25.61 s (-7.8 %); reviewer 25.35 s (-9.1 %) |
+| **Groth16 group bound, 2^28** | 19.47 GiB | **19.605 GiB** |
+
+### W6b.2 Host waits and residency-set commits per proof
+
+| | old `6d8d34606` | new `dee7bd8b4` |
+|---|---|---|
+| host waits, 2^28 (`metal-waits`, 9 scored proofs) | 3,467-3,480 (13.70-13.85 s blocked) | 3,467-3,477 (13.73-13.85 s) |
+| host waits, 16 GiB | 6,759 (16.56-16.63 s) | 6,759 (16.57-16.60 s) |
+| residency-set commits, 2^28, timeline (`SP1_METAL_TIMELINE` Z events, 1 process, proofs 1-3) | 215 / 244 / 236 (2.56 / 2.58 / 2.51 s) | 231 / 232 / 190 (2.59 / 2.60 / 2.45 s) |
+| residency-set commits, 2^28, server counter (`metal-pool` line, new in R1; 9 scored proofs) | n/a (old binary) | **210-256 per proof, 2.55-2.62 s** |
+| residency-set commits, 16 GiB, server counter | n/a | 10 in the first scored proof, then **0** per proof (8 GiB pool cap) |
+| GPU idle, 2^28 (timeline, proofs 1-3) | 3.95-4.06 s (27.0-27.6 %) | 3.87-4.05 s (26.7-27.5 %) |
+
+The residency churn (E-W6-7 #1) is still the largest single cost at 2^28 in the default configuration. R1's
+arena removes it, but only when the owner turns it on.
+
+### W6b.3 Correctness at the gate
+
+- **Deterministic grind.** Setup: `T2P_DET=1`, one fixture copy, and the CPU golden
+  `compress-cpu-det/proof.bin` (sha256 `cddc8cbb...`). The compressed zkop proof is **accepted (bytes equal to the
+  golden) on both `6d8d34606` and `dee7bd8b4`**, so the two trees' proofs are byte-equal. The Metal transcripts
+  are identical (sha256 `69e9fb47...`, the W6 gate's). The core shard (`t2p.sh metal zkop`) is accepted on both.
+  R1's own merge gate also showed `SP1_METAL_POOL_ARENA=auto` accepted and byte-equal.
+- **`sp1-gpu-sys` suite** (`t3_status.sh --only`, two groups): **403 pass, 0 fail, 68 ignored**. The W6 gate
+  had 390 / 0 / 66; R1 adds 13 tests plus 2 ignored measurements.
+- **`make metal-gates`**, split per setting with `SP1_METALLIB` set (metallib sha256 `19725c42...`, unchanged
+  since W6 because R1 touches no kernel): **PASS** for the six settings, loops and prod. `metal_audit`: 267
+  kernels, **`sbar=0`**, tg 0, lane 0, simd32 0, i128 0.
+- Not re-run at this gate, covered at R1's merge: Groth16 fixed-randomness bytes (R1 changes no Groth16 code,
+  and the helper process does not use the arena), the cross-target and `SP1_GPU_BACKEND=none` checks, and full T3.
+
+### W6b.4 Sustained run (16 back-to-back compressed proofs in one server, 2^28) and idle after `Destroy`
+
+Run: one server (new), `SP1_V8_REPEAT=4`, i.e. 4 × [zkop-mix(200) warm-up + 3 scored zkop-mix(3202)]. All 16
+proofs were verified. Afterwards the new opt-in test knob `SP1_V8_IDLE_SECS` awaits after dropping the keys, so
+that their `Destroy` requests reach the server. Without the knob they never ran, and the W6 gate's figure was not
+an idle figure. The footprint was sampled at 10 Hz and the thermal state every 5 s
+(`scratch/sp1/W6b/GATE/o12/`). The headline run is `o12b` (load 2.2 at start and end). The first run, `o12`,
+started at load 13.9 and had two 15.07 / 15.10 s proofs; its other figures match.
+
+| | value (`o12b`) |
+|---|---|
+| `stark_secs`, 12 scored proofs in order | 14.763 14.727 14.618 / 14.649 14.662 14.536 / 14.621 14.628 14.693 / 14.609 14.698 14.774 |
+| drift | first-3 median 14.727 s, last-3 median 14.698 s (-0.2 %); range 14.536-14.774 s (1.6 %): **none** |
+| `phys_footprint` at proof end (scored) | 12.68-13.53 GiB, no trend |
+| `phys_footprint` lifetime max | 19.51 GiB (proof 1), 20.28 (proof 2), 20.37 (proof 11), 20.42 (proof 14); `o12`: 20.22 (proof 2), 20.43 (proof 6), then flat |
+| GPU-resident peak | 15.05 → 15.90 GiB (proof 15); `o12` 15.91 from proof 6 |
+| thermal state | nominal in 41 / 41 samples; `pmset`: no thermal or performance warning |
+| **idle after `Destroy`** | 16 keys destroyed: 13.53 → 11.58 GiB within 0.1 s, **settled at 11.29 GiB** after 1.4 s and flat until exit (`o12`: 11.23 GiB, flat for 18 s). GPU-resident at the last proof's end was 10.43 GiB. |
+
+The lifetime max creeps up by at most 0.14 GiB between proof 2 and proof 14, which is inside the W6 gate's and
+O7's 2^28 range (20.36-20.44 GiB). An idle worker server holds **11.2-11.3 GiB** after every key is destroyed.
+The holders (pool cache up to the tier's 4 GiB cap, pinned trace buffers and the per-process caches) are not
+broken down here. This is a lead for small Macs: E-W6b-5 in PLAN.

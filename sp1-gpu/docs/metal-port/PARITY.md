@@ -784,7 +784,19 @@ now.
 | `fri_window_split_reduce` bound comment | n/a | says "at most 2^31 products"; `monty_reduce` needs n ≤ MOD; actual n is tiny | O6 follow-up (comment) | O6 review |
 | `logup_gkr_round.metal:28` comment | n/a | still says device rounds are 0 unless the env var is 1 (kept for metallib byte-identity during O2) | O2 hand-off (next kernel-touching item) | O2 review |
 | `prep_cache_budget()` doc comment | n/a | lists only the CUDA/HIP defaults, not the Metal commit-only 64 MiB arm | O11 follow-up (comment) | O11 review |
-| Idle footprint after `Destroy` (O12) | n/a | not measured settled: V8's test ends the server 0.5 s after dropping its keys (12.46 → 11.65 GiB in the last 0.45 s) | O12 follow-up (a pause after `Destroy`) | W6 gate |
+| Idle footprint after `Destroy` (O12) | n/a | not measured settled: V8's test ends the server 0.5 s after dropping its keys (12.46 → 11.65 GiB in the last 0.45 s) | O12 follow-up (a pause after `Destroy`) | W6 gate ; **W6b gate: measured, see the W6b list below** |
+
+### Added at the W6b gate (2026-11-29), from the R1 merge review and the gate runs
+
+| Feature | CUDA | Metal (merged tree) | Parity item | Found in |
+|---|---|---|---|---|
+| Idle footprint after `Destroy` (2^28 tier) | n/a | **11.23-11.29 GiB** settled 1.4 s after the 16 keys' `Destroy` (GPU-resident 10.43 GiB at the last proof's end): the server keeps its pool cache, pinned trace buffers and caches while idle; `metal_trim_pool` trims only arena chunks | lead E-W6b-5 (idle trim; owner decision: it changes what an idle worker holds) | W6b gate |
+| V8 benchmark's key drops | n/a | without `SP1_V8_IDLE_SECS` the `SessionKey` drops' spawned `Destroy` tasks never run (the test's current-thread runtime is not awaited) and the server exits holding its keys; the new opt-in knob awaits after the drop | none (test harness; default unchanged) | W6b gate |
+| `metal-pool` line after every proof | n/a | the server prints `metal-pool: proof ...; arena off; ...` and calls `metal_trim_pool` (a no-op with the arena off) after every proof even with `SP1_METAL_POOL_ARENA` unset: one extra stderr line against W6 | R1 follow-up (minor; a strict stderr parser sees it) | R1 review |
+| `SP1_METAL_POOL_ARENA` unrecognised values | n/a | any value other than `auto`, `1`, `on` or `true` (e.g. `AUTO`, `yes`, empty) is off with no warning: a typo when opting in leaves the arena off silently | R1 follow-up (warn on unknown values) | R1 review |
+| Arena between proofs (`auto`) | n/a | chunks that still hold long-lived blocks (setup keys, shrink/wrap outputs) are never released: after a proof 12 chunks, 7.3-7.7 GiB, stay mapped (trimmed 0-4 GiB); also the source of the Groth16 group bound rise (19.46 → 19.6 GiB) | R1 hand-off (a lifetime hint keeping long-lived blocks out of transient chunks) | R1 review |
+| R1 note §3 / §7.1 | n/a | still describe round 1 (free arena space counted free in `cuda_mem_get_info`; arena on by default); §10 supersedes them | R1 follow-up (doc) | R1 review |
+| clippy of `sp1-sdk --test metal_worker_bench` | n/a | blocked by a pre-existing deny-by-default `uninit_vec` in `sp1-gpu-plonk/src/prover.rs:3102` (upstream code, not in the Metal port); the test builds without warnings | none here (upstream; PAR11 owns the PLONK crate) | W6b gate |
 
 ## 3. Getter status (generated)
 

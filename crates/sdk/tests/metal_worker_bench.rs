@@ -258,10 +258,22 @@ fn metal_worker_zkop_mix_benchmark() {
         eprintln!("Z0: Groth16 zkop-mix({input}) {groth16_secs:.3} s (client), verified");
     }
     // `drop_on_runtime`: the key and client drops spawn on tokio (the server's Destroy, and the
-    // end of the server), which panics outside a runtime.
-    let rt = tokio::runtime::Builder::new_current_thread().build().expect("a tokio runtime");
+    // end of the server), which panics outside a runtime. Without `SP1_V8_IDLE_SECS` the spawned
+    // Destroy tasks never run (nothing awaits) and the server ends with its keys. W6b gate:
+    // `SP1_V8_IDLE_SECS=<s>` awaits that long after dropping the keys, so their Destroy requests
+    // reach the server, and the server's idle footprint after Destroy can be sampled.
+    let idle_secs: Option<f64> =
+        std::env::var("SP1_V8_IDLE_SECS").ok().map(|v| v.parse().expect("SP1_V8_IDLE_SECS"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a tokio runtime");
     rt.block_on(async move {
         drop(keys);
+        if let Some(secs) = idle_secs {
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+            eprintln!("V8: idle {secs:.1} s after dropping the keys (Destroy sent)");
+        }
         drop(prover);
     });
     std::thread::sleep(Duration::from_millis(500));
