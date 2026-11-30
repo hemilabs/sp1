@@ -304,7 +304,12 @@ fn child_big_command_buffer() {
     let timed = rows.iter().find(|r| r.0 == "h1c_add").map_or(0, |r| r.2);
     let (dropped, _) = timeline::kernel_dropped();
     assert_eq!(timed + dropped, u64::from(MANY), "timed {timed} dropped {dropped}");
-    assert!(dropped > 0, "the command buffer was split: nothing to check");
+    // With eager commit (WH1, the M5 Max default) the launches are split over command buffers
+    // as the GPU goes idle, so one may never pass the sample buffer; every dispatch is still
+    // either timed or counted (above).
+    if !sp1_gpu_sys::metal::stream::eager_commit() {
+        assert!(dropped > 0, "the command buffer was split: nothing to check");
+    }
     timeline::flush();
     let kp = std::env::var(timeline::KERNEL_PROFILE_ENV).unwrap();
     let report = std::fs::read_to_string(format!("{kp}.1")).unwrap();
@@ -317,16 +322,19 @@ fn dispatches_past_the_sample_buffer_are_counted() {
     let dir = std::env::temp_dir().join(format!("o1-big-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let kp = dir.join("kernels.txt");
-    let (ok, out) = run_child(
-        "child_big_command_buffer",
-        &[
-            (timeline::KERNEL_PROFILE_ENV, kp.to_str().unwrap()),
-            ("SP1_METAL_DISPATCHES_PER_CB", "4096"),
-            // WH1: one command buffer for all of them (eager commit would commit the first alone).
-            ("SP1_METAL_EAGER_COMMIT", "0"),
-        ],
-    );
-    assert!(ok && out.contains("o1-big:"), "{out}");
+    // WH1: `0` puts all of them in one command buffer (eager commit would commit the first
+    // alone); `1` (the M5 Max default) checks the count over the command buffers it makes.
+    for eager in ["0", "1"] {
+        let (ok, out) = run_child(
+            "child_big_command_buffer",
+            &[
+                (timeline::KERNEL_PROFILE_ENV, kp.to_str().unwrap()),
+                ("SP1_METAL_DISPATCHES_PER_CB", "4096"),
+                ("SP1_METAL_EAGER_COMMIT", eager),
+            ],
+        );
+        assert!(ok && out.contains("o1-big:"), "eager {eager}:\n{out}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

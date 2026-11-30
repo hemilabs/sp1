@@ -628,10 +628,19 @@ fn fault_launch(
 /// not (positive and negative control).
 #[test]
 fn fault_word_fails_the_request() {
-    // WH1: with eager commit the first launch after the sync would commit on its own, and the
-    // fault's launch index is counted per command buffer; this test pins the batched form.
-    let (okay, out) = run_child("child_fault_word", &[("SP1_METAL_EAGER_COMMIT", "0")]);
-    assert!(okay, "child failed:\n{out}");
+    // WH1: once with the batched commit (one command buffer: the exact launch index) and once
+    // with eager commit (the default on the M5 Max), where the fault's launch index counts from
+    // its own command buffer, which an eager commit may have started after the sync.
+    for eager in ["0", "1"] {
+        let (okay, out) = run_child("child_fault_word", &[("SP1_METAL_EAGER_COMMIT", eager)]);
+        assert!(okay, "eager {eager}, child failed:\n{out}");
+    }
+}
+
+/// WH1: the `launch N` index of a fault message.
+fn fault_launch_index(message: &str) -> u32 {
+    let rest = message.split("(launch ").nth(1).unwrap_or_else(|| panic!("no index: {message}"));
+    rest.split(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("no index: {message}"))
 }
 
 #[test]
@@ -654,10 +663,15 @@ fn child_fault_word() {
         must(fault_launch(&k, &a, n, if i == 6 { 5 } else { n }, &s));
     }
     let e = message_of(unsafe { cuda_stream_synchronize(h) }).unwrap();
-    assert!(
-        e.contains("h1c_fault") && e.contains("launch 6") && e.contains("index clamped"),
-        "{e}"
-    );
+    assert!(e.contains("h1c_fault") && e.contains("index clamped"), "{e}");
+    // The 7th launch since the sync: index 6 in one batched command buffer; with eager commit
+    // (WH1) it counts from its own command buffer, which began at one of the 7 launches.
+    let index = fault_launch_index(&e);
+    if sp1_gpu_sys::metal::stream::eager_commit() {
+        assert!(index <= 6, "{e}");
+    } else {
+        assert_eq!(index, 6, "{e}");
+    }
     // Sticky: other calls fail too.
     assert!(device_error().is_some());
     clear_device_error();
@@ -744,12 +758,16 @@ fn child_debug_mode() {
 /// `SP1_METAL_DISPATCHES_PER_CB` sets the dispatch cap.
 #[test]
 fn dispatch_cap_from_the_environment() {
-    // WH1: eager commit off, so that only the cap commits (it is tested on its own below).
-    let (okay, out) = run_child(
-        "child_dispatch_cap",
-        &[("SP1_METAL_DISPATCHES_PER_CB", "4"), ("SP1_METAL_EAGER_COMMIT", "0")],
-    );
-    assert!(okay, "child failed:\n{out}");
+    // WH1: eager commit off, so that only the cap commits (the exact counts), and on (the M5
+    // Max default), where a command buffer may also be committed early but never holds more than
+    // the cap.
+    for eager in ["0", "1"] {
+        let (okay, out) = run_child(
+            "child_dispatch_cap",
+            &[("SP1_METAL_DISPATCHES_PER_CB", "4"), ("SP1_METAL_EAGER_COMMIT", eager)],
+        );
+        assert!(okay, "eager {eager}, child failed:\n{out}");
+    }
 }
 
 /// WH1: `SP1_METAL_EAGER_COMMIT=1` commits a launch's command buffer at once when the stream has
@@ -829,6 +847,9 @@ fn eager_commit_selection() {
 fn child_dispatch_cap() {
     assert!(is_child());
     assert_eq!(dispatches_per_command_buffer(), 4);
+    if sp1_gpu_sys::metal::stream::eager_commit() {
+        return child_dispatch_cap_eager();
+    }
     let s = new_stream();
     let a = DeviceMem::new(256 * 4);
     a.write_u32(&[0; 256]);
@@ -848,6 +869,28 @@ fn child_dispatch_cap() {
     // 10 dispatches with a cap of 4: committed after 4 and 8, two left open.
     assert_eq!(s.pending_value(), 3);
     assert_eq!(profile::snapshot().full_flushes, 2);
+    must(s.synchronize());
+    assert!(a.read_u32(256).iter().all(|&x| x == 10));
+}
+
+/// WH1: the dispatch cap with eager commit on. Which launches commit early depends on when the
+/// GPU finishes, so the checks are the invariants: every launch runs once, in order; the open
+/// command buffer is committed by the cap or by an idle stream, never left behind (all complete
+/// with no sync once the last launch fills or finds the stream idle); and no command buffer holds
+/// more than the cap (at least ceil(launches / cap) of them).
+fn child_dispatch_cap_eager() {
+    let s = new_stream();
+    let a = DeviceMem::new(256 * 4);
+    a.write_u32(&[0; 256]);
+    let before = profile::snapshot();
+    for _ in 0..10 {
+        must(add(a.addr(), 256, 1, &s));
+    }
+    let d = profile::snapshot().since(&before);
+    assert_eq!(d.launches, 10, "{d:?}");
+    assert!(d.eager_flushes >= 1, "the first launch on an idle stream was not committed: {d:?}");
+    assert!(s.pending_value() >= 3, "a command buffer above the cap: {}", s.pending_value());
+    assert!(d.full_flushes + d.eager_flushes <= s.pending_value(), "{d:?}");
     must(s.synchronize());
     assert!(a.read_u32(256).iter().all(|&x| x == 10));
 }
