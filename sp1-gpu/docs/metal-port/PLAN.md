@@ -2145,3 +2145,6 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
   - `residency::VERIFIED_CHIPS` stays `["Apple M5"]` (by inference). Residency sets are an OS API, not a
     GPU-hardware behaviour. Heap mode is untimed at full proof scale, and it would turn off the arena (E-W6b-9)
     on those Macs.
+- **E-W6b-13. Owner decision (2026-11-30): Groth16 at 5.25 s is accepted; the "under 5 s" goal is closed.**
+  This closes E-W6-8 (c) and G16 owner decisions 1 and 3. The opt-in R1CS prestart (about -1.0 s, +4.4 GiB
+  during shrink+wrap) will not be built.
