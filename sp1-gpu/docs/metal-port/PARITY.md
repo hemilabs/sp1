@@ -657,6 +657,14 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 | Fragmentation (arena on) | the caching allocator evicts cached blocks for any request | a request that fits by live bytes is refused (`OverBudget`) when the free space is in chunks that still hold blocks (test `fragmented_chunks_refuse_cleanly_under_a_tight_budget`); production budgets (≥ 14 GiB) never came near it | none |
 | Metal shader validation of ≥ 64 MiB blocks (arena on) | n/a (compute-sanitizer per allocation) | `MTL_SHADER_VALIDATION` bounds-checks the whole chunk, so an out-of-bounds access into a neighbouring block of the same chunk is caught only by `SP1_METAL_DEBUG`'s region check (pointer arguments); G-VAL with the arena on is weaker for these blocks | none (G-VAL coverage note) |
 
+### WH1 (`notes/WH1.md`, W7; readback waits and shard hand-off)
+
+| Feature | CUDA / HIP / SYCL | Metal (WH1) | Parity item |
+|---|---|---|---|
+| When a launch is submitted | CUDA/HIP: at launch (the driver's queue); SYCL: at submit | batched: with its command buffer at the next sync/readback or the 2,048-dispatch cap; `SP1_METAL_EAGER_COMMIT` (`auto` = on for "Apple M5 Max" only, `1`/`0` override): a launch on a stream with no committed work running commits at once (closer to CUDA); same dispatches and order. Measured -0.6 % at 2^28 and at 16 GiB | owner A/B on other chips to extend the default |
+| Kernel fault message "launch N" | n/a | N counts from the launch's command buffer; with eager commit a new command buffer starts after an idle stream, so N can be smaller than the caller's count | none (diagnostic text) |
+| `SP1_METAL_PROFILE` report | n/a | gains `eager_flushes=` at the end of each line | none |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
