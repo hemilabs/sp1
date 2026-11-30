@@ -26,6 +26,12 @@
 // - Its products are one 64-bit multiply split into words (PLAN 4.3: measured faster for this
 //   kernel, O4: 0.712 -> 0.833 G perms/s with the two changes above). The quad version and kb31.h
 //   use the 32-bit `mul` + `mulhi`.
+// - LH1 (Wave 7) removes ALU work, which bounds this kernel (the multiplies run beside it), without
+//   changing any field element: REDC(2^k s_i) takes m = s_i (MU 2^k) directly and adds the shared
+//   REDC(S) + p once per round; the S-box's last reduction is min(r, r + p); the partial rounds'
+//   S-box outputs stay lazy in (0, 2p) (int_layer takes them); the external layer that feeds the
+//   partial rounds leaves words 1..15 in [0, 2p); and the state leaves the partial rounds with one
+//   subtraction, in [0, p + 2^15 + 16), which ext_round's input bound covers.
 // - The quad version reads the external round constants from a table the caller provides
 //   (threadgroup memory in the Merkle kernels, as CUDA's KBQUAD_SETUP does).
 //
@@ -120,11 +126,15 @@ SP1_FN uint redc_lazy(uint lo, uint hi) {
 // x^3 for x < p + 2^16, reduced to [0, p): x^2 lazily in (0, p + x^2 / 2^32] (below 1.5 p), then
 // the reduced product x^2 * x (its high word is below 0.75 p < p, kb31_t::redc's precondition).
 // The products are 64-bit multiplies (see the header comment).
+// With LAZY_OUT the result is left in (0, 2p): r + p for the signed quotient r in (-p, p).
+// Otherwise min(r, r + p) (r wraps when negative, and then r + p is the smaller word).
+template <bool LAZY_OUT = false>
 SP1_FN uint cube_lz(uint x) {
     const ulong x2w = ulong(x) * ulong(x);
     const uint x2 = redc_lazy(uint(x2w), uint(x2w >> 32));
     const ulong x3w = ulong(x2) * ulong(x);
-    return kb31_t::redc(uint(x3w), uint(x3w >> 32));
+    const uint r = uint(x3w >> 32) - metal::mulhi(uint(x3w) * kb31_t::MONTY_MU, P);
+    return LAZY_OUT ? r + P : metal::min(r, r + P);
 }
 
 // Plonky3's 4x4 MDS block (`mdsLightPermutation4x4`): [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]].
@@ -145,7 +155,9 @@ SP1_FN void mds4(thread uint& s0, thread uint& s1, thread uint& s2, thread uint&
 // ---- One thread per state ----
 
 // The external linear layer: the 4x4 block on each quarter, then each element plus the sum of the
-// elements at its position in every quarter.
+// elements at its position in every quarter. In: [0, p). Out: [0, p), or with LAZY (only before
+// the partial rounds, whose int_layer takes any word for s_1..s_15) s_1..s_15 in [0, 2p).
+template <bool LAZY = false>
 SP1_FN void ext_layer(thread uint (&s)[WIDTH]) {
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
@@ -161,14 +173,14 @@ SP1_FN void ext_layer(thread uint (&s)[WIDTH]) {
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
-        s[i] = add(s[i], sums[i & 3]);
+        s[i] = (LAZY && i != 0) ? s[i] + sums[i & 3] : add(s[i], sums[i & 3]);
     }
 }
 
 // The internal linear layer (DiffusionMatrixKoalaBear): s_i' = 2^-32 (d_i s_i + sum s) with
 // d = (-2, 1, 2, 4, ..., 2^13, 2^15), on the Montgomery words, as REDC(S) + REDC(d'_i s_i) (see the
 // header comment).
-// In: s_0 in [0, p) (the S-box output), s_1..s_15 in [0, 2^32). Out: s_0 in [0, p + 32),
+// In: s_0 in (0, 2p) (the lazy S-box output), s_1..s_15 in [0, 2^32). Out: s_0 in [0, p + 32),
 // s_1..s_15 in [0, 2p + 2^15 + 16) (below 2^32), the same field elements as the reduced layer's.
 SP1_FN void int_layer(thread uint (&s)[WIDTH]) {
     ulong sum = 0;
@@ -179,26 +191,32 @@ SP1_FN void int_layer(thread uint (&s)[WIDTH]) {
     }
     // S < 16 2^32, so its high word is below 16 and a = REDC(S) + p lies in (0, p + 16).
     const uint a = redc_lazy(uint(sum), uint(sum >> 32));
-    // -2 s_0 as 2 (2p - s_0) (in (0, 4p], a 33-bit value); s_0' < 2p + 18, reduced once.
+    // a + redc_lazy(lo, hi) = (a + p) + hi - mulhi(lo MU, p): a + p once per round.
+    const uint ap = a + P;
+    // -2 s_0 as 2 (2p - s_0) (d0 in (0, 2p), so 2 d0 is a 33-bit value with words (d0 << 1,
+    // d0 >> 31), and (d0 << 1) MU = d0 (MU << 1) mod 2^32); s_0' < 2p + 17, reduced once.
     const uint d0 = 2 * P - s[0];
-    s[0] = fsub(a + redc_lazy(d0 << 1, d0 >> 31));
-    s[1] = a + redc_lazy(s[1], 0u);
+    s[0] = fsub(ap + (d0 >> 31) - metal::mulhi(d0 * (kb31_t::MONTY_MU << 1), P));
+    s[1] = ap - metal::mulhi(s[1] * kb31_t::MONTY_MU, P);
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 2; i < WIDTH; i++) {
-        // k = i - 1, and 15 for the last word; s_i 2^k < 2^47 has the words below.
+        // k = i - 1, and 15 for the last word; s_i 2^k < 2^47 has the words (s_i << k,
+        // s_i >> (32 - k)), and (s_i << k) MU = s_i (MU << k) mod 2^32 (a compile-time constant).
         const uint k = i == WIDTH - 1 ? 15u : i - 1;
-        s[i] = a + redc_lazy(s[i] << k, s[i] >> (32 - k));
+        s[i] = ap + (s[i] >> (32 - k)) - metal::mulhi(s[i] * (kb31_t::MONTY_MU << k), P);
     }
 }
 
+// In: s_i < p + 2^15 + 16 (so s_i + c < 2^32 and the S-box input is below p + 2^15 + 16).
+template <bool LAZY = false>
 SP1_FN void ext_round(thread uint (&s)[WIDTH], uint r) {
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
         s[i] = cube_lz(add(s[i], EXT_RC[r * WIDTH + i]));
     }
-    ext_layer(s);
+    ext_layer<LAZY>(s);
 }
 
 // The permutation, in place. In and out: 16 words in [0, p).
@@ -206,22 +224,24 @@ SP1_FN void permute(thread uint (&s)[WIDTH]) {
     ext_layer(s);
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
-    for (uint r = 0; r < ROUNDS_F / 2; r++) {
+    for (uint r = 0; r < ROUNDS_F / 2 - 1; r++) {
         ext_round(s, r);
     }
+    // s_0 in [0, p), s_1..s_15 in [0, 2p): int_layer's input.
+    ext_round<true>(s, ROUNDS_F / 2 - 1);
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = 0; r < ROUNDS_P; r++) {
         // s_0 < p + 32 (reduced on entry, then int_layer's bound): s_0 + c < 2p + 32 and the
-        // S-box input below p + 32.
-        s[0] = cube_lz(add(s[0], INT_RC[r]));
+        // S-box input below p + 32; its output stays lazy in (0, 2p).
+        s[0] = cube_lz<true>(add(s[0], INT_RC[r]));
         int_layer(s);
     }
-    // [0, 2p + 2^15 + 16) -> [0, p).
+    // s_0 < p + 32 -> [0, p); s_1..s_15 < 2p + 2^15 + 16 -> [0, p + 2^15 + 16) (ext_round's input).
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
-        s[i] = fsub(fsub(s[i]));
+        s[i] = fsub(s[i]);
     }
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
@@ -233,15 +253,19 @@ SP1_FN void permute(thread uint (&s)[WIDTH]) {
 // The leaf digest of row `row` of a column-major `widths x height` matrix: Plonky3's
 // PaddingFreeSponge<16, 8, 8> (overwrite mode, rate 8; a short last block overwrites only its own
 // elements), as CUDA's leafHashKbFast. Returns the state; the digest is its first 8 words.
-SP1_FN void hash_row(thread uint (&s)[WIDTH], const device uint* input, ulong row, ulong widths,
-                     ulong height) {
+// `Idx` is the type of the row and element offsets: `ulong`, or `uint` when the caller knows that
+// (widths + RATE) * height fits in 32 bits (LH1: the 64-bit offset arithmetic costs the leaf
+// kernel about 3 % in this ALU-bound loop).
+template <typename Idx>
+SP1_FN void hash_row(thread uint (&s)[WIDTH], const device uint* input, Idx row, Idx widths,
+                     Idx height) {
 #pragma unroll
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint i = 0; i < WIDTH; i++) {
         s[i] = 0;
     }
     const device uint* col = input + row;
-    ulong j = 0;
+    Idx j = 0;
     // @sp1-loop: stores precede the inlined permute; tiers A/S/P = 0 at every setting
     for (; j + RATE <= widths; j += RATE) {
 #pragma unroll
@@ -251,12 +275,12 @@ SP1_FN void hash_row(thread uint (&s)[WIDTH], const device uint* input, ulong ro
         }
         permute(s);
     }
-    const ulong rem = widths - j;
+    const Idx rem = widths - j;
     if (rem != 0) {
 #pragma unroll
         // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
         for (uint k = 0; k < RATE; k++) {
-            if (ulong(k) < rem) {
+            if (Idx(k) < rem) {
                 s[k] = col[(j + k) * height];
             }
         }

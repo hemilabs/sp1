@@ -128,7 +128,9 @@ struct LeafHashParams {
     ulong tree_height;
 };
 
-// One thread per row: digests[row + 2^tree_height - 1] = sponge(row).
+// One thread per row: digests[row + 2^tree_height - 1] = sponge(row). When every element offset
+// ((widths + 8) 2^tree_height) and the grid stride fit in 32 bits (every commit of a proof), the
+// rows and offsets are 32-bit (LH1: the same words, about 3 % faster); otherwise 64-bit.
 // @sp1-kernel leaf_hash_merkle_tree_koala_bear_16_kernel args=bytes:32:8,ptr,ptr,u64,u64
 SP1_LAUNCH_BOUNDS(256)
 kernel void leaf_hash_merkle_tree_koala_bear_16_kernel(
@@ -139,10 +141,24 @@ kernel void leaf_hash_merkle_tree_koala_bear_16_kernel(
     uint3 gridDim [[threadgroups_per_grid]]) {
     const ulong height = 1ul << p.tree_height;
     const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // Uniform: (widths + 8) height <= 2^32 - 1 bounds every offset (j + k) height below, and with
+    // height <= 2^31 and stride < 2^31 the 32-bit row index idx + stride cannot wrap.
+    if (p.tree_height < 32 && p.widths + p2kb::RATE <= (0xffffffffull >> p.tree_height) &&
+        stride < (1ul << 31)) {
+        const uint h32 = uint(height);
+        const uint stride32 = uint(stride);
+        // @sp1-loop: fresh private state per iteration (inlined hash), stored to device
+        for (uint idx = blockIdx.x * blockDim.x + threadIdx.x; idx < h32; idx += stride32) {
+            uint s[p2kb::WIDTH];
+            p2kb::hash_row<uint>(s, p.input, idx, uint(p.widths), h32);
+            store_digest(p.digests + (ulong(idx) + height - 1) * p2kb::DIGEST_WIDTH, &s[0]);
+        }
+        return;
+    }
     // @sp1-loop: fresh private state per iteration (inlined hash), stored to device
     for (ulong idx = ulong(blockIdx.x) * blockDim.x + threadIdx.x; idx < height; idx += stride) {
         uint s[p2kb::WIDTH];
-        p2kb::hash_row(s, p.input, idx, p.widths, height);
+        p2kb::hash_row<ulong>(s, p.input, idx, p.widths, height);
         store_digest(p.digests + (idx + height - 1) * p2kb::DIGEST_WIDTH, &s[0]);
     }
 }
@@ -294,7 +310,7 @@ kernel void recompute_bottom_paths_merkle_tree_koala_bear_16_kernel(
         // @sp1-loop: fresh private state per iteration (inlined permute), stored to threadgroup
         for (ulong t = threadIdx.x; t < subtree; t += blockDim.x) {
             uint s[p2kb::WIDTH];
-            p2kb::hash_row(s, p.input, row + t, p.widths, height);
+            p2kb::hash_row<ulong>(s, p.input, row + t, p.widths, height);
 #pragma unroll
             // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
             for (uint i = 0; i < p2kb::DIGEST_WIDTH; i++) {
