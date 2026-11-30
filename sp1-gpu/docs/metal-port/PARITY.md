@@ -647,6 +647,16 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 |---|---|---|---|
 | `SP1_METAL_PREP_CACHE_COMMIT_ONLY` | none (entries always keep the traces) | Metal-only: entries keep the commitment (vk + tree) only; budget 64 MiB where the full cache is off; **default off** (owner decision, P4; W6 gate: -3.45 % at 16 GiB, peaks unchanged); `SP1_GPU_PREP_CACHE_CODEWORD=1` is ignored in this mode; runtime `BACKEND == "metal"` arm (H3 pattern), `PrepEntry::traces` is an `Option` on every backend (always `Some` off Metal) | none (Metal-only memory option) |
 
+### R1 (`notes/R1.md`, W6b; allocator arena for the residency-set churn)
+
+| Feature | CUDA / HIP / SYCL | Metal (R1) | Parity item |
+|---|---|---|---|
+| `SP1_METAL_POOL_ARENA` (device blocks of 64 MiB and up) | one stream-ordered pool allocation each (CUDA mem pool; HIP/SYCL caching allocator, a block per size class) | **default off** (owner decision, P4: it raises the Groth16 group bound at 2^28, 19.46 → 19.6 GiB median); `auto`: carved best fit out of 512 MiB shared "chunks" (or a chunk of the block's own size) in the prover's process (`register_metal_pool_cache`; not in the Groth16 helper, not in heap mode), freed ranges merged, taken in the order of every stream that freed them; `1` on everywhere; `SP1_METAL_ARENA_CHUNK_BYTES`. Measured with `auto`: zkop-mix compressed -18.1 % at 2^28, -0.2 % at 16 GiB, GPU-resident and `phys_footprint` peaks lower at both | none (Metal-only memory option) |
+| Freed large-block memory within a proof (arena on) | bounded by the pool's release threshold / cache cap | free arena ranges stay in their chunks: not bounded by the tier's `pool_cache_bytes` during a proof (only by the budget); after each proof `trim_pool` releases empty chunks down to the cap, so between proofs it is bounded as before | none (owner decision with the knob) |
+| `cuda_mem_get_info` free bytes (arena on) | free = pool's releasable + unused | empty chunks count as free (as cached blocks); free ranges of chunks that still hold a block count as **used** (they cannot be released), so the Groth16 helper's budget (B5) stays within the one budget | none |
+| Fragmentation (arena on) | the caching allocator evicts cached blocks for any request | a request that fits by live bytes is refused (`OverBudget`) when the free space is in chunks that still hold blocks (test `fragmented_chunks_refuse_cleanly_under_a_tight_budget`); production budgets (≥ 14 GiB) never came near it | none |
+| Metal shader validation of ≥ 64 MiB blocks (arena on) | n/a (compute-sanitizer per allocation) | `MTL_SHADER_VALIDATION` bounds-checks the whole chunk, so an out-of-bounds access into a neighbouring block of the same chunk is caught only by `SP1_METAL_DEBUG`'s region check (pointer arguments); G-VAL with the arena on is weaker for these blocks | none (G-VAL coverage note) |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.

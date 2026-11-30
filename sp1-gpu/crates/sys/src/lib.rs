@@ -401,6 +401,69 @@ pub fn metal_pool_cache_cap() -> Option<u64> {
     None
 }
 
+/// R1: with `SP1_METAL_POOL_ARENA=auto`, turns the Metal allocator's arena on (or off) for this
+/// process (`metal::alloc::set_arena_auto`; the arena is off by default, an owner decision);
+/// nothing on macOS builds of the other backends. The shard prover's worker builder calls it
+/// with `true`.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_set_pool_arena_auto(on: bool) {
+    metal::alloc::set_arena_auto(on);
+}
+
+/// See the Metal build's function: nothing to set here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_set_pool_arena_auto(on: bool) {
+    let _ = on;
+}
+
+/// R1: releases the Metal allocator's empty arena chunks (`metal::alloc::trim_pool`) and returns
+/// one line of the allocator's and the residency set's counters since process start (fresh and
+/// reused blocks, arena chunks, over-cap releases, residency commits and their time), or `None` on
+/// macOS builds of the other backends. The server calls it after each proof.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_trim_pool() -> Option<String> {
+    let trimmed = metal::alloc::trim_pool();
+    let m = metal::alloc::stats();
+    let c = m.counters;
+    let r = metal::residency::stats();
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    Some(format!(
+        "arena {}; trimmed {:.2} GiB; now {} chunks {:.2} GiB ({:.2} GiB in use, {:.2} GiB in \
+         empty chunks), GPU-resident {:.2} GiB; since start: \
+         fresh {} ({:.2} GiB), reused {} ({:.2} GiB), arena blocks {} ({:.2} GiB), chunks \
+         created {} ({:.2} GiB) released {} ({:.2} GiB), over-cap releases {} ({:.2} GiB, \
+         {:.3} s), residency commits {} ({:.3} s)",
+        if metal::alloc::arena_enabled() { "on" } else { "off" },
+        gib(trimmed),
+        m.arena_chunks,
+        gib(m.arena_bytes),
+        gib(m.arena_live_bytes),
+        gib(m.arena_releasable_bytes),
+        gib(m.resident_bytes),
+        c.fresh_allocs,
+        gib(c.fresh_bytes),
+        c.reused_allocs,
+        gib(c.reused_bytes),
+        c.arena_allocs,
+        gib(c.arena_alloc_bytes),
+        c.arena_chunks_created,
+        gib(c.arena_chunk_bytes),
+        c.arena_chunks_released,
+        gib(c.arena_released_bytes),
+        c.over_cap_releases,
+        gib(c.over_cap_bytes),
+        c.over_cap_wait_ns as f64 / 1e9,
+        r.commits,
+        r.commit_ns as f64 / 1e9,
+    ))
+}
+
+/// See the Metal build's function: nothing to trim here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_trim_pool() -> Option<String> {
+    None
+}
+
 /// The `SP1_METAL_PROFILE` per-stage report (cumulative since process start) when
 /// `SP1_METAL_PROFILE=1`, else `None`; `None` on macOS builds of the other backends. The server
 /// prints it after each proof (V8), since a server stopped by its client never runs the atexit
