@@ -34,7 +34,7 @@ pub(crate) const KEYLESS_GRACE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(250);
 
 /// How long the trimmer waits before it reads `phys_footprint` again for its log line.
-const FOOTPRINT_SETTLE: Duration = Duration::from_millis(250);
+const FOOTPRINT_SETTLE: Duration = Duration::from_secs(1);
 
 /// The idle time [`IDLE_TRIM_ENV`] asks for: [`DEFAULT_IDLE_TRIM`] when unset or empty, `None`
 /// (no trim) for `0`, `off` or a value that is not a number of seconds.
@@ -158,7 +158,7 @@ impl IdleTrim {
             drop(trimming);
             let Ok(Some(t)) = trimmed else { continue };
             // The pages of released buffers leave `phys_footprint` a little later (measured: not
-            // at once, within 0.2 s).
+            // at once; within 0.5 s at 2^28 and at 16 GiB, notes/IT1.md).
             tokio::time::sleep(FOOTPRINT_SETTLE).await;
             let (footprint_after, _) = crate::server::phys_footprint();
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
