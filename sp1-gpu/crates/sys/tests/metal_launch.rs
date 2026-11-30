@@ -628,9 +628,9 @@ fn fault_launch(
 /// not (positive and negative control).
 #[test]
 fn fault_word_fails_the_request() {
-    // WH1: once with the batched commit (one command buffer: the exact launch index) and once
-    // with eager commit (the default on the M5 Max), where the fault's launch index counts from
-    // its own command buffer, which an eager commit may have started after the sync.
+    // WH1: once with the batched commit (one command buffer) and once with eager commit (the
+    // default on the M5 Max), where the launch index counts across the eagerly committed command
+    // buffers since the sync, so it is the same.
     for eager in ["0", "1"] {
         let (okay, out) = run_child("child_fault_word", &[("SP1_METAL_EAGER_COMMIT", eager)]);
         assert!(okay, "eager {eager}, child failed:\n{out}");
@@ -664,14 +664,16 @@ fn child_fault_word() {
     }
     let e = message_of(unsafe { cuda_stream_synchronize(h) }).unwrap();
     assert!(e.contains("h1c_fault") && e.contains("index clamped"), "{e}");
-    // The 7th launch since the sync: index 6 in one batched command buffer; with eager commit
-    // (WH1) it counts from its own command buffer, which began at one of the 7 launches.
-    let index = fault_launch_index(&e);
-    if sp1_gpu_sys::metal::stream::eager_commit() {
-        assert!(index <= 6, "{e}");
-    } else {
-        assert_eq!(index, 6, "{e}");
-    }
+    // The 7th launch since the sync: index 6, in one batched command buffer or (WH1, eager
+    // commit) counted across the eagerly committed ones since the sync; the first launch after
+    // the sync finds the stream idle, so with eager commit the fault's command buffer is a later
+    // one and the message says so.
+    assert_eq!(fault_launch_index(&e), 6, "{e}");
+    assert_eq!(
+        e.contains("since the stream's last batched commit"),
+        sp1_gpu_sys::metal::stream::eager_commit(),
+        "{e}"
+    );
     // Sticky: other calls fail too.
     assert!(device_error().is_some());
     clear_device_error();

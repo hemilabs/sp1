@@ -143,6 +143,9 @@ pub struct CommandBufferState {
     /// Bytes of pageable uploads staged into this command buffer (`copy.rs`): it is committed
     /// once they reach [`super::copy::STAGING_FLUSH_BYTES`].
     pub(crate) staged_bytes: u64,
+    /// WH1: the stream's launches since its last commit other than an eager one, before this
+    /// command buffer's first (0 without eager commit). A fault's launch index adds it.
+    launch_base: usize,
 }
 
 /// What the open compute encoder has bound and declared.
@@ -159,6 +162,17 @@ struct EncoderState {
 }
 
 impl CommandBufferState {
+    /// WH1: the state of a command buffer opened after `launch_base` launches went out in
+    /// eagerly committed command buffers since the stream's last other commit.
+    pub(crate) fn starting_at(launch_base: usize) -> Self {
+        Self { launch_base, ..Default::default() }
+    }
+
+    /// WH1: see [`Self::starting_at`].
+    pub(crate) fn launch_base(&self) -> usize {
+        self.launch_base
+    }
+
     /// The stream opened a new compute encoder: nothing is bound or declared on it yet.
     pub(crate) fn new_compute_encoder(&mut self) {
         self.encoder = EncoderState::default();
@@ -179,7 +193,8 @@ impl CommandBufferState {
         cb: &CommandBufferRef,
         stream: u64,
     ) -> Option<metal::ComputePassDescriptor> {
-        let page = self.page.get_or_insert_with(|| new_page(cb, stream));
+        let base = self.launch_base;
+        let page = self.page.get_or_insert_with(|| new_page(cb, stream, base));
         let (samples, slots) = page.samples.as_ref()?;
         let slot = page.used();
         (slot < page.capacity && slot < *slots).then(|| timeline::sampled_pass(samples, slot))
@@ -196,6 +211,9 @@ struct FaultPage {
     /// The command buffer (retained, so its address is not reused while the page is pending).
     cb: CommandBuffer,
     stream: u64,
+    /// WH1: the stream's launches before this command buffer's first since its last commit
+    /// other than an eager one (fault messages count from there).
+    base: usize,
     /// The kernel of each launch, in order; its length is the words in use.
     names: Mutex<Vec<&'static str>>,
     capacity: usize,
@@ -242,7 +260,7 @@ fn pages() -> std::sync::MutexGuard<'static, Pages> {
 }
 
 /// A new page for `cb`, registered as pending. Completed pages are checked first.
-fn new_page(cb: &CommandBufferRef, stream: u64) -> Arc<FaultPage> {
+fn new_page(cb: &CommandBufferRef, stream: u64, base: usize) -> Arc<FaultPage> {
     check_faults();
     let capacity = dispatches_per_command_buffer() as usize;
     let bytes = (capacity * 4) as u64;
@@ -262,6 +280,7 @@ fn new_page(cb: &CommandBufferRef, stream: u64) -> Arc<FaultPage> {
         buffer,
         cb: cb.to_owned(),
         stream,
+        base,
         names: Mutex::new(Vec::with_capacity(64)),
         capacity,
         samples: if timeline::kernel_profile_enabled() {
@@ -339,9 +358,20 @@ pub fn check_faults() -> usize {
             if word != 0 {
                 faults += 1;
                 profile::count_fault();
+                // WH1: with eager commit the launch's index counts from the stream's last other
+                // commit, as with one batched command buffer; its own command buffer is named too.
+                let at = if page.base == 0 {
+                    format!("launch {i} of its command buffer")
+                } else {
+                    format!(
+                        "launch {} since the stream's last batched commit; {i} of its eagerly \
+                         started command buffer",
+                        page.base + i
+                    )
+                };
                 stream::set_device_error(status::error(format!(
-                    "sp1-gpu (Metal): kernel {} (launch {i} of its command buffer on stream {}) \
-                     raised fault word {word:#x} ({})",
+                    "sp1-gpu (Metal): kernel {} ({at} on stream {}) raised fault word {word:#x} \
+                     ({})",
                     names[i],
                     page.stream,
                     describe_fault(word)
@@ -663,7 +693,7 @@ pub unsafe fn launch_pipeline(
             let page = match &st.page {
                 Some(page) => Arc::clone(page),
                 None => {
-                    let page = new_page(pass.command_buffer, stream_id);
+                    let page = new_page(pass.command_buffer, stream_id, st.launch_base);
                     st.page = Some(Arc::clone(&page));
                     page
                 }

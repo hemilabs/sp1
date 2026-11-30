@@ -448,6 +448,10 @@ struct State {
     /// Streams this one waited for since its last synchronize, with the highest value waited
     /// for: their failures are looked for before this stream reports its own work done.
     deps: Vec<(Weak<Stream>, u64)>,
+    /// WH1: launches in the command buffers [`Stream::flush_if_idle`] committed since the
+    /// stream's last other commit, so a fault's launch index still counts from that commit
+    /// (as it did with one batched command buffer).
+    eager_launches: usize,
 }
 
 /// A host callback waiting for its stream. It holds the stream, so a stream dropped with
@@ -546,6 +550,7 @@ impl Stream {
                 gate_pending: false,
                 error: None,
                 deps: Vec::new(),
+                eager_launches: 0,
             }),
             callbacks: Mutex::new(None),
             fail_next: AtomicU8::new(FAIL_NONE),
@@ -697,7 +702,7 @@ impl Stream {
             encoder: Encoder::None,
             encoders: 0,
             dispatches: 0,
-            launch: launch::CommandBufferState::default(),
+            launch: launch::CommandBufferState::starting_at(st.eager_launches),
         });
     }
 
@@ -807,6 +812,7 @@ impl Stream {
     fn flush_locked(&self, st: &mut State, force: bool) -> (u64, Option<CommandBuffer>) {
         debug_assert!(!force || st.open.is_some(), "a forced flush needs an open command buffer");
         let mut committed = None;
+        st.eager_launches = 0;
         if let Some(mut open) = st.open.take() {
             autoreleasepool(|| {
                 self.end_encoder(&mut open);
@@ -848,10 +854,13 @@ impl Stream {
         if let Some(e) = self.error_locked(&st) {
             return Err(e);
         }
-        if st.open.is_none() || self.timeline.signaled_value() < st.committed {
+        let Some(open) = &st.open else { return Ok(false) };
+        if self.timeline.signaled_value() < st.committed {
             return Ok(false);
         }
+        let launches = open.launch.launch_base() + open.launch.launches();
         self.flush_locked(&mut st, false);
+        st.eager_launches = launches;
         Ok(true)
     }
 
