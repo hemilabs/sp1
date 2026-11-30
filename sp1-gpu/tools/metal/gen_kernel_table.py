@@ -106,9 +106,11 @@ EXPECTED = {
     # only tests launch: 273 declared, live unchanged. W6 O6 adds the Metal-only FRI codeword fold
     # (`sys/src/basefold.rs`, reached through `fri_fold_even_odd_kernel()`): 274 declared, 178
     # live. O6 fix round 1 adds the three query-window kernels (reached through
-    # `fri_window_kernels()`): 277 declared, 181 live.
-    "getters_declared": 277,
-    "getters_live": 181,
+    # `fri_window_kernels()`): 277 declared, 181 live. W7 O5 adds the Metal-only LogUp-GKR
+    # interactions-rounds kernel (`sys/src/logup_gkr.rs`, reached through
+    # `logup_gkr_interactions_rounds_kernel()`): 278 declared, 182 live.
+    "getters_declared": 278,
+    "getters_live": 182,
     "runtime_fns": 49,
     "runtime_statics": 4,
     # W5 B5: B1's GPU R1CS solver (`sys/src/r1cs.rs`: create, solve, destroy) is on the server

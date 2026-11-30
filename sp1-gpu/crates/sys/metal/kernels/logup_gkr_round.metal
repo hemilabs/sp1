@@ -800,6 +800,141 @@ kernel void logup_gkr_fix_and_sum_interactions_layer_device_round(
 }
 
 // ---------------------------------------------------------------------------------------------
+// The interactions-layer rounds of a device-round sumcheck in one threadgroup (O5; Metal only)
+// ---------------------------------------------------------------------------------------------
+
+// logup_gkr_interactions_rounds: the last `rounds` device rounds of a LogUp-GKR sumcheck whose
+// polynomial is already an interactions layer, then the last fix, in ONE threadgroup. It does what
+// the host otherwise queues as 2 rounds + 2 launches (logup_gkr/src/sumcheck.rs
+// materialized_rounds_on_device, fix_last_variable_materialized_round), in the same order on the
+// same values: per round r, the eq table of the interactions fixed at the round's challenge
+// (mle_fix_last_variable_..._constant_padding with padding 0, mle.metal), the fused fix-and-sum
+// of the interactions layer (fix_and_sum_interactions_layer above, reading that eq table), the
+// block's three sums, and the round's finalize (finalize_round_warp, by SIMD-group 0, which writes
+// the next challenge to alphas[r + 1]); after the rounds, the layer fixed at alphas[rounds]
+// (logup_gkr_fix_last_variable_interactions_layer). Interactions layers are small (one value per
+// interaction column), so their rounds were dispatches of a few hundred threads whose cost was
+// the dispatch and the finalize's cold code (~50 us each on an M5 Max); here the code stays hot
+// across the rounds and there is one dispatch per layer.
+//
+// Ordering is inside the threadgroup only: threadgroup_barrier(mem_device | mem_threadgroup)
+// between the phases (eq table -> fix-and-sum -> sums -> finalize -> next round), which orders
+// the device-memory writes of the threadgroup's threads for its other threads (MSL). No other
+// threadgroup exists (gridDim.x must be 1, FAULT_SHAPE otherwise), no atomic, no spin.
+// Every value is the same field element as the per-round kernels compute (the same helpers, exact
+// field arithmetic), and every stored word is canonical, so the outputs are the same words.
+//
+// Buffers: `layers` holds two layers of 4 * ceil(height / 2) values (round r writes half r & 1);
+// `eqs` two eq tables of ceil(eqHeight / 2); `partials` the 3 sums; `output` the final layer
+// (4 x the last height). `finalize` is round 0's: round r uses consts + GKR_ROUND_CONSTANTS * r and
+// coefficients + 4 r (sumcheck.rs DeviceRoundsLayout), the state and the challenger as they are;
+// the counter is not used. `alphas[0]` is round 0's challenge.
+constant ulong GKR_ROUND_CONSTANTS = 7;
+
+struct GkrInteractionsRoundsParams {
+    const device ext* input;
+    device ext* layers;
+    device ext* output;
+    const device ext* eq;
+    device ext* eqs;
+    device ext* partials;
+    device ext* alphas;
+    ulong height;
+    ulong eqHeight;
+    ulong rounds;
+    ext lambda;
+    RoundFinalize finalize;
+};
+
+// @sp1-kernel logup_gkr_interactions_rounds args=ptr,ptr,ptr,ptr,ptr,ptr,ptr,u64,u64,u64,ext,bytes:64:8:ptrs simd32
+SP1_LAUNCH_BOUNDS(1024)
+kernel void logup_gkr_interactions_rounds(constant GkrInteractionsRoundsParams& p [[buffer(0)]],
+                                          SP1_FAULT_ARG, SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
+    SP1_EXTERN_SHARED(ext, shared);
+    const sp1::launch_ctx ctx = SP1_LAUNCH_CTX;
+    const sp1::fault fault = SP1_FAULT;
+    // Uniform per launch: every thread returns or none does.
+    if (!fault.check(ctx.gridDim.x == 1 && ctx.gridDim.y == 1 && ctx.gridDim.z == 1 &&
+                         ctx.blockDim.y == 1 && ctx.blockDim.z == 1,
+                     sp1::FAULT_SHAPE) ||
+        !sp1::require_simd32(fault, ctx.simd_width)) {
+        return;
+    }
+    const uint rank = ctx.rank;
+    const uint threads = ctx.blockDim.x;
+    const ext lambda = p.lambda;
+    const ulong layerHalf = 4 * ((p.height + 1) >> 1);
+    const ulong eqHalf = (p.eqHeight + 1) >> 1;
+    const device ext* layer = p.input;
+    ulong height = p.height;
+    const device ext* eq = p.eq;
+    ulong eqHeight = p.eqHeight;
+    // @sp1-loop: one iteration per sumcheck round; every thread runs every iteration (uniform trip count) and reaches each barrier; by-value field values, no private array
+    for (ulong r = 0; r < p.rounds; r++) {
+        const ext alpha = p.alphas[r];
+
+        // The eq table fixed at alpha (fix_last_variable_rows, padding 0).
+        const ulong eqOut = (eqHeight + 1) >> 1;
+        device ext* eqNext = p.eqs + (r & 1) * eqHalf;
+        // @sp1-loop: threadgroup-stride over the outputs; by-value field values
+        for (ulong i = rank; i < eqOut; i += threads) {
+            const ext zeroValue = eq[i << 1];
+            const ext oneValue =
+                ((eqHeight & 1) != 0 && i == eqOut - 1) ? ext::zero() : eq[(i << 1) + 1];
+            eqNext[i] = alpha.interpolateLinear(oneValue, zeroValue);
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup);
+
+        // The fused fix-and-sum (fix_and_sum_interactions_layer, one threadgroup).
+        const ulong outputHeight = (height + 1) >> 1;
+        const ulong halfOutputHeight = (outputHeight + 1) >> 1;
+        device ext* out = p.layers + (r & 1) * layerHalf;
+        SumAsPolyResult acc = zero_result();
+        // @sp1-loop: threadgroup-stride over output pairs; three by-value accumulators, no private array
+        for (ulong i = rank; i < halfOutputHeight; i += threads) {
+            const ulong firstIdx = i << 1;
+            const ulong secondIdx = (i << 1) + 1;
+            const CircuitValues cv1 = fix_last_variable_interactions_layer_inner_with_values(
+                layer, out, alpha, height, outputHeight, firstIdx);
+            CircuitValues cv2;
+            if (secondIdx < outputHeight) {
+                cv2 = fix_last_variable_interactions_layer_inner_with_values(
+                    layer, out, alpha, height, outputHeight, secondIdx);
+            } else {
+                cv2 = padding_values();
+            }
+            accumulate(acc,
+                       sum_as_poly_interaction_layer_from_values(cv1, cv2, eqNext, lambda, i));
+        }
+        store_block_sums(p.partials, rank, threads, 0, 1, acc, shared);
+        metal::threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup);
+
+        // The round's finalize: coefficients, the challenger, alphas[r + 1], the state.
+        if (rank < 32u) {
+            RoundFinalize f = p.finalize;
+            f.consts = p.finalize.consts + GKR_ROUND_CONSTANTS * r;
+            f.coefficients = p.finalize.coefficients + 4 * r;
+            finalize_round_warp(p.partials, 1, p.alphas + r, f, ctx.lane);
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup);
+
+        layer = out;
+        height = outputHeight;
+        eq = eqNext;
+        eqHeight = eqOut;
+    }
+
+    // The last fix, at the last challenge.
+    const ext alpha = p.alphas[p.rounds];
+    const ulong outputHeight = (height + 1) >> 1;
+    // @sp1-loop: threadgroup-stride over the outputs; by-value field values, no private array
+    for (ulong i = rank; i < outputHeight; i += threads) {
+        fix_last_variable_interactions_layer_inner(layer, p.output, alpha, height, outputHeight,
+                                                   i);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Two-round lookahead (lookahead.cu)
 // ---------------------------------------------------------------------------------------------
 
