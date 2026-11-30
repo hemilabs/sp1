@@ -157,10 +157,11 @@ SP1_FN void finalize_round_warp(const device ext* partials, uint numPartials, de
     const ext c2 = B - b * C;
     const ext c3 = C;
 
-    // Observe the 4 coefficients, sample the next challenge: one step() site (X5).
+    // Observe the 4 coefficients, sample the next challenge (O5: WarpDuplex's latency-written
+    // round path; X5's single step() site only for a state never seen between rounds).
     const sp1chal::DuplexChallengerDevice g = sp1chal::duplex_challenger(f.challenger);
     sp1chal::WarpDuplex w = sp1chal::WarpDuplex::stage(g, lane);
-    const ext next = w.observe_exts_sample_ext(c0, c1, c2, c3);
+    const ext next = sp1chal::gkr_round_observe_sample_ext(w, c0, c1, c2, c3);
     w.unstage(g);
 
     if (lane == 0) {

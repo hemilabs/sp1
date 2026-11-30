@@ -2392,10 +2392,15 @@ mod kernel_times {
     fn gpu_ms(s: &Stream, n: usize, mut f: impl FnMut()) -> f64 {
         let (a, b) = (event(), event());
         ok(unsafe { cuda_event_record(a, s.0) });
+        let t0 = std::time::Instant::now();
         for _ in 0..n {
             f();
         }
+        let cpu = t0.elapsed();
         ok(unsafe { cuda_event_record(b, s.0) });
+        if std::env::var("SP1_O5_CPU").is_ok() {
+            println!("O5 cpu enqueue {:.4} ms/launch", cpu.as_secs_f64() * 1e3 / n as f64);
+        }
         ok(unsafe { cuda_event_synchronize(b) });
         let mut ms = 0f32;
         ok(unsafe { cuda_event_elapsed_time(&mut ms, a, b) });
@@ -2469,7 +2474,12 @@ mod kernel_times {
             );
         }
         let device_too = std::env::var("SP1_I2C_KERNEL_DEVICE").is_ok_and(|v| v == "1");
-        for log_pairs in [12u32, 16, 18, 20] {
+        // `SP1_I2C_KERNEL_LOGS=4,8,12` picks the sizes (log2 pairs, at least 4; default 12,16,18,20).
+        let logs: Vec<u32> = std::env::var("SP1_I2C_KERNEL_LOGS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&x| x >= 4).collect())
+            .unwrap_or_else(|| vec![12, 16, 18, 20]);
+        for log_pairs in logs {
             let mut rng = Rng(77 + u64::from(log_pairs));
             let heights = vec![1u32 << (log_pairs - 3); 8];
             let l = HostLayer::random_circuit(&mut rng, &heights, None);

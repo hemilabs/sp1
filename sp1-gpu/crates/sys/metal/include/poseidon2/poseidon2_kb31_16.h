@@ -11,6 +11,7 @@
 // - `permute(s)`: one thread per state (leaf hashing, large Merkle layers).
 // - `quad::permute(x, ctx)`: four SIMD lanes per state; lane j of an aligned quad holds elements
 //   4j..4j+3 (small, latency-bound Merkle layers; later the warp-cooperative challenger).
+//   `quad::permute_rolled` is the same with its rounds in a loop (O5: the GKR round finalize).
 //
 // Differences from the CUDA fast path, none visible in the results (every state word between
 // rounds is the same field element as Plonky3's; only its 32-bit representative may differ):
@@ -398,6 +399,27 @@ SP1_FN void permute(thread uint (&x)[4], thread const ctx<RcPtr>& c) {
     // @sp1-loop: unrolled fixed-count loop; always_inline ops only, no call remains
     for (uint r = ROUNDS_F / 2; r < ROUNDS_F; r++) {
         ext_round(x, r, c);
+    }
+}
+
+// permute() with its 28 rounds in one loop (not unrolled): one copy of the external and one of
+// the internal round instead of 28, for a caller that runs a few permutations once per dispatch
+// in one SIMD-group (the LogUp-GKR round finalize, O5). There the unrolled code is fetched cold
+// by whichever GPU core runs that SIMD-group, and the fetch costs more than the loop: a device
+// round's finalize took 37 us with permute() and 22 us with this (M5 Max, O5). The same rounds in
+// the same order, so the same state.
+template <typename RcPtr>
+SP1_FN void permute_rolled(thread uint (&x)[4], thread const ctx<RcPtr>& c) {
+    ext_layer(x);
+#pragma unroll(1)
+    // @sp1-loop: rolled on purpose (code size, see above); a uniform branch per round between the inlined external and internal round; the quad's four words stay in registers
+    for (uint r = 0; r < ROUNDS_F + ROUNDS_P; r++) {
+        const bool external = r < ROUNDS_F / 2 || r >= ROUNDS_F / 2 + ROUNDS_P;
+        if (external) {
+            ext_round(x, r < ROUNDS_F / 2 ? r : r - ROUNDS_P, c);
+        } else {
+            int_round(x, r - ROUNDS_F / 2, c);
+        }
     }
 }
 

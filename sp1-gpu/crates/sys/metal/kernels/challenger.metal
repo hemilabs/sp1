@@ -179,14 +179,18 @@ SP1_FN bool run_program(thread C& c, device const uint* ops, uint begin, uint en
             }
             oi += 1;
         } else if (code == OP_OBSERVE_EXTS_SAMPLE_EXT && arg >= 1 && arg <= 4) {
-            // The live round shape (observe_exts_sample_ext) for n = 3, the general form else.
+            // The live round shapes for n = 3 (observe_exts_sample_ext) and n = 4 (the GKR
+            // finalize's gkr_round_observe_sample_ext: the warp mode's latency path, O5), the
+            // general form else.
             const kb31_extension_t v0 = ext_at(values, vi);
             const kb31_extension_t v1 = ext_at(values, vi + 4 * min(arg - 1, 1u));
             const kb31_extension_t v2 = ext_at(values, vi + 4 * min(arg - 1, 2u));
             const kb31_extension_t v3 = ext_at(values, vi + 4 * min(arg - 1, 3u));
             vi += 4 * arg;
-            const kb31_extension_t s = arg == 3 ? c.observe_exts_sample_ext(v0, v1, v2)
-                                                : c.observe_then_sample(v0, v1, v2, v3, 4 * arg, 4);
+            const kb31_extension_t s =
+                arg == 3   ? c.observe_exts_sample_ext(v0, v1, v2)
+                : arg == 4 ? gkr_round_observe_sample_ext(c, v0, v1, v2, v3)
+                           : c.observe_then_sample(v0, v1, v2, v3, 4 * arg, 4);
             if (writer) {
                 out[oi] = kb31_t::from_monty(*s.value[0]);
                 out[oi + 1] = kb31_t::from_monty(*s.value[1]);
