@@ -2128,3 +2128,6 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
   accepted at ~19.6 GiB (was 19.455). Check on this M5 Max (36 GiB) with the variable unset: the server log says
   "arena on"; zkop-mix(3202) compressed at 2^28 scored 12.106 / 12.020 / 11.970 s (median 12.020 s, 4.16 M c/s),
   matching R1's `auto` figure (12.006 s). One run only; the gate's alternating runs were R1's.
+- **E-W6b-10. Owner decision (2026-11-30): Macs under 32 GB stay conservative.** On the 24 GB tier the
+  arena, `SP1_METAL_CORE_OVERLAP` and `SP1_METAL_PREP_CACHE_COMMIT_ONLY` all stay off by default (closes E-W6-8 (a)).
+  They remain opt-in. Revisit only with measurements on a real 24 GB Mac.
