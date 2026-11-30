@@ -726,6 +726,8 @@ pub unsafe fn launch_pipeline(
                 if dispatches >= cap {
                     profile::count_full_flush();
                     stream.flush()?;
+                } else if stream::eager_commit() && stream.flush_if_idle()? {
+                    profile::count_eager_flush();
                 }
                 return Ok(());
             }
@@ -878,6 +880,8 @@ pub mod profile {
         pub empty_launches: u64,
         /// Command buffers committed because they reached the dispatch cap.
         pub full_flushes: u64,
+        /// WH1: command buffers committed by a launch on an idle stream (eager commit).
+        pub eager_flushes: u64,
         /// Host waits for the GPU, of every kind, and their total time.
         pub host_waits: u64,
         pub host_wait_nanos: u64,
@@ -926,6 +930,7 @@ pub mod profile {
                 (&mut self.launches, o.launches),
                 (&mut self.empty_launches, o.empty_launches),
                 (&mut self.full_flushes, o.full_flushes),
+                (&mut self.eager_flushes, o.eager_flushes),
                 (&mut self.host_waits, o.host_waits),
                 (&mut self.host_wait_nanos, o.host_wait_nanos),
                 (&mut self.stream_sync_waits, o.stream_sync_waits),
@@ -966,6 +971,7 @@ pub mod profile {
         launches,
         empty_launches,
         full_flushes,
+        eager_flushes,
         host_waits,
         host_wait_nanos,
         stream_sync_waits,
@@ -1004,6 +1010,7 @@ pub mod profile {
             (&t.launches, delta.launches),
             (&t.empty_launches, delta.empty_launches),
             (&t.full_flushes, delta.full_flushes),
+            (&t.eager_flushes, delta.eager_flushes),
             (&t.host_waits, delta.host_waits),
             (&t.host_wait_nanos, delta.host_wait_nanos),
             (&t.stream_sync_waits, delta.stream_sync_waits),
@@ -1150,7 +1157,8 @@ pub mod profile {
                 "{label}: host_waits={} ({:.3} ms; stream {} device {} copy {} debug {} event {} \
                  alloc {}) \
                  readbacks={} ({} small, {} B) host_callbacks={} launches={} full_flushes={} \
-                 staged_uploads={} ({} B) cpu_copies={} ({} B) blits={} ({} B) fills={} faults={}",
+                 staged_uploads={} ({} B) cpu_copies={} ({} B) blits={} ({} B) fills={} faults={} \
+                 eager_flushes={}",
                 c.host_waits,
                 c.host_wait_nanos as f64 / 1e6,
                 c.stream_sync_waits,
@@ -1172,7 +1180,8 @@ pub mod profile {
                 c.blit_copies,
                 c.blit_bytes,
                 c.fills,
-                c.faults
+                c.faults,
+                c.eager_flushes
             )
         }
         let mut out = line("sp1-gpu (Metal) profile, total", &snapshot());
@@ -1289,6 +1298,11 @@ pub mod profile {
 
     pub(crate) fn count_full_flush() {
         record(Counters { full_flushes: 1, ..Default::default() });
+    }
+
+    /// WH1: a command buffer committed by [`super::stream::eager_commit`].
+    pub(crate) fn count_eager_flush() {
+        record(Counters { eager_flushes: 1, ..Default::default() });
     }
 
     pub(crate) fn count_fault() {

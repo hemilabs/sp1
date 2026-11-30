@@ -64,6 +64,14 @@
 //!   layer's queue and commit hooks (H1e), so every stream's queue carries the residency set and
 //!   its changes are committed before a command buffer is.
 //!
+//! - **Eager commit (WH1).** A launch is normally committed with the rest of its command buffer
+//!   at the next synchronize, readback or dispatch cap. After a host wait the GPU therefore idles
+//!   while the host encodes the whole next step (measured ~80-90 us per readback round at 2^28).
+//!   With [`eager_commit`] on, a launch encoded while the stream has no committed work left
+//!   running ([`Stream::flush_if_idle`]) commits its command buffer at once, so the GPU starts on
+//!   it while the host encodes the rest. Only when and how often work is committed changes: the
+//!   same dispatches, in the same order, with the order events above between command buffers.
+//!
 //! [`Stream::encode_compute`] and [`Stream::encode_blit`] are the entry points for launches and
 //! copies (H1c); [`add_queue_hook`] and [`add_commit_hook`] let the residency layer (H1e) attach
 //! its set to every queue and commit it before a command buffer is committed.
@@ -223,6 +231,46 @@ pub fn add_commit_hook(hook: CommitHook) {
 /// How long a host wait sleeps in `waitUntilSignaledValue:timeoutMS:` before it looks for a
 /// failed command buffer.
 const WAIT_SLICE_MS: u64 = 20;
+
+/// WH1: commits a launch's command buffer at once when the stream is idle ([`eager_commit`]):
+/// `1` on, `0` off, unset, empty or `auto` the per-GPU default ([`EAGER_COMMIT_VERIFIED_CHIPS`]).
+pub const EAGER_COMMIT_ENV: &str = "SP1_METAL_EAGER_COMMIT";
+
+/// WH1: device-name prefixes on which [`EAGER_COMMIT_ENV`] defaults to on: the chips it was
+/// measured on (the M5 Max; WH1 note). Elsewhere it stays off until an owner run on that chip
+/// shows no regression. It needs no ordering beyond the stream's own (no GPU-side waits between
+/// threadgroups), so this is a performance gate, not a correctness one.
+pub const EAGER_COMMIT_VERIFIED_CHIPS: &[&str] = &["Apple M5 Max"];
+
+/// WH1: whether eager commit is on for a [`EAGER_COMMIT_ENV`] value (`None`: unset) on a device
+/// called `device_name`. An unknown value is an error naming the accepted ones.
+pub fn select_eager_commit(value: Option<&str>, device_name: &str) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") | Some("auto") => {
+            Ok(EAGER_COMMIT_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip)))
+        }
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(format!("{EAGER_COMMIT_ENV}={other:?}: expected `auto`, `1` or `0`")),
+    }
+}
+
+/// WH1: the process's eager-commit choice, made once from [`EAGER_COMMIT_ENV`] and the device
+/// (off without a device). An invalid value panics with the accepted ones rather than being
+/// ignored, as `SP1_METAL_LOOKBACK` does.
+pub fn eager_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = super::alloc::device().map(|d| d.name().to_owned()).unwrap_or_default();
+        let value = std::env::var(EAGER_COMMIT_ENV).ok();
+        let on = select_eager_commit(value.as_deref(), &name)
+            .unwrap_or_else(|e| panic!("sp1-gpu (Metal): {e}"));
+        if super::residency::debug_enabled() {
+            eprintln!("sp1-gpu (Metal): eager commit {on} on {name}");
+        }
+        on
+    })
+}
 
 /// The most command buffers of a stream's queue that may hold one of Metal's 64 slots at once:
 /// in flight (committed, not seen complete), open, or being created by a thread. A stream at
@@ -790,6 +838,21 @@ impl Stream {
         }
         self.retire_locked(st);
         (st.committed, committed)
+    }
+
+    /// WH1: commits the open command buffer if every command buffer committed before it is done
+    /// (the GPU has none of this stream's work left), and returns whether it did. It never waits:
+    /// the test is one read of the timeline. [`eager_commit`] calls it after a launch.
+    pub fn flush_if_idle(&self) -> Result<bool, CudaRustError> {
+        let mut st = self.lock();
+        if let Some(e) = self.error_locked(&st) {
+            return Err(e);
+        }
+        if st.open.is_none() || self.timeline.signaled_value() < st.committed {
+            return Ok(false);
+        }
+        self.flush_locked(&mut st, false);
+        Ok(true)
     }
 
     /// Commits the open command buffer (PLAN section 3.5 flush); returns the timeline value that

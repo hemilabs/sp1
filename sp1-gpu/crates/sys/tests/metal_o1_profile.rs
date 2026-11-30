@@ -322,6 +322,8 @@ fn dispatches_past_the_sample_buffer_are_counted() {
         &[
             (timeline::KERNEL_PROFILE_ENV, kp.to_str().unwrap()),
             ("SP1_METAL_DISPATCHES_PER_CB", "4096"),
+            // WH1: one command buffer for all of them (eager commit would commit the first alone).
+            ("SP1_METAL_EAGER_COMMIT", "0"),
         ],
     );
     assert!(ok && out.contains("o1-big:"), "{out}");
