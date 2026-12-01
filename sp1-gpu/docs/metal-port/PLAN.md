@@ -2286,3 +2286,15 @@ The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
   - (d) WH1's eager commit stays on "Apple M5 Max" only until an owner A/B on another chip; O2's owner pack is
     rebuilt on the merged tip so other Macs validate O5's fused kernel and finalize.
   - (e) Pending (explained to the owner).
+- **E-W7-10. IT1 merged** (`c579b88e8`, branch `sp1metal/IT1` at `133f182aa`: the merge of `e1ef39d09` plus the
+  H3 citation on `server.rs`'s idle-trim comparison). Merge gate (`scratch/sp1/W7/merge-IT1b.log`): metal and
+  `SP1_GPU_BACKEND=none` checks, strict `metal_policy_arms` 2/2 and `metal_kernel_table` 11/11, IT1's unit tests,
+  fmt, clippy. Interleaved A/B against `e1ef39d09` (2+2 processes, n = 6 per arm, quiet, load 2.3-4.4 after one
+  7.1 start): zkop-mix compressed **11.340 → 11.325 s (-0.13 %)** at 2^28, **18.560 → 18.561 s (+0.01 %)** at
+  16 GiB with the arena off; no trim fired in the back-to-back loop. Det mode: the compressed proof is accepted
+  (byte-equal to the CPU golden), also after a trim and refill (`T2P_TRIM_BETWEEN=1`). **Idle after the last
+  `Destroy`**: `phys_footprint` **10.35 → 6.62 GiB** at 2^28 (GPU-resident 9.56 → 5.82) and **13.52 → 5.12 GiB**
+  at 16 GiB (12.73 → 4.34), the trim 1.2 s after the `Destroy`. First proof after a 10 s idle with a trim against
+  a warm proof: **+0.081 s** at 2^28 and **+0.167 s** at 16 GiB (n = 3 each; the same idle without a trim
+  +0.049 / +0.107 s), accepted by E-W7-9 (a). Peaks with trims stay inside the E-W7-9 (b) bands (13.56 / 16.07
+  and 12.73 / 14.99 GiB). Default `SP1_METAL_IDLE_TRIM_SECS=30`, unchanged.

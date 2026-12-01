@@ -1774,3 +1774,13 @@ One server (new), `SP1_V8_REPEAT=4` (4 × [zkop-mix(200) warm-up + 3 scored zkop
 sha1 `169d24c77f65`, IT1 at `8ed10ec0e` on base `96d2f582a`), one process, `SP1_V8_IDLE_SECS=12`, default trim
 (30 s, 1 s with no key): the trim fired 1.2 s after the last `Destroy`, released 3.76 GiB in 13.3 ms; **GPU-resident
 9.58 → 5.82 GiB, `phys_footprint` 10.37 → 6.60 GiB** (`o12/it1trim-28.log`). This matches IT1's own figures.
+
+**IT1 merged (`c579b88e8`, PLAN E-W7-10): idle server after the last `Destroy`.** Merged tree's server, V8 with
+`SP1_V8_IDLE_SECS=8`, `SP1_METAL_MEM_SAMPLE_MS=200`, one process per row, quiet machine (load 1.8-2.9), 2026-12-01
+(`scratch/sp1/W7/merge-IT1b/runs/ab-idle*.log`). "No trim" is the same server with `SP1_METAL_IDLE_TRIM_SECS=0`.
+The keyless trim follows 1 s after the last key goes, with any knob value (default 30 s).
+
+| setting | idle, no trim: GPU-resident / `phys_footprint` | idle after the trim | trim | first proof after a 10 s idle vs warm (trim / no trim) |
+|---|---|---|---|---|
+| 2^28 (arena on) | 9.56 / 10.35 GiB | **5.82 / 6.62 GiB** | 1.2 s after `Destroy`, released 3.62 GiB | 11.384 vs 11.303 s **+0.081 s** / +0.049 s |
+| 16 GiB, arena off | 12.73 / 13.52 GiB | **4.34 / 5.12 GiB** | 1.2 s after `Destroy`, released 8.27 GiB | 18.774 vs 18.607 s **+0.167 s** / +0.107 s |
