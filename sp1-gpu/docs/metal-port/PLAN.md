@@ -2302,3 +2302,18 @@ The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
   a warm proof: **+0.081 s** at 2^28 and **+0.167 s** at 16 GiB (n = 3 each; the same idle without a trim
   +0.049 / +0.107 s), accepted by E-W7-9 (a). Peaks with trims stay inside the E-W7-9 (b) bands (13.56 / 16.07
   and 12.73 / 14.99 GiB). Default `SP1_METAL_IDLE_TRIM_SECS=30`, unchanged.
+- **E-W7-11. Final pre-merge check on `b42eb2533`: PASS** (code `a0350e139`; log
+  `scratch/sp1/W8pre/FORK/FINAL.log`).
+  - `sp1-gpu-sys` T3 (c1 + c2): **411 pass, 0 fail, 73 ignored**. The 410 of the W7 gate plus IT1's
+    `metal_alloc` idle-trim test.
+  - `make metal-gates`, split per setting, on the tip metallib (sha256 `f5b7e9fceb9a3981`, the W7 gate's):
+    PASS. `metal_audit` 270 kernels, sbar=0.
+  - Det mode: the compressed zkop proof is byte-equal to the CPU golden (transcript `69e9fb477625…`), and
+    the core shard is accepted. Groth16 fixed randomness (B4 oracle, helper entry): **8/8 byte-equal**.
+  - `SP1_GPU_BACKEND=none` checks pass, and the `x86_64-unknown-linux-gnu` check of `sp1-gpu-sys` passes.
+    `sp1-gpu-zerocheck` cannot be cross-checked on this Mac: `ring` needs a Linux C toolchain (E-W3-7).
+  - The zerocheck (26/26) and logup-gkr (6/6) lib tests pass under exclusive gpu-run, and so do IT1's
+    tests (6/6).
+  - zkop-mix compressed `stark_secs`, n = 9 per setting: **11.304 s at 2^28** (+0.04 % vs 11.30) and
+    **18.577 s at 16 GiB with the arena off** (+0.15 % vs 18.55). Peaks are inside the W7.6 bands:
+    16.07-16.08 GiB and 14.87-15.07 GiB.
