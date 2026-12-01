@@ -73,7 +73,7 @@ impl Server {
 
         tracing::info!("Server listening @ {}", socket_path.display());
         let prover = SharedProver::default();
-        // Metal arm (docs/metal-port/PLAN.md E-W6b-16, IT1): an idle server trims its memory.
+        // Metal arm (docs/metal-port/PLAN.md H3, IT1 / E-W6b-16): an idle server trims its memory.
         #[cfg(target_os = "macos")]
         let idle = (sp1_gpu_cudart::sys::BACKEND == "metal")
             .then(crate::idle_trim::IdleTrim::from_env)
