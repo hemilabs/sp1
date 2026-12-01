@@ -784,3 +784,54 @@ fn first_touch_cost_of_fresh_and_reused_blocks() {
     }
     alloc::release_cached();
 }
+
+/// IT1 (PLAN E-W6b-16): the idle trim releases the cache and remembers its blocks; the refill
+/// before the next proof creates the missing ones again (no stream to wait for), within the cache
+/// cap, and only once.
+#[test]
+fn the_idle_trim_remembers_the_pool_and_the_refill_creates_it_again() {
+    let _g = setup();
+    // Nothing remembered from another test.
+    let _ = alloc::refill_idle_pool();
+    alloc::release_cached();
+    assert_eq!(alloc::refill_idle_pool(), None, "no trim, no refill");
+    unsafe {
+        let blocks = [4 * MIB, 4 * MIB, 12 * MIB].map(|b| malloc_async(b as usize, 1));
+        for b in blocks {
+            free_async(b, 1);
+        }
+        assert_eq!(alloc::stats().cached_bytes, 20 * MIB);
+        assert_eq!(alloc::release_cached_for_idle(), 20 * MIB);
+        assert_eq!(alloc::stats().cached_bytes, 0);
+        // A second trim before any refill keeps the larger count of each size.
+        let one = malloc_async(4 * MIB as usize, 1);
+        free_async(one, 1);
+        assert_eq!(alloc::release_cached_for_idle(), 4 * MIB);
+        // A block the cache holds again counts.
+        let again = malloc_async(4 * MIB as usize, 2);
+        free_async(again, 2);
+        take_calls();
+        let r = alloc::refill_idle_pool().expect("a trim came before");
+        assert_eq!(
+            r,
+            alloc::IdleRefill { buffers: 2, bytes: 16 * MIB, skipped_bytes: 4 * MIB },
+            "the missing 12 and 4 MiB blocks"
+        );
+        assert_eq!(alloc::stats().cached_bytes, 20 * MIB);
+        assert_eq!(alloc::refill_idle_pool(), None, "once");
+        // A refilled block waits for no stream; nothing was evicted or released.
+        let c = malloc_async(12 * MIB as usize, 9);
+        assert!(take_calls().is_empty());
+        free_async(c, 9);
+
+        // Within the cache cap (half a 16 MiB budget): largest first, the 12 MiB block does not
+        // fit, the two 4 MiB blocks do.
+        assert_eq!(alloc::release_cached_for_idle(), 20 * MIB);
+        budget::set_limit_override(Some(16 * MIB));
+        let r = alloc::refill_idle_pool().expect("a trim came before");
+        assert_eq!(r, alloc::IdleRefill { buffers: 2, bytes: 8 * MIB, skipped_bytes: 12 * MIB });
+        assert_eq!(alloc::stats().cached_bytes, 8 * MIB);
+        budget::set_limit_override(None);
+    }
+    alloc::release_cached();
+}

@@ -464,6 +464,35 @@ pub fn metal_trim_pool() -> Option<String> {
     None
 }
 
+/// IT1 (docs/metal-port/PLAN.md E-W6b-16): the idle trim's release of the Metal allocator's
+/// cached blocks and empty arena chunks, which remembers them for [`metal_refill_idle_pool`]
+/// (`metal::alloc::release_cached_for_idle`); the bytes released, or `None` on macOS builds of
+/// the other backends.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_release_cached_for_idle() -> Option<u64> {
+    Some(metal::alloc::release_cached_for_idle())
+}
+
+/// See the Metal build's function: nothing to release here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_release_cached_for_idle() -> Option<u64> {
+    None
+}
+
+/// IT1: creates again what the idle trims released (`metal::alloc::refill_idle_pool`), before the
+/// next proof: `(buffers created, bytes created, bytes skipped)`, or `None` when no trim released
+/// anything since the last refill, and on macOS builds of the other backends.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_refill_idle_pool() -> Option<(u64, u64, u64)> {
+    metal::alloc::refill_idle_pool().map(|r| (r.buffers, r.bytes, r.skipped_bytes))
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_refill_idle_pool() -> Option<(u64, u64, u64)> {
+    None
+}
+
 /// The `SP1_METAL_PROFILE` per-stage report (cumulative since process start) when
 /// `SP1_METAL_PROFILE=1`, else `None`; `None` on macOS builds of the other backends. The server
 /// prints it after each proof (V8), since a server stopped by its client never runs the atexit

@@ -38,6 +38,19 @@ struct ConnectionCtx {
     pk_cache: HashMap<[u8; 32], CachedProgram>,
     prover: SharedProver,
     task_scope: TaskScope,
+    /// Metal (IT1): the server's activity for the idle trim, when it is on.
+    #[cfg(target_os = "macos")]
+    idle: Option<Arc<crate::idle_trim::IdleTrim>>,
+}
+
+/// Metal (IT1): a closed connection's keys are gone too.
+#[cfg(target_os = "macos")]
+impl Drop for ConnectionCtx {
+    fn drop(&mut self) {
+        if let Some(idle) = &self.idle {
+            idle.keys_changed(0, self.pk_cache.len());
+        }
+    }
 }
 
 impl Server {
@@ -60,6 +73,15 @@ impl Server {
 
         tracing::info!("Server listening @ {}", socket_path.display());
         let prover = SharedProver::default();
+        // Metal arm (docs/metal-port/PLAN.md H3, IT1 / E-W6b-16): an idle server trims its memory.
+        #[cfg(target_os = "macos")]
+        let idle = (sp1_gpu_cudart::sys::BACKEND == "metal")
+            .then(crate::idle_trim::IdleTrim::from_env)
+            .flatten();
+        #[cfg(target_os = "macos")]
+        if let Some(idle) = &idle {
+            tokio::spawn(idle.clone().run());
+        }
         loop {
             tokio::select! {
                 res = listener.accept() => {
@@ -68,11 +90,21 @@ impl Server {
 
                         let task_scope = task_scope.clone();
                         let prover = prover.clone();
+                        #[cfg(target_os = "macos")]
+                        let idle = idle.clone();
 
                         tokio::spawn(async move {
                             let mut stream = stream;
 
-                            if let Err(e) = Self::handle_connection(task_scope, prover, &mut stream).await {
+                            if let Err(e) = Self::handle_connection(
+                                task_scope,
+                                prover,
+                                #[cfg(target_os = "macos")]
+                                idle,
+                                &mut stream,
+                            )
+                            .await
+                            {
                                 if e.kind() == io::ErrorKind::UnexpectedEof
                                     || e.kind() == io::ErrorKind::BrokenPipe
                                 {
@@ -100,9 +132,16 @@ impl Server {
     async fn handle_connection(
         task_scope: TaskScope,
         prover: SharedProver,
+        #[cfg(target_os = "macos")] idle: Option<Arc<crate::idle_trim::IdleTrim>>,
         stream: &mut ServerStream,
     ) -> Result<(), io::Error> {
-        let mut ctx = ConnectionCtx { pk_cache: Default::default(), prover, task_scope };
+        let mut ctx = ConnectionCtx {
+            pk_cache: Default::default(),
+            prover,
+            task_scope,
+            #[cfg(target_os = "macos")]
+            idle,
+        };
 
         loop {
             let mut len = [0_u8; 4];
@@ -123,6 +162,14 @@ impl Server {
             };
 
             let proved = matches!(request, Request::ProveWithMode { .. });
+            // Metal (IT1): in flight until its response is sent and, after a proof, until the host
+            // memory release below ends; waits for a trim under way, and a proof after a trim
+            // refills what the trim released first.
+            #[cfg(target_os = "macos")]
+            let in_flight = match &ctx.idle {
+                Some(idle) => Some(idle.begin(proved).await),
+                None => None,
+            };
             let response = Self::handle_request(&mut ctx, request).await;
             let sent = send_response(stream, response).await;
             // Between proofs, hand the memory the allocator kept for reuse back to the OS. This
@@ -130,11 +177,13 @@ impl Server {
             // the proof is sent, and off the runtime's worker threads. Also when the client has
             // gone and the proof could not be sent.
             if proved {
-                tokio::task::spawn_blocking(|| {
+                tokio::task::spawn_blocking(move || {
                     if !sp1_gpu_host_alloc::keep_warm() {
                         sp1_core_executor::release_recycled_event_buffers();
                     }
                     sp1_gpu_host_alloc::release_free_memory();
+                    #[cfg(target_os = "macos")]
+                    drop(in_flight);
                 });
             }
             sent?;
@@ -198,12 +247,20 @@ impl Server {
                     Err(e) => return Response::InternalError(e.to_string()),
                 };
                 let pk = CachedProgram { elf: Arc::new(Elf::Dynamic(elf.into())), vk: vk.clone() };
-                ctx.pk_cache.insert(elf_hash, pk);
+                let _replaced = ctx.pk_cache.insert(elf_hash, pk);
+                #[cfg(target_os = "macos")]
+                if let (Some(idle), None) = (&ctx.idle, &_replaced) {
+                    idle.keys_changed(1, 0);
+                }
                 Response::Setup { id: elf_hash, vk }
             }
             Request::Destroy { key } => {
                 tracing::info!("Destroying key");
-                ctx.pk_cache.remove(&key);
+                let _removed = ctx.pk_cache.remove(&key);
+                #[cfg(target_os = "macos")]
+                if let (Some(idle), Some(_)) = (&ctx.idle, &_removed) {
+                    idle.keys_changed(0, 1);
+                }
                 Response::Ok
             }
             Request::ProveWithMode { mode, key, stdin, proof_nonce } => {
@@ -364,7 +421,7 @@ fn metal_mem_sample_period(value: Option<String>) -> Option<std::time::Duration>
 /// `ri_lifetime_max_phys_footprint` the 29th 64-bit field after the 16-byte uuid
 /// (`<sys/resource.h>`). Zeros if the call fails.
 #[cfg(target_os = "macos")]
-fn phys_footprint() -> (u64, u64) {
+pub(crate) fn phys_footprint() -> (u64, u64) {
     #[repr(C)]
     struct RusageInfoV4 {
         uuid: [u8; 16],
