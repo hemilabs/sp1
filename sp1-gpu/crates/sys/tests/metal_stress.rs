@@ -883,6 +883,14 @@ const ZC_SEQ_KERNELS: [(&str, u16, bool, bool); 9] = [
     ("zerocheck_fused_sequential_bivariate_kb_128_kernel", 128, false, true),
 ];
 
+/// O3's node-vectorised bivariate kernels (tier 128): (name, G). Their register file is
+/// `felt_t regs[MAX_REGS][G]`, runtime-indexed in the interpreter loop (the R17 shape), and they
+/// run `12 / G` blocks per dispatch tile.
+const ZC_SEQ_VEC_KERNELS: [(&str, usize); 2] = [
+    ("zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel", 2),
+    ("zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel", 4),
+];
+
 /// One case on the device: every buffer, the parameter words and the CPU result words.
 struct ZcSeqInputs {
     buffers: Vec<Buffer>,
@@ -997,11 +1005,19 @@ fn zc_seq_family(scale: usize, reps: usize, family: &str) {
         let o = compare(reps, || dispatch_zc_seq(&g.kernels, kernel, &inp, &out), Some(&inp.cpu));
         must_be_exact(family, kernel, &o);
     }
+    for (i, (kernel, nodes)) in ZC_SEQ_VEC_KERNELS.into_iter().enumerate() {
+        let mut inp = zc_seq_inputs(scale, 128, false, true, 0x03b0_5000 + i as u64);
+        inp.grid *= 12 / nodes;
+        let out = buffer(&vec![0u32; 4 * inp.n_out]);
+        let o = compare(reps, || dispatch_zc_seq(&g.kernels, kernel, &inp, &out), Some(&inp.cpu));
+        must_be_exact(family, kernel, &o);
+    }
 }
 
-/// `zerocheck_seq`: every interpreter kernel (3 tiers x kb/ext univariate, 3 tiers bivariate) on
-/// five chips (the tallest `SP1_STRESS_N / 1024` rows, at least 1,024) with 256-instruction
-/// chunks whose registers span the tier, forwarding flags and skipped stores, against the CPU.
+/// `zerocheck_seq`: every interpreter kernel (3 tiers x kb/ext univariate, 3 tiers bivariate, and
+/// O3's two node-vectorised bivariate kernels) on five chips (the tallest `SP1_STRESS_N / 1024`
+/// rows, at least 1,024) with 256-instruction chunks whose registers span the tier, forwarding
+/// flags and skipped stores, against the CPU.
 #[test]
 #[ignore = "GPU stress; run_stress.sh runs it"]
 fn stress_zerocheck_seq() {

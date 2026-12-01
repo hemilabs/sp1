@@ -1630,3 +1630,147 @@ The lifetime max creeps up by at most 0.14 GiB between proof 2 and proof 14, whi
 O7's 2^28 range (20.36-20.44 GiB). An idle worker server holds **11.2-11.3 GiB** after every key is destroyed.
 The holders (pool cache up to the tier's 4 GiB cap, pinned trace buffers and the per-process caches) are not
 broken down here. This is a lead for small Macs: E-W6b-5 in PLAN.
+
+## WH1: eager commit, waits and hand-off (W7, 2026-11-30, fix round 1 2026-12-01; `notes/WH1.md`)
+
+Interleaved A/B, zkop-mix(3202) compressed `stark_secs` through V8's worker benchmark, one process per run (3 scored
+proofs) under exclusive `gpu-run --huge`, warm-up process discarded, 4+4 processes per setting. A = `zkminer/metal`
+`96d2f582a`, B = `sp1metal/WH1` `9c142ee6a` (eager commit on by default on the M5 Max). 2^28 =
+`GPU_RUN_SP1_CEILING=0 --no-budget` (arena on by `hw.memsize`); 16 GiB = `--budget 16G`, `SP1_METAL_POOL_ARENA=0`.
+Quiet machine: no build process before each lock attempt; other processes' %CPU median 114-121 (idle) during every
+kept lock hold; 1-minute load 1.6-5.1 (three 16 GiB holds 4-19 while decaying from a build that ended before the
+lock); one process invalidated by a build during its hold and re-run.
+
+| setting | A median (range, n) | B median (range, n) | B vs A | host waits/proof | GPU-resident peak A / B | `phys_footprint` max A / B |
+|---|---|---|---|---|---|---|
+| 2^28 | 11.933 s (11.907-12.076, 12) | **11.880 s** (11.853-11.989, 12) | -0.44 % | 3,435 / 3,435 | 13.58 / 13.56-13.58 GiB | 16.05-16.10 / 16.05-16.07 GiB |
+| 16 GiB | 19.572 s (19.502-19.616, 12) | **19.405 s** (19.378-19.509, 12) | -0.85 % | 6,759 / 6,759 | 12.73-12.74 / 12.72-12.75 GiB | 14.84-15.07 / 14.86-15.11 GiB |
+
+The base's 2^28 `phys_footprint` lifetime max reaches 16.10 GiB (16.09-16.11 in other sessions), above the
+16.01-16.07 figure: base drift, recorded for the owner; the tier figures are unchanged.
+
+GPU idle per proof (timeline, 3 profiled processes per arm): 2^28 1.444 -> 1.358 s; 2^28 overlap off 2.358 ->
+2.310 s; 16 GiB 4.038 -> 3.853 s. Per readback round ~250 us of idle: ~65-70 us completion latency, ~75-90 us
+host, ~85 us launch latency on an idle GPU. Hand-off per core shard: recursion executor 23-24 ms (both settings),
+lift host tracegen 10 ms (2^28) / 16-18 ms plus 10-25 ms device-stage gaps (16 GiB), lift CPU verify 9-30 ms and the
+next record 33-40 ms (16 GiB, overlap off).
+
+## Wave 7 gate (2026-12-01, `zkminer/metal` at `f76993bf8`): net A/B against the W7 start `acde45312`
+
+W7 merged four items: LH1 (leaf hash, `96d2f582a`), O5 (fused LogUp-GKR device sumcheck, `cab5c6a41`), WH1 (eager
+commit, `5bdaa9541`) and O3 (vec4 bivariate zerocheck, `f76993bf8`). IT1 (idle trim) was **not merged** (its merge
+gate failed the strict `metal_policy_arms` test on one comment). Gate runs on the M5 Max 36 GB, macOS 27.2.1,
+2026-12-01 04:17-05:26 local (11:17-12:26 UTC). Every timed run was under exclusive `gpu-run --huge` with memguard
+running (no action). **Quiet machine**: no other agent or build during the timed runs; the top CPU users at each lock
+were the two system daemons (`audiomxd` ~0.7, `configd` ~0.4 cores). The 1-minute load at the scored lock starts was
+2.3-5.9 (2^28 old-1 7.5, decaying from this gate's 70 s build; its proofs match the other old processes). Old = a
+release server built from `acde45312` in a separate scratch target (`scratch/sp1/W7/GATE/target`, deleted after the
+runs), sha1 `ade72f95a186`. New = the merged tree's server (`target-merge`, sha1 `5d33ca20c745`, the same binary as
+merge-O3's `server-post`). Both arms use the same client (V8's `metal_worker_bench`, sha1 `f7d38840f5d6`). 2^28 =
+`--no-budget`, `GPU_RUN_SP1_CEILING=0` (28.08 GiB budget, arena on by `hw.memsize`); 16 GiB = `--budget 16G` with
+`SP1_METAL_POOL_ARENA=0` (a 24 GB Mac's defaults). Logs and scripts: `scratch/sp1/W7/GATE/` (`GATE.log` is the index).
+
+### W7.1 Worker scoring benchmark (`stark_secs`, zkop-mix(3202) compressed, 50,007,139 cycles)
+
+Per setting: one old warm-up process (discarded), then old new / new old / old new, 3 processes per arm with 3 scored
+proofs each.
+
+| setting | old `acde45312` median (range, n) | new `f76993bf8` median (range, n) | new vs old | M c/s old → new | GPU-resident peak old / new | `phys_footprint` lifetime max old / new |
+|---|---|---|---|---|---|---|
+| 2^28 (36 GB tier) | 11.998 s (11.967-12.111, 9) | **11.300 s** (11.278-11.459, 9) | **-5.82 %** | 4.168 → **4.425** | 13.56-13.58 / 13.56-13.58 GiB | 16.04-16.10 / 16.05-16.08 GiB |
+| 16 GiB budget, arena off (24 GB tier) | 19.730 s (19.684-19.813, 9) | **18.551 s** (18.519-18.627, 9) | **-5.98 %** | 2.535 → **2.696** | 12.73 / 12.73-12.74 GiB | 14.85-15.10 / 14.87-15.11 GiB |
+
+Per-process medians: 2^28 old 11.997 / 12.001 / 11.983, new 11.301 / 11.278 / 11.293; 16 GiB old 19.739 / 19.703 /
+19.725, new 18.525 / 18.608 / 18.536. Every new proof is faster than every old proof at both settings. The product of
+the items' merge-gate deltas (LH1 -0.79 %, O5 -1.69 %, WH1 -0.06 %, O3 -3.17 % at 2^28) is -5.6 %, in line with the
+net -5.82 %. The 16 GiB tier now scores 2.70 M c/s, at PLAN §8's M-3 target (~18.5 s, 2.7 M c/s).
+
+Peaks against the tier figures (P4): GPU-resident is inside both tiers. The 2^28 `phys_footprint` lifetime max
+reaches 16.08 (new) and 16.10 (old) GiB, 0.01-0.03 GiB above the 16.01-16.07 band, in **both** arms: base drift
+already seen at every W7 merge, not a W7 change (no W7 item allocates more). One profiled 16 GiB new process reached
+15.12 GiB (unprofiled max 15.11). The tier figures are unchanged (owner decision, PLAN E-W7-6).
+
+### W7.2 Host waits and GPU idle by cause (one profiled process per arm, `SP1_METAL_PROFILE=1`, `SP1_METAL_TIMELINE`, scored proofs 1-3)
+
+| | 2^28 old | 2^28 new | 16 GiB old | 16 GiB new |
+|---|---|---|---|---|
+| host waits per proof (blocked s) | 3,435-3,437 (11.14-11.25) | 3,435-3,437 (10.45-10.51) | 6,759 (16.58-16.61) | 6,759 (15.34-15.35) |
+| GPU busy per proof | 10.53-10.61 s | **9.97-10.02 s** | 15.69-15.70 s | **14.73-14.74 s** |
+| GPU idle per proof | 1.441-1.475 s (12.0-12.2 %) | **1.343-1.385 s** (11.9-12.1 %) | 3.988-4.036 s (20.2-20.5 %) | **3.796-3.870 s** (20.5-20.8 %) |
+| idle: host waits (readbacks) | 1.194-1.212 s | **1.066-1.074 s** | 3.374-3.406 s | **3.075-3.124 s** |
+| idle: host busy (tracegen, setup, glue) | 0.152-0.162 s | 0.181-0.208 s | 0.604-0.656 s | 0.714-0.741 s |
+| idle: residency-set commits | 0.070-0.095 s | 0.067-0.087 s | 0 | 0 |
+
+The largest single idle gaps per proof at 2^28 (new, proof 2): core `basefold_query` readbacks 0.18 s (55 gaps), the
+between-shard hand-off (`after_shard`, one gap) 0.14 s, LogUp-GKR per-round readbacks 0.26 s (lift + core, ~2,600
+gaps of ~100 us), lift `tracegen_device` host 0.10 s, one residency commit 0.075 s. Host-busy idle grows slightly in
+the new tree (+0.03-0.05 s at 2^28, +0.11 s at 16 GiB): eager commit (WH1) moves some of the former wait time to the
+host side; the total idle still falls.
+
+Kernel GPU time per proof at 2^28 (new, `SP1_GPU_KERNEL_PROFILE`, proofs 2-4): **9.88 s** (10.41 s at the LH1 tip, O5's note).
+Top: `leaf_hash_merkle_tree_koala_bear_16` 2.386 s (24.1 %), `fri_window_partial` 0.834, zerocheck `ext_128` 0.575,
+`bivariate_vec4` 0.521, `logup_gkr_fix_and_sum_circuit_layer_device_round` 0.412, `compress_merkle_tree` 0.405,
+`logup_gkr_two_round_sum_circuit_layer` 0.356, `logup_gkr_populate_last_circuit_layer` 0.340, `kb_ntt_dif_tile` 0.327,
+`jagged_two_round_fix_and_sum` 0.275 s (`prof/kp28-new.txt`).
+
+### W7.3 Groth16 through the worker path (B6's `metal_worker_zkop_mix_compressed_and_groth16`, 2^28)
+
+`SP1_B6_REPEAT=3` per process, round 0 discarded as the in-process warm-up; processes in the order new old new old new old new, then
+`SP1_METAL_EAGER_COMMIT=0` new, new, `SP1_METAL_EAGER_COMMIT=0` new (5 default new, 3 old), every round verified, public values equal, 356-byte seal accepted. gnark phase = from the server's
+"released the GPU prover's cached memory" line to the helper's "lifetime peak" line. Group bound = helper lifetime
+peak + the server's `phys_footprint` at the Groth16 proof's end. Medians (ranges).
+
+| | old `acde45312` (n = 6) | new `f76993bf8` (n = 10) | new vs old |
+|---|---|---|---|
+| **E2E Groth16 job** (client) | 25.348 s (25.10-25.91) | **24.655 s** (24.32-25.45) | **-2.7 %** |
+| compressed `stark_secs` in the same rounds | 12.183 (12.15-12.23) | 11.486 (11.47-11.60) | -5.7 % |
+| wrap by difference | 13.162 (12.88-13.76) | 13.175 (12.84-13.86) | +0.1 % |
+| gnark phase | 5.338 (5.31-5.42) | 5.366 (5.23-5.83) | +0.5 % (median; see below) |
+| "Generating proof" | 4.138 (4.12-4.23) | 4.145 (4.08-4.64) | +0.2 % |
+| helper lifetime peak | 14.455 (14.37-14.62) | 14.410 (13.91-14.64) GiB | |
+| server `phys_footprint` at the Groth16 end | 5.195 GiB | 5.190 GiB | |
+| **group bound** | 19.645 (19.57-19.82) | **19.605** (19.10-19.83) GiB | -0.04 GiB |
+
+The new tree's gnark phase is bimodal: 6 of 10 rounds at 5.23-5.39 s, 4 at 5.56-5.83 s, against 5.31-5.42 s for all 6
+old rounds. With `SP1_METAL_EAGER_COMMIT=0` on the new server (2 processes, 4 rounds) it was 5.30 / 5.36 / 5.72 /
+5.31 s, so the slow rounds are not shown to come from eager commit (WH1's only change on the helper's path). The
+median is +0.5 %, inside P3's 3 % stage limit, and the job is faster; recorded as a lead. Single rounds of both arms
+reach a 19.82-19.83 GiB group bound (helper peak 14.62-14.64 GiB) against the accepted ~19.6 GiB (E-W6b-9): the
+same helper variance on both trees.
+
+### W7.4 Correctness at the gate
+
+- **Deterministic grind** (`T2P_DET=1 t2p.sh compress-metal zkop`, the CPU golden `compress-cpu-det/proof.bin`
+  sha256 `cddc8cbb...`): the compressed zkop proof is **accepted (bytes equal to the golden) on both `acde45312` and
+  `f76993bf8`**, so the two trees' compressed proofs are byte-equal. 13,921 events, transcripts and verdicts equal;
+  the Metal transcript sha256 is `69e9fb47...` on both (unchanged since W6).
+- **`sp1-gpu-sys` suite** (`t3_status.sh --only`, two groups): **410 pass, 0 fail, 73 ignored** (W6b gate 403 / 0 /
+  68; W7's LH1, O5 and O3 tests). One test (`free_live_blocks`) went over the `--light` budget and passed under the
+  exclusive re-run.
+- **`make metal-gates`**, split per setting, `SP1_METALLIB` = the merged build's
+  `target-merge/release/build/sp1-gpu-sys/91697eb10163b138/out/sp1_gpu.metallib` (sha256 `f5b7e9fceb9a3981...`):
+  **PASS** (six settings, loops, prod; prod "identical to the O2 kernels library built here"). `metal_audit`: 270
+  kernels, **`sbar=0`**, tg 0, lane 0, simd32 0, i128 0.
+- Not re-run at this gate, covered at the item merges: the `SP1_GPU_BACKEND=none` and Linux-cross checks, Groth16
+  fixed-randomness bytes (no W7 item touches Groth16 code), race-mode T2′, full T3.
+
+### W7.5 Sustained run (16 back-to-back compressed proofs in one server, 2^28) and idle after `Destroy`
+
+One server (new), `SP1_V8_REPEAT=4` (4 × [zkop-mix(200) warm-up + 3 scored zkop-mix(3202)]), all 16 verified,
+`SP1_V8_IDLE_SECS=15`, `SP1_METAL_MEM_SAMPLE_MS=200`, `pmset -g therm` every 5 s; load 2.1 at start, 1.9 at end
+(`o12/o12-new.log`).
+
+| | value |
+|---|---|
+| `stark_secs`, 12 scored proofs in order | 11.409 11.288 11.291 / 11.310 11.309 11.300 / 11.295 11.303 11.349 / 11.313 11.317 11.308 |
+| drift | first-3 median 11.291 s, last-3 median 11.313 s (+0.2 %); range 11.288-11.409 s (1.1 %): **none** |
+| `phys_footprint` at proof end (scored) | 15.78-15.79 GiB, no trend |
+| `phys_footprint` lifetime max | 16.03 GiB (proof 1) → 16.05 (proof 2) → 16.06 (proof 5) → 16.07 (proof 14) |
+| GPU-resident peak | 13.56 GiB from proof 1, flat |
+| thermal | `pmset`: no thermal or performance warning in 34 / 34 samples |
+| **idle after `Destroy`** | 16 keys destroyed: 15.79 → 10.65 GiB within 0.2 s, **settled at 10.35 GiB** after 1.9 s (GPU-resident 9.56 GiB), flat for 13 s (W6b gate, arena off: 11.29 GiB) |
+
+**After IT1's idle trim (informational; IT1 is not merged).** IT1's branch server (`scratch/sp1/W7/IT1/bin/server-r1c`,
+sha1 `169d24c77f65`, IT1 at `8ed10ec0e` on base `96d2f582a`), one process, `SP1_V8_IDLE_SECS=12`, default trim
+(30 s, 1 s with no key): the trim fired 1.2 s after the last `Destroy`, released 3.76 GiB in 13.3 ms; **GPU-resident
+9.58 → 5.82 GiB, `phys_footprint` 10.37 → 6.60 GiB** (`o12/it1trim-28.log`). This matches IT1's own figures.
