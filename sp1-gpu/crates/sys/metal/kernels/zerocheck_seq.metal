@@ -410,3 +410,243 @@ template [[host_name("zerocheck_fused_sequential_bivariate_kb_64_kernel")]] kern
 template [[host_name("zerocheck_fused_sequential_bivariate_kb_128_kernel")]] kernel void zerocheck_fused_sequential_bivariate<128>(
     constant FusedBivParams& p [[buffer(0)]], SP1_SMEM_ARG, SP1_FAULT_ARG,
     SP1_KERNEL_INDEX_ARGS);
+
+// ---------------------------------------------------------------------------------------------
+// Node-vectorised fused first two rounds: zerocheck_fused_sequential_bivariate_vec<G, MAX_REGS>
+// (sequential.cu:617-781; O3, docs/metal-port/notes/O3.md)
+// ---------------------------------------------------------------------------------------------
+
+// The same sums as `zerocheck_fused_sequential_bivariate`, but each register carries G grid nodes,
+// so a chunk's bytecode is decoded 12 / G times per quadruple instead of 12 times, and each leaf's
+// four trace values are loaded once per pass and interpolated to all G nodes. The 12 / G passes of
+// a tile run in 12 / G adjacent blocks (block NP tile + pass), as on CUDA. Every node value is
+// formed by the same field operations as in the scalar kernel and the sums are exact field sums,
+// so the partials are bit-identical to it.
+//
+// Translation:
+// - CUDA's `NodeVec<G>` register file is `felt_t regs[MAX_REGS][G]`: the first index is the
+//   run-time register (masked to the tier, FAULT_INDEX above it, as the scalar kernel), the second
+//   a compile-time node index of a fully unrolled loop. The per-node accumulators (`acc`,
+//   `thread_acc`), the previous value and the current value are G-element private arrays indexed
+//   only by those unrolled loops, so they live in registers; no function receives any of them
+//   (all helpers take and return scalars), which keeps the R17 shape out (PLAN 4.4).
+// - The node coefficients are read once per block from `bivariate_node(e0 + g)`.
+// - Reductions: one `zc_block_reduce` per node in node order, with CUDA's block.sync() between.
+//
+// Grid (NP n_tiles, 1, 1) with NP = 12 / G: writes partials[12 tile + e0 + g].
+template <int G, uint MAX_REGS>
+kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p [[buffer(0)]],
+                                                     SP1_SMEM_ARG, SP1_FAULT_ARG,
+                                                     SP1_KERNEL_INDEX_ARGS) {
+    static_assert((MAX_REGS & (MAX_REGS - 1)) == 0, "register tiers are powers of two");
+    static_assert(BIVARIATE_NUM_NODES % G == 0, "G must divide the node count");
+    constexpr uint NP = uint(BIVARIATE_NUM_NODES / G);
+    const sp1::fault f = SP1_FAULT;
+    // Uniform per launch.
+    if (!f.check(blockDim.y == 1 && blockDim.z == 1, sp1::FAULT_SHAPE)) {
+        return;
+    }
+    const uint block_size = blockDim.x;
+    const uint tile = blockIdx.x / NP;
+    const int e0 = int(blockIdx.x - NP * tile) * G;
+    const BlockDispatch disp = p.dispatch[tile];
+    const ChunkStatic stc = p.chunk_static[disp.chunk_id];
+    const ChipLayout lay = p.chip_layouts[stc.chip_idx];
+    const device felt_t* consts = stc.consts;
+    const device felt_t* trace = p.trace_data;
+    const ext_t lambda = p.powers_of_lambda[stc.chip_idx];
+
+    BivariateNode nodes[G];
+    ext_t thread_acc[G];
+#pragma unroll
+    // @sp1-loop: unrolled over the G nodes of this pass (compile-time trip count), no call
+    for (int g = 0; g < G; g++) {
+        nodes[g] = bivariate_node(e0 + g);
+        thread_acc[g] = ext_t::zero();
+    }
+    felt_t regs[MAX_REGS][G];
+    bool bad_reg = false;
+    bool bad_op = false;
+
+    const uint quad_limit = 1u << p.rest_point_dim;
+    const uint quad_end = disp.row_offset + disp.n_rows;
+
+    // @sp1-loop: block-stride over the tile's quadruples; by-value accumulators, inlined helpers only
+    for (uint quad_idx = disp.row_offset + threadIdx.x; quad_idx < quad_end;
+         quad_idx += blockDim.x) {
+        // Quadruples at or above the eq range contribute nothing; skip the bytecode.
+        if (quad_idx >= quad_limit) {
+            continue;
+        }
+        const ext_t w = p.partial_lagrange[quad_idx] * lambda;
+        // Rows 2 and 3 of a chip's last quadruple can be missing (heights are even).
+        const bool full_quad = ((quad_idx << 2) | 3u) < lay.height;
+
+        ext_t acc[G];
+        // The previous instruction's values as raw Montgomery words: a `uint` array has no
+        // constructor, so no -O0 constructor loop initialises it (the R17 tier-A shape, PLAN 4.4).
+        uint prev[G];
+#pragma unroll
+        // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+        for (int g = 0; g < G; g++) {
+            acc[g] = ext_t::zero();
+            prev[g] = 0u;  // felt_t::zero()
+        }
+        uint k = 0;
+        uint next = stc.n_asserts != 0 ? uint(stc.assert_pos[0]) : 0xffffffffu;
+        // @sp1-loop: R17-shaped bytecode interpreter (runtime-indexed private regs), no call; stress-tested
+        for (uint i = 0; i < stc.n_instrs; i++) {
+            const DagInstr instr = stc.instrs[i];
+            const uint fl = instr._pad;
+            const uint a = instr.a;
+            const uint b = instr.b;
+            const uint ra = a & (MAX_REGS - 1u);
+            const uint rb = b & (MAX_REGS - 1u);
+            const bool a_prev = (fl & DAG_FLAG_A_PREV) != 0;
+            const bool b_prev = (fl & DAG_FLAG_B_PREV) != 0;
+            felt_t x[G];
+            switch (instr.opcode) {
+            case BC_LOAD_LEAF: {
+                const LeafRef leaf = stc.leaves[a];
+                const ulong base =
+                    (leaf.source == LEAF_SOURCE_MAIN_LOCAL) ? lay.main_ptr : lay.preprocessed_ptr;
+                const ulong qb = base + ulong(leaf.col) * ulong(lay.height) + (ulong(quad_idx) << 2);
+                const felt_t r00 = trace[qb];
+                const felt_t r01 = trace[qb + 1];
+                felt_t r10 = felt_t::zero();
+                felt_t r11 = felt_t::zero();
+                if (full_quad) {
+                    r10 = trace[qb + 2];
+                    r11 = trace[qb + 3];
+                }
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), scalar helper only
+                for (int g = 0; g < G; g++) {
+                    x[g] = bivariate_interp(r00, r01, r10, r11, nodes[g]);
+                }
+                break;
+            }
+            case BC_LOAD_CONST: {
+                const felt_t c = consts[a];
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    x[g] = c;
+                }
+                break;
+            }
+            case BC_LOAD_PUBLIC: {
+                const felt_t c = p.public_values[stc.publics[a]];
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    x[g] = c;
+                }
+                break;
+            }
+            case BC_ADD_F:
+            case BC_SUB_F:
+            case BC_MUL_F: {
+                bad_reg = bad_reg || (!a_prev && a >= MAX_REGS) || (!b_prev && b >= MAX_REGS);
+                const uint op = instr.opcode;
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
+                    const felt_t vb = b_prev ? felt_t(prev[g]) : regs[rb][g];
+                    x[g] = (op == BC_ADD_F) ? (va + vb) : (op == BC_SUB_F) ? (va - vb) : (va * vb);
+                }
+                break;
+            }
+            case BC_MUL_CONST: {
+                bad_reg = bad_reg || (!a_prev && a >= MAX_REGS);
+                const felt_t c = consts[b];
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
+                    x[g] = va * c;
+                }
+                break;
+            }
+            case BC_NEG_F: {
+                bad_reg = bad_reg || (!a_prev && a >= MAX_REGS);
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
+                    x[g] = felt_t::zero() - va;
+                }
+                break;
+            }
+            default: {
+                // Rust/MSL bytecode drift (CUDA traps).
+                bad_op = true;
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    x[g] = felt_t::zero();
+                }
+                break;
+            }
+            }
+            if (!(fl & DAG_FLAG_NO_STORE)) {
+                bad_reg = bad_reg || uint(instr.out) >= MAX_REGS;
+                const uint ro = uint(instr.out) & (MAX_REGS - 1u);
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    regs[ro][g] = x[g];
+                }
+            }
+#pragma unroll
+            // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+            for (int g = 0; g < G; g++) {
+                prev[g] = x[g].val;
+            }
+            // @sp1-loop: the asserts rooted at instruction i; by-value field elements, no call
+            while (i == next) {
+                const ext_t alpha = p.powers_of_alpha[stc.chip_alpha_offset + stc.assert_alphas[k]];
+#pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+                for (int g = 0; g < G; g++) {
+                    acc[g] += alpha * x[g];
+                }
+                k++;
+                next = k < stc.n_asserts ? uint(stc.assert_pos[k]) : 0xffffffffu;
+            }
+        }
+#pragma unroll
+        // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
+        for (int g = 0; g < G; g++) {
+            thread_acc[g] += acc[g] * w;
+        }
+    }
+    if (bad_reg) {
+        f.raise(sp1::FAULT_INDEX);
+    }
+    if (bad_op) {
+        SP1_TRAP(f);
+    }
+
+    SP1_EXTERN_SHARED(ext_t, shared);
+#pragma unroll
+    // @sp1-loop: unrolled over the G nodes (compile-time trip count); one block reduction per node
+    for (int g = 0; g < G; g++) {
+        const ext_t block_sum = zc_block_reduce(sp1_thread_rank, block_size, thread_acc[g], shared);
+        if (sp1_thread_rank == 0) {
+            p.partials[tile * uint(BIVARIATE_NUM_NODES) + uint(e0 + g)] = block_sum;
+        }
+        // The next node's reduction reuses `shared` (CUDA's block.sync()).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// @sp1-kernel zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel args=ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,u32,ptr simd32
+template [[host_name("zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel")]] kernel void zerocheck_fused_sequential_bivariate_vec<2, 128>(
+    constant FusedBivParams& p [[buffer(0)]], SP1_SMEM_ARG, SP1_FAULT_ARG,
+    SP1_KERNEL_INDEX_ARGS);
+// @sp1-kernel zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel args=ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,u32,ptr simd32
+template [[host_name("zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel")]] kernel void zerocheck_fused_sequential_bivariate_vec<4, 128>(
+    constant FusedBivParams& p [[buffer(0)]], SP1_SMEM_ARG, SP1_FAULT_ARG,
+    SP1_KERNEL_INDEX_ARGS);
