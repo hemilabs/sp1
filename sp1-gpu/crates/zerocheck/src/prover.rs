@@ -3050,7 +3050,7 @@ fn launch_chunk_into<K: Field>(
 fn bivariate_nodes_per_pass() -> u32 {
     static G: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *G.get_or_init(|| {
-        // Metal arm (docs/metal-port/PLAN.md H3, I3b): `bivariate_nodes_per_pass_for` keeps G = 1.
+        // Metal arm (docs/metal-port/PLAN.md H3, O3): `bivariate_nodes_per_pass_for` (G = 4).
         let backend = sp1_gpu_cudart::sys::BACKEND;
         let requested = std::env::var("SP1_GPU_ZEROCHECK_BIV_G").ok().and_then(|v| v.parse().ok());
         bivariate_nodes_per_pass_for(backend, requested)
@@ -3061,34 +3061,23 @@ fn bivariate_nodes_per_pass() -> u32 {
 /// `requested`.
 fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
     let default = bivariate_nodes_per_pass_default(backend);
-    let g = requested
+    // Metal arm (docs/metal-port/PLAN.md H3, O3): Metal has the scalar tiered kernels (G = 1) and
+    // the node-vectorised `_bivariate_vec{2,4,12}` kernels (O3), as CUDA, so every G is honoured.
+    requested
         .filter(|g| [1, 2, 4, 12].contains(g))
         // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
         // keccak / recursion shards (kr/zerocheck harness).
-        .unwrap_or(default);
-    // Metal arm (docs/metal-port/PLAN.md H3, I3b; E-W1-12): Metal has only the scalar tiered
-    // bivariate kernels (G = 1); the node-vectorised `_bivariate_vec{2,4,12}` kernels are not
-    // ported (PAR4), so any other G would launch an unported kernel. The override is ignored.
-    if backend == "metal" && g != 1 {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!(
-                "SP1_GPU_ZEROCHECK_BIV_G={g} ignored: Metal has only the scalar bivariate \
-                 zerocheck kernels (docs/metal-port/PLAN.md PAR4)"
-            )
-        });
-        return default;
-    }
-    g
+        .unwrap_or(default)
 }
 
-/// The default of [`bivariate_nodes_per_pass`] on `backend`: 4 (CUDA, HIP, SYCL).
+/// The default of [`bivariate_nodes_per_pass`] on `backend`: 4 (CUDA, HIP, SYCL, and Metal since
+/// O3).
 fn bivariate_nodes_per_pass_default(backend: &str) -> u32 {
     match backend {
-        // Metal arm (docs/metal-port/PLAN.md H3, I3b): 1, the generic tiered bivariate kernels
-        // (32/64/128). I3b did not port `vec4`; whether to port and measure it (and then make this
-        // 4) is handed to I3d/W6 (docs/metal-port/notes/I3b.md, PAR4).
-        "metal" => 1,
+        // Metal arm (docs/metal-port/PLAN.md H3, O3): 4, CUDA's default. The vec4 kernel took the
+        // bivariate kernel time of a zkop-mix proof from 0.87 s (G = 1, I3b) down; measurements in
+        // docs/metal-port/notes/O3.md.
+        "metal" => 4,
         _ => 4,
     }
 }
@@ -4379,19 +4368,16 @@ mod tests {
         }
         assert!(!uniform_kernels_available_for("metal"));
         assert_eq!(backend_max_fused_regs("metal"), Some(128));
-        assert_eq!(bivariate_nodes_per_pass_default("metal"), 1);
+        assert_eq!(bivariate_nodes_per_pass_default("metal"), 4);
 
-        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on CUDA, HIP and SYCL; on Metal only
-        // G = 1 exists, so every other request falls back to it.
-        for backend in ["cuda", "hip", "sycl"] {
+        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on every backend (Metal since O3, which
+        // ported the `_bivariate_vec{2,4,12}` kernels); anything else falls back to the default.
+        for backend in ["cuda", "hip", "sycl", "metal"] {
             assert_eq!(bivariate_nodes_per_pass_for(backend, None), 4);
             for g in [1, 2, 4, 12] {
                 assert_eq!(bivariate_nodes_per_pass_for(backend, Some(g)), g);
             }
             assert_eq!(bivariate_nodes_per_pass_for(backend, Some(3)), 4);
-        }
-        for g in [None, Some(1), Some(2), Some(3), Some(4), Some(12)] {
-            assert_eq!(bivariate_nodes_per_pass_for("metal", g), 1, "{g:?}");
         }
 
         assert!(coop_code_in_lds_for("cuda"));
@@ -4433,7 +4419,7 @@ mod tests {
         assert_eq!(coop_max_phys() == 0, metal);
         if metal {
             assert_eq!(unsafe { zerocheck_coop_smem_cap() }, 32 * 1024);
-            assert_eq!(bivariate_nodes_per_pass_default(sp1_gpu_cudart::sys::BACKEND), 1);
+            assert_eq!(bivariate_nodes_per_pass_default(sp1_gpu_cudart::sys::BACKEND), 4);
             assert!(!rdna_defaults());
             // The one shape a zero-slot cap would still admit without the `> 0` guard.
             let chunk = ChunkStaticC {
