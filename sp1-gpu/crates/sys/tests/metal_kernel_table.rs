@@ -65,8 +65,8 @@ fn abi_coverage() {
     assert!(ok, "{out}");
     // The counts are part of the audit; check the summary lines too.
     for line in [
-        "getters_declared: 277",
-        "getters_live: 181",
+        "getters_declared: 278",
+        "getters_live: 182",
         "runtime_fns: 49",
         "runtime_statics: 4",
         "entry_points: 10",
@@ -102,9 +102,10 @@ fn table_is_sorted_and_counts_match_the_plan() {
     // T3's test_cut fix plus those two (177; notes/X2.md). X5 adds four test-only transcript-replay
     // getters (273 declared, live unchanged; notes/X5.md). O6 adds the Metal-only FRI codeword fold
     // (274 declared, 178 live) and, in its fix round 1, three query-window kernels (277 declared,
-    // 181 live; notes/O6.md).
-    assert_eq!(KERNEL_COUNT, 277);
-    assert_eq!(KERNELS.iter().filter(|k| k.usage == KernelUsage::Live).count(), 181);
+    // 181 live; notes/O6.md). W7 O5 adds the Metal-only LogUp-GKR interactions-rounds kernel (278
+    // declared, 182 live; notes/O5.md).
+    assert_eq!(KERNEL_COUNT, 278);
+    assert_eq!(KERNELS.iter().filter(|k| k.usage == KernelUsage::Live).count(), 182);
     let live_unported = KERNELS
         .iter()
         .filter(|k| k.usage == KernelUsage::Live && k.status == KernelStatus::Unported)
