@@ -90,7 +90,7 @@ The `batch_coset_dft` / `sppark_init` / `dft_init_twiddles` placeholder row was 
 | Zerocheck wave-uniform kernels (`SP1_GPU_ZEROCHECK_UNIFORM`) | off by default, env-selectable | off; env ignored with a warning | PAR4 |
 | Zerocheck cooperative kernels (coop, coop-wide) | chosen per chunk (96 KiB cap) | never chosen (32 KiB cap, `coop_max_phys = 0`) | PAR4 |
 | Zerocheck interpreter tiers 256/512/1024 | available | host assert max_reg ≤ 128 (measured 94) | PAR4 |
-| Zerocheck bivariate G default (`SP1_GPU_ZEROCHECK_BIV_G`) | 4 (vec4) | 1 (generic tiered), env honoured | I3b (measure vec4), PAR4 ; **W2 gate: I3b set Metal to 1 (generic tiered), other values ignored with a warning; vec kernels PAR4, vec4 measurement W6/O3** |
+| Zerocheck bivariate G default (`SP1_GPU_ZEROCHECK_BIV_G`) | 4 (vec4) | **4 (vec4, O3)**; G = 1 and 2 honoured; G = 12 falls back to 4 with a warning (vec12 not ported, PAR4) | I3b (measure vec4), PAR4 ; **W2 gate: I3b set Metal to 1 (generic tiered), other values ignored with a warning; vec kernels PAR4, vec4 measurement W6/O3** ; **W7 gate: O3 (`f76993bf8`) ports vec2/vec4 and makes vec4 the Metal default on every GPU family (bivariate kernel -41 % per proof); `SP1_GPU_ZEROCHECK_BIV_G=1` restores the scalar kernel** |
 | Zerocheck tuned/untuned defaults (coop-wide 0, min cost 300) | untuned | untuned (= CUDA) | none |
 | LogUp-GKR `fill_grid_one_wave` cap (`SP1_GPU_REDUCE_BLOCKS_PER_SM`) | 1 block per SM | uncapped (assumed better: 32 cores) | W6 measurement (A/B switch) |
 | LogUp-GKR device rounds | 1 | 0 (host rounds) | I2c ; **W2 gate: I2c ported them, default still 0 on Metal (opt-in `SP1_METAL_GKR_DEVICE_ROUNDS=1`), flip waits on P1-M14 (I2c row, §1b)** |
@@ -665,6 +665,32 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 | Kernel fault message "launch N" | n/a | N counts the stream's launches since its last batched commit, the same N as without eager commit (the stream carries the launches of its eagerly committed command buffers); when the faulting launch is in an eagerly started command buffer the message reads "launch N since the stream's last batched commit; i of its eagerly started command buffer" | none (diagnostic text) |
 | `SP1_METAL_PROFILE` report | n/a | gains `eager_flushes=` at the end of each line | none |
 
+### LH1 (`notes/LH1.md`, W7, merged at `96d2f582a`; leaf hash; added at the W7 gate from the note)
+
+| Feature | CUDA / HIP / SYCL | Metal (LH1) | Parity item |
+|---|---|---|---|
+| KB16 one-thread permutation | `poseidon2_kb31_16` reduced Montgomery | adds lazy partial-round S-box outputs and a lazy external layer before the partial rounds; the internal layer's REDC quotient uses `MU << k` constants; same words | none (bit-identical) |
+| Leaf hash offsets | 64-bit | 32-bit when (widths + 8) · 2^h < 2^32 and stride < 2^31, else 64-bit (the old loop, unchanged; no test shape takes it any more); same words | none (bit-identical) |
+
+### O5 (`notes/O5.md`, W7, merged at `cab5c6a41`; LogUp-GKR device sumcheck; added at the W7 gate from the note)
+
+| Feature | CUDA / HIP / SYCL | Metal (O5) | Parity item |
+|---|---|---|---|
+| GKR device-round finalize transcript | n/a (CUDA has host rounds) | `WarpDuplex::round_observe_sample_ext`: 2–3 closed-form duplexings on a rolled quad permutation; same state and sample as `observe_exts_sample_ext` | none (bit-identical) |
+| GKR interactions-layer device rounds | n/a | `logup_gkr_interactions_rounds`: all remaining rounds and the last fix in one threadgroup when the layer has at most 2^14 values (`SP1_METAL_GKR_FUSED_ROUNDS=0` restores the per-round launches); same words. Device rounds stay on by default on "Apple M5 Max" only (E-W6b-11) | none (bit-identical) |
+
+### O3 (`notes/O3.md`, W7, merged at `f76993bf8`; node-vectorised bivariate zerocheck; added at the W7 gate from the note)
+
+The note's first row (§1 "Zerocheck bivariate G default") is applied in §1; the §2 row on `SP1_GPU_ZEROCHECK_BIV_G=2/4/12` is annotated there.
+
+| Feature | CUDA / HIP / SYCL | Metal (O3) | Parity item |
+|---|---|---|---|
+| Node-vectorised bivariate kernels `_bivariate_vec{2,4,12}` (PAR4 list) | vec2, vec4, vec12 | **vec2 and vec4 ported (O3)**; vec12 not ported (under shader validation some blocks left their partials unwritten, cause not established; same speed as vec4). The generated §3 table still lists the vec2/vec4 getters as unported until it is regenerated | PAR4 (vec12, uniform variants) |
+| Bivariate interpreter accumulation order (§2 I3b row) | G accumulators per pass, reduced after the row loop | unchanged for the scalar G = 1 kernel; the vec kernels use CUDA's order (G per-pass accumulators in unrolled private arrays) | none |
+| vec kernels' previous-value register | `NodeVec<G> prev` | raw Montgomery words `uint prev[G]` (no -O0 constructor loop; same values) | none |
+| vec4 default on GPU families other than the M5 Max | n/a | on everywhere by design (2 KiB private array, as the shipping ext_128 kernel); correctness and speed measured on the M5 Max only | owner pack: `metal_o3` and `o3_bivariate_timings` on M1-M4 / M5 / M5 Pro |
+| T3 `tests::test_zerocheck_real_traces` | – | passes (26/26 lib tests; needs an exclusive `gpu-run`, the 2 GiB `--light` cap refuses a 0.74 GiB allocation) | none |
+
 ## 2. Rows from the W1 reviews
 
 These deviations were found by the W1 reviewers and recorded in the merge results, not in the item notes.
@@ -677,7 +703,7 @@ now.
 | Full-warp `__shfl_{down,up,xor}_sync` with delta or mask ≥ 32 | only bits [4:0] are used | passed to MSL unmasked; the result is unspecified. The segmented forms clamp with `min(delta, 31)`. No call site passes 32 or more. | F3 follow-up (mask with `& 31`) | F3 review |
 | Device `printf` arguments | evaluated | not evaluated (`#define printf(...) ((void)0)`), so side effects in the arguments are lost | approved exception (PLAN 4.11); `TRANSLATION.md` should say this | F3 review |
 | Fault-word timing | `assert` aborts | the fault is raised at the check (F3), whereas PLAN 4.11 says "OR once per thread at kernel end". The outcome is the same and the change is safer. | none; recorded as erratum E-W1-11 | F3 review |
-| `SP1_GPU_ZEROCHECK_BIV_G=2/4/12` | selects the vec2/vec4/vec12 bivariate kernels | still honoured on Metal and selects kernels that are not ported. The launch or PSO check fails loudly. (`SP1_GPU_ZEROCHECK_UNIFORM`, by contrast, is ignored on Metal.) | I3b / PAR4: filter to ported values on Metal | H3 review ; **W2 gate: closed by I3b (filtered to 1 on Metal)** |
+| `SP1_GPU_ZEROCHECK_BIV_G=2/4/12` | selects the vec2/vec4/vec12 bivariate kernels | still honoured on Metal and selects kernels that are not ported. The launch or PSO check fails loudly. (`SP1_GPU_ZEROCHECK_UNIFORM`, by contrast, is ignored on Metal.) | I3b / PAR4: filter to ported values on Metal | H3 review ; **W2 gate: closed by I3b (filtered to 1 on Metal)** ; **W7 gate: superseded by O3: G = 1, 2 and 4 are honoured (vec2/vec4 ported), G = 12 falls back to 4 with a warning** |
 | Cooperative pad-adjustment kernel (`zerocheck_pad_adj_coop_kernel`) | launched by default | also launched by default on Metal, unless `SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY` is set. Its threadgroup memory is `max(coop_n_phys)*4` bytes and is not checked against 32 KiB on the host. The H3 note says the coop getters are never called on Metal, which is wrong for this kernel. | I3b (port it, or force legacy on Metal and add a PARITY row) | H3 review ; **W2 gate: I3a ported it, with a Metal-only fallback to the tiered kernel above 32 KiB (hard-coded, untested branch; §2 W2 rows)** |
 | gnark-ffi `gpu_r1cs_solver_by_default` (`groth16_bn254.rs:207,644,996`) | true only with CUDA | the non-CUDA arm returns true; harmless, because `r1cs_solver_entry_points()` is `None` on Metal. Outside the H3 scan, which covers `sp1-gpu/crates` only. | W5 (B items) | H3 review |
 | Allocator eviction for requests under 16 MiB | driver pool | the largest cached blocks are evicted first (as HIP; SYCL does not evict below 16 MiB), which can drop far more than the shortfall. Heap mode under the device scope does the same with whole heaps (200 MiB evicted where 16 MiB would do). | W6 (allocator tuning) | H1a, H1e reviews |
@@ -805,6 +831,16 @@ now.
 | Arena between proofs (`auto`) | n/a | chunks that still hold long-lived blocks (setup keys, shrink/wrap outputs) are never released: after a proof 12 chunks, 7.3-7.7 GiB, stay mapped (trimmed 0-4 GiB); also the source of the Groth16 group bound rise (19.46 → 19.6 GiB) | R1 hand-off (a lifetime hint keeping long-lived blocks out of transient chunks) | R1 review |
 | R1 note §3 / §7.1 | n/a | still describe round 1 (free arena space counted free in `cuda_mem_get_info`; arena on by default); §10 supersedes them | R1 follow-up (doc) | R1 review |
 | clippy of `sp1-sdk --test metal_worker_bench` | n/a | blocked by a pre-existing deny-by-default `uninit_vec` in `sp1-gpu-plonk/src/prover.rs:3102` (upstream code, not in the Metal port); the test builds without warnings | none here (upstream; PAR11 owns the PLONK crate) | W6b gate |
+
+### Added at the W7 gate (2026-12-01), from the W7 merge reviews and the gate runs
+
+| Feature | CUDA | Metal (merged tree `f76993bf8`) | Parity item | Found in |
+|---|---|---|---|---|
+| Idle footprint after `Destroy` (2^28 tier, arena on by `hw.memsize`) | n/a | **10.35 GiB** `phys_footprint` (GPU-resident 9.56 GiB) settled 1.9 s after the 16 keys' `Destroy` and flat for 13 s (W6b gate, arena off: 11.29). IT1's idle trim was **not merged** (strict `metal_policy_arms` failure on its comment, fix pending); on IT1's branch binary the trim takes it to 6.60 GiB (5.82 GPU-resident) | IT1 (re-merge after its comment fix) | W7 gate |
+| Sticky device fault with eager commit (M5 Max default) | the error surfaces at the next sync | a faulting command buffer that was committed eagerly finishes sooner, so the fault (right message and index) often surfaces at a later launch or flush, not first at the stream sync; CUDA semantics allow either | none (callers that assume launches return Ok until sync see Err earlier) | WH1 review |
+| Groth16 gnark phase spread (2^28, helper) | n/a | the merged tree's gnark phase median equals the W7 start's (5.37 vs 5.34 s) but is bimodal: 4 of 10 scored rounds at 5.56-5.83 s against 5.31-5.42 s for all 6 old rounds; one of 4 rounds with `SP1_METAL_EAGER_COMMIT=0` was also slow (5.72 s), so eager commit is not shown to be the cause | W8 lead (attribute the slow rounds) | W7 gate |
+| `SP1_GPU_ZEROCHECK_BIV_G=12` | selects vec12 | falls back to vec4 with a warning (vec12 not ported) | PAR4 | O3 |
+| Linux-target `cargo check` of crates whose dev-dependencies build `ring` (`sp1-gpu-zerocheck --tests`, `sp1-gpu-logup-gkr`, `sp1-gpu-server`) | n/a | cannot run on this Mac (no `x86_64-linux-gnu-gcc` for ring's C build); the `sp1-gpu-sys` and `sp1-gpu-zerocheck` lib checks pass | C1 (owner hardware / Docker) | O3, O5, IT1 merges |
 
 ## 3. Getter status (generated)
 

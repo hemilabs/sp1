@@ -2163,3 +2163,114 @@ agent; the floor is the system daemons of E-W6-9. The numbers are in `BASELINES-
   - byte-equal proofs in det mode;
   - check how zk-miner switches backends. If it keeps the SP1 server alive while RISC Zero mines, cost a full
     release (dropping the prover) as an opt-in.
+
+## Errata after Wave 7 (2026-12-01)
+
+The W7 gate ran on 2026-12-01, 04:13-05:30 local (11:13-12:30 UTC), on this fork at `f76993bf8` (the O3 merge),
+against the W7 start `acde45312`. **Verdict: PASSED.** The plan body and the earlier errata are unchanged. Logs are in
+`scratch/sp1/W7/GATE/` (`GATE.log` is the index); each item's merge log is `scratch/sp1/W7/merge-<ID>.log`. Every
+timed run was under exclusive `gpu-run --huge` with memguard running and taking no action, on a quiet machine (no
+other agent or build; the floor is the system daemons of E-W6-9; 1-minute load 2.3-5.9 at the scored lock starts).
+The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
+
+- **E-W7-1. Merged: 4 items; 1 not merged.**
+  - LH1 `96d2f582a`: leaf hash with a lazy KB16 permutation and 32-bit offsets (bit-identical).
+  - O5 `cab5c6a41`: fused multi-round LogUp-GKR interactions-layer device sumcheck with an on-device finalize
+    transcript (dispatches per 2^28 proof 48,937 → 41,416).
+  - WH1 `5bdaa9541`: eager commit of a launch on an idle stream, default on "Apple M5 Max" only (P5).
+  - O3 `f76993bf8`: node-vectorised (vec4) bivariate zerocheck kernel, default G = 4 on Metal (kernel -41 %).
+  - **IT1 (idle trim, E-W6b-16) not merged**: its merge gate (`merge-IT1.log`) failed strict
+    `metal_policy_arms` because the new backend comparison at `server/src/server.rs:78` carries a comment the
+    H3 scan does not accept. The fix is the comment only (`// Metal arm (docs/metal-port/PLAN.md H3, IT1 /
+    E-W6b-16): ...`), then a re-merge with its A/B and det runs. Every other IT1 gate passed.
+  - Each merged item passed its merge gate (metal, none and Linux-cross sys checks, strict ABI tests, fmt, an
+    interleaved A/B against the tip before it, det byte equality). PARITY rows of LH1, O5 and O3 were merged at
+    this gate (WH1's came with its merge).
+- **E-W7-2. Gate bullets, each verified on the merged tree at this gate.**
+  - **PASS: no regression (P3) as an interleaved A/B**, old `acde45312` built in a scratch target, same client,
+    3+3 processes, n = 9 per arm per setting, warm-up discarded. zkop-mix(3202) compressed `stark_secs`:
+    - 2^28: **11.998 → 11.300 s (-5.82 %)**, 4.168 → **4.425 M c/s**.
+    - 16 GiB budget, arena off: **19.730 → 18.551 s (-5.98 %)**, 2.535 → **2.696 M c/s** (PLAN §8 M-3).
+    - Host waits per proof unchanged (3,435-3,437 / 6,759); time blocked 11.2 → 10.5 s and 16.6 → 15.3 s.
+    - Groth16 job at 2^28: 25.35 → **24.66 s (-2.7 %)**; gnark phase 5.34 → 5.37 s median (+0.5 %, see E-W7-4).
+  - **PASS: determinism (P1).** In det mode the compressed zkop proof is accepted (byte-equal to the CPU golden) on
+    both trees, so the trees' compressed proofs are byte-equal; Metal transcripts identical (sha256 `69e9fb47...`).
+  - **PASS: memory (P4).** GPU-resident peaks are inside both tiers (13.56-13.58 / 12.73-12.74 GiB). The 2^28
+    `phys_footprint` lifetime max is 16.04-16.10 old and 16.05-16.08 new against the 16.01-16.07 band: the same base
+    drift every W7 merge reported, not a W7 change. 16 GiB: 14.85-15.10 old, 14.87-15.11 new (one profiled process
+    15.12). Groth16 group bound 19.645 → **19.605 GiB** median (single rounds of both arms up to 19.82-19.83). W7
+    changed no tier, shard size, pool cap, budget or 2^27/2^28 selection.
+  - **PASS: `sp1-gpu-sys` suite**: 410 pass, 0 fail, 73 ignored.
+  - **PASS: `make metal-gates`**, split per setting with `SP1_METALLIB` = the merged build's library: six settings,
+    loops and prod (prod identical to the O2 library built from the sources). `metal_audit`: 270 kernels,
+    **`sbar=0`** (E-W5-6 and the SB1 rule hold).
+  - Not re-run at this gate, covered at the item merges: cross-target and `SP1_GPU_BACKEND=none` checks, Groth16
+    fixed-randomness bytes (no W7 item touches Groth16 code), race-mode T2′, full T3.
+- **E-W7-3. Headline numbers (gate, M5 Max, shipped defaults).**
+  - `stark_secs` **11.30 s at 2^28 (4.43 M c/s)** and **18.55 s at 16 GiB (2.70 M c/s)**.
+  - GPU per proof at 2^28: busy 9.97-10.02 s, **idle 1.34-1.39 s (12 %)**: readback waits 1.07 s, host 0.18-0.21 s,
+    residency commits 0.07-0.09 s. At 16 GiB: busy 14.73 s, idle 3.80-3.87 s (20.5 %): waits 3.08-3.12 s, host
+    0.71-0.74 s.
+  - Kernel time per 2^28 proof 9.88 s; the leaf hash is still 2.39 s (24 %).
+- **E-W7-4. Sustained run and idle** (one server, 16 compressed proofs at 2^28, 12 scored, load 2.1).
+  - `stark_secs` 11.288-11.409 s; first-3 median 11.291 vs last-3 11.313 s: **no drift**. `phys_footprint` at proof
+    end 15.78-15.79 GiB; lifetime max 16.03 → 16.07 GiB by proof 14; GPU-resident 13.56 GiB flat; `pmset` no
+    thermal warning in 34 samples.
+  - **Idle after `Destroy`: 10.35 GiB** `phys_footprint` (GPU-resident 9.56), settled 1.9 s after the 16 `Destroy`s
+    (W6b gate, arena off: 11.29 GiB). IT1 is not merged, so the shipped server does not trim. On IT1's branch server
+    (informational) the trim takes it to **6.60 GiB** (GPU-resident 5.82) 1.2 s after the last `Destroy`, in 13 ms.
+  - Groth16 gnark phase: the new tree is bimodal (6 of 10 rounds 5.23-5.39 s, 4 at 5.56-5.83 s; old 5.31-5.42 s in
+    6 of 6). `SP1_METAL_EAGER_COMMIT=0` also gave one slow round of 4, so the cause is not established (lead 8).
+- **E-W7-5. Remaining leads, ranked for W8.** Ceilings at 2^28 on the merged tree (kernel profile proofs 2-4,
+  timeline proofs 1-3). They overlap; do not add them.
+  1. **Leaf hash**: 2.39 s, 24 % of GPU time (558 launches). LH1's hand-off: fuse the first compression level into
+     the leaf kernel (~0.35 s); beyond it, the NTT → leaf-hash fusion of O4's row.
+  2. **Readback waits**: 1.07 s of idle per proof (3,435 waits) at 2^28, 3.1 s (6,759) at 16 GiB. Largest: core
+     `basefold_query` 0.18 s, the between-shard hand-off 0.14 s (one gap), GKR per-round readbacks ~0.26 s. The
+     hand-off levers WH1 listed need owner decisions (E-W7-6 e).
+  3. **LogUp-GKR host-round kernels** (O5 hand-off): `populate_last` 0.34 s, `two_round_*` 0.84 s, transitions
+     0.19 s: about 1.4 s per proof, unchanged by O5.
+  4. **FRI window partial**: 0.83 s (36 launches of 23 ms); bandwidth not modelled yet.
+  5. **Zerocheck**: `ext_128` 0.57 s (a third in small late rounds at a ~376 us dispatch floor; cross-round
+     batching) and `bivariate_vec4` 0.52 s.
+  6. **24 GB tier**: O7 overlap (-6.9 %) and O11 commit-only cache (-3.5 %) stay off by E-W6b-10; re-measure on a
+     real 24 GB Mac, where the tier now sits at M-3.
+  7. **IT1 re-merge** (comment fix), then its owner decisions (E-W7-6 a).
+  8. Groth16 gnark-phase spread (E-W7-4); helper peak variance (group bound up to 19.83 GiB).
+  9. NTT (~0.75 s in `kb_ntt_dif_*`), jagged (`jagged_two_round_fix_and_sum` 0.27 s), O8 cold start, O13 zero-copy
+     trace view, O10's second queue.
+- **E-W7-6. Owner decisions needed.**
+  - **(a) IT1**, once re-merged: the 16 GiB first proof after a trim costs +0.158 s (trim's own share ~0.07 s)
+    against E-W6b-16's "under 0.1 s": accept (recommended), a longer default on that tier, or the trim off by
+    default there; and the default `SP1_METAL_IDLE_TRIM_SECS=30` (5 s floor, 1 s keyless grace).
+  - **(b) BASELINES tier bands.** The 2^28 `phys_footprint` lifetime max is 16.04-16.10 GiB on the W7 start and the
+    merged tree alike (band 16.01-16.07); the 16 GiB tier reaches 15.11-15.12 (band to 15.11); the Groth16 group
+    bound reaches 19.82-19.83 GiB in single rounds of both arms (accepted ~19.6). Widen the documented bands to the
+    measured base, or investigate. The figures were not edited (P4).
+  - **(c) O3's vec4 default on every GPU family** (verified on the M5 Max only; vec12's silent non-writes were never
+    explained): keep, or gate to "Apple M5 Max" as E-W6b-11/12 did. Owner pack: `metal_o3` and
+    `o3_bivariate_timings`; `SP1_GPU_ZEROCHECK_BIV_G=1` reverts.
+  - **(d) WH1 eager commit on other chips**: an owner A/B (`SP1_METAL_EAGER_COMMIT=1` vs `0`, 3+3 processes) before
+    the default leaves "Apple M5 Max". Also rebuild O2's owner pack on the merged tip so other Macs validate O5's
+    finalize and fused kernel in device-round mode.
+  - **(e) Hand-off levers** (WH1 §8.2): O7 overlap at 24 GB (~0.7-0.9 s), O11 at 24 GB (~0.35 s), running the
+    lift's CPU verification after the task reports (0.2-0.6 s; changes when a failed verification fails the task),
+    keeping the trimmed 4 GiB arena chunk (~0.07 s, costs memory).
+  - **(f)** Regenerate PARITY §3 (generated getter table; O3 ported the vec2/vec4 getters) at the next gate that
+    touches it.
+  - Carried: E-W6b-6 (b) items still open (O2/SB1 packs on M1/M2, overlap on 64 GB+), W8 scope.
+- **E-W7-7. Process notes.**
+  - The `--light` 2 GiB cap refuses some crate tests (`sp1-gpu-merkle-tree` `test_poseidon2_koala_bear_16`,
+    `sp1-gpu-logup-gkr` and `sp1-gpu-zerocheck` lib tests); they pass under exclusive `gpu-run`. `t3_status.sh`
+    already re-runs over-budget tests that way.
+  - Linux-target checks of crates whose dev-dependencies build `ring` cannot run on this Mac (no
+    `x86_64-linux-gnu-gcc`); the sys and zerocheck lib checks pass (C1 owns the rest).
+  - The merged tree's metallib now lives at `target-merge/release/build/sp1-gpu-sys/<hash>/out/` (no longer
+    `sp1-gpu-sys-<hash>/`); pick the newest by mtime for `SP1_METALLIB`.
+  - Several items' A/Bs ran while other agents used the CPU (GPU exclusive); this gate's quiet-machine A/B
+    reproduces their summed gain (-5.6 % product vs -5.82 % net at 2^28).
+- **E-W7-8. Disk.** See the gate report for the free space after the commit. Deletable: the merged item worktrees
+  `deps/sp1-wt-{LH1,O5,WH1,O3}` (targets already deleted) plus the older merged `deps/sp1-wt-*` (E-W6b-8);
+  `target-merge/tmp`; scratch `scratch/sp1/W7/{LH1,O5,WH1,O3}` review dirs and binaries, the merge dirs' server
+  binaries, and `scratch/sp1/W7/GATE/{bin,home-wb}`. Keep `deps/sp1-wt-IT1` and `scratch/sp1/W7/IT1` (re-merge),
+  `target-merge/release`, the O2/SB1 owner packs, `scratch/sp1/leads/LEADS.md` and the `GATE.log` indexes.
