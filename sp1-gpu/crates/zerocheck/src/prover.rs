@@ -3050,18 +3050,47 @@ fn launch_chunk_into<K: Field>(
 fn bivariate_nodes_per_pass() -> u32 {
     static G: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *G.get_or_init(|| {
-        // Metal arm (docs/metal-port/PLAN.md H3, O3): `bivariate_nodes_per_pass_for` (G = 4).
+        // Metal arm (docs/metal-port/PLAN.md H3, O3, E-W7-9 (c)): `bivariate_nodes_per_pass_for`,
+        // G = 4 on [`BIV_VEC4_VERIFIED_CHIPS`] and G = 1 on other GPUs.
         let backend = sp1_gpu_cudart::sys::BACKEND;
-        let requested = std::env::var("SP1_GPU_ZEROCHECK_BIV_G").ok().and_then(|v| v.parse().ok());
-        bivariate_nodes_per_pass_for(backend, requested)
+        let value = std::env::var("SP1_GPU_ZEROCHECK_BIV_G").ok();
+        #[cfg(target_os = "macos")]
+        let device_name = sp1_gpu_cudart::sys::metal_device_name().unwrap_or("");
+        #[cfg(not(target_os = "macos"))]
+        let device_name = "";
+        let g = bivariate_nodes_per_pass_for(backend, value.as_deref(), device_name);
+        #[cfg(target_os = "macos")]
+        if backend == "metal" && sp1_gpu_cudart::sys::metal_debug_enabled() {
+            eprintln!(
+                "sp1-gpu (Metal): zerocheck bivariate G = {g} on {device_name:?} \
+                 (SP1_GPU_ZEROCHECK_BIV_G={value:?})"
+            );
+        }
+        g
     })
 }
 
-/// [`bivariate_nodes_per_pass`] on `backend` with `SP1_GPU_ZEROCHECK_BIV_G` parsed as
-/// `requested`.
-fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
-    let default = bivariate_nodes_per_pass_default(backend);
-    let g = requested
+/// Device-name prefixes of the GPUs on which the Metal default of [`bivariate_nodes_per_pass`] is
+/// O3's node-vectorised vec4 kernel (G = 4): those its owner pack (`metal_o3`,
+/// `o3_bivariate_timings`) passed on. Owner decision (2026-12-01, PLAN E-W7-9 (c), as
+/// E-W6b-11/12): only the M5 Max, where O3 was validated; other GPUs keep the scalar kernel
+/// (G = 1) until the pack passes on one. Names containing one of
+/// [`BIV_VEC4_UNVERIFIED_MARKERS`] are left out. Mirrors `DEVICE_ROUNDS_VERIFIED_CHIPS`
+/// (`sys/src/metal/entry.rs`) and `lookback::VERIFIED_CHIPS`.
+const BIV_VEC4_VERIFIED_CHIPS: &[&str] = &["Apple M5 Max"];
+
+/// Device-name words that keep a GPU on the scalar bivariate kernel although its name starts with
+/// one of [`BIV_VEC4_VERIFIED_CHIPS`]: `Ultra` parts (two dies) are not validated (as
+/// `DEVICE_ROUNDS_UNVERIFIED_MARKERS`).
+const BIV_VEC4_UNVERIFIED_MARKERS: &[&str] = &["Ultra"];
+
+/// [`bivariate_nodes_per_pass`] on `backend` for the `SP1_GPU_ZEROCHECK_BIV_G` value `value`
+/// (`None`: unset; an unparsable value or one outside {1, 2, 4, 12} gives the default) on a GPU
+/// called `device_name` (empty without a device; only the Metal default reads it).
+fn bivariate_nodes_per_pass_for(backend: &str, value: Option<&str>, device_name: &str) -> u32 {
+    let default = bivariate_nodes_per_pass_default(backend, device_name);
+    let g = value
+        .and_then(|v| v.parse().ok())
         .filter(|g| [1, 2, 4, 12].contains(g))
         // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
         // keccak / recursion shards (kr/zerocheck harness).
@@ -3083,14 +3112,25 @@ fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
     g
 }
 
-/// The default of [`bivariate_nodes_per_pass`] on `backend`: 4 (CUDA, HIP, SYCL, and Metal since
-/// O3).
-fn bivariate_nodes_per_pass_default(backend: &str) -> u32 {
+/// The default of [`bivariate_nodes_per_pass`] on `backend` and a GPU called `device_name`: 4 on
+/// CUDA, HIP and SYCL; on Metal 4 on [`BIV_VEC4_VERIFIED_CHIPS`] and 1 elsewhere.
+fn bivariate_nodes_per_pass_default(backend: &str, device_name: &str) -> u32 {
     match backend {
-        // Metal arm (docs/metal-port/PLAN.md H3, O3): 4, CUDA's default. The vec4 kernel cut the
+        // Metal arm (docs/metal-port/PLAN.md H3, O3, E-W7-9 (c)): the vec4 kernel cut the
         // bivariate kernel time of a zkop-mix(3202) proof by 41 % (0.88 -> 0.52 s at 2^28) against
-        // the scalar G = 1 kernel of I3b (docs/metal-port/notes/O3.md).
-        "metal" => 4,
+        // the scalar G = 1 kernel of I3b on the M5 Max (docs/metal-port/notes/O3.md); other GPUs
+        // keep the scalar kernel until O3's owner pack passes on one.
+        "metal" => {
+            let verified = BIV_VEC4_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip));
+            let excluded = BIV_VEC4_UNVERIFIED_MARKERS
+                .iter()
+                .any(|marker| device_name.split_whitespace().any(|word| word == *marker));
+            if verified && !excluded {
+                4
+            } else {
+                1
+            }
+        }
         _ => 4,
     }
 }
@@ -4377,25 +4417,71 @@ mod tests {
         for backend in ["cuda", "hip", "sycl"] {
             assert!(uniform_kernels_available_for(backend));
             assert_eq!(backend_max_fused_regs(backend), None);
-            assert_eq!(bivariate_nodes_per_pass_default(backend), 4);
+            for name in ["", "Apple M5 Max", "Apple M1"] {
+                assert_eq!(bivariate_nodes_per_pass_default(backend, name), 4);
+            }
         }
         assert!(!uniform_kernels_available_for("metal"));
         assert_eq!(backend_max_fused_regs("metal"), Some(128));
-        assert_eq!(bivariate_nodes_per_pass_default("metal"), 4);
 
-        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on CUDA, HIP and SYCL; on Metal (O3) for
-        // the ported G = 1, 2 and 4, while G = 12 (`_bivariate_vec12`, PAR4) falls back to 4.
-        for backend in ["cuda", "hip", "sycl", "metal"] {
-            assert_eq!(bivariate_nodes_per_pass_for(backend, None), 4);
-            for g in [1, 2, 4] {
-                assert_eq!(bivariate_nodes_per_pass_for(backend, Some(g)), g);
-            }
-            assert_eq!(bivariate_nodes_per_pass_for(backend, Some(3)), 4);
+        // Metal (E-W7-9 (c)): the vec4 kernel (G = 4) only on the M5 Max, not on an Ultra part;
+        // every other GPU, and no device, the scalar kernel (G = 1).
+        assert_eq!(BIV_VEC4_VERIFIED_CHIPS, &["Apple M5 Max"]);
+        assert_eq!(BIV_VEC4_UNVERIFIED_MARKERS, &["Ultra"]);
+        assert_eq!(bivariate_nodes_per_pass_default("metal", "Apple M5 Max"), 4);
+        for name in [
+            "Apple M5 Max Ultra",
+            "Apple M5 Ultra",
+            "Apple M5",
+            "Apple M5 Pro",
+            "Apple M4 Max",
+            "Apple M4 Pro",
+            "Apple M3 Ultra",
+            "Apple M2 Max",
+            "Apple M1",
+            "AMD Radeon Pro 5500M",
+            "",
+        ] {
+            assert_eq!(bivariate_nodes_per_pass_default("metal", name), 1, "{name:?}");
         }
+
+        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on CUDA, HIP and SYCL, whatever the
+        // device name; on Metal (O3) for the ported G = 1, 2 and 4 both ways, while G = 12
+        // (`_bivariate_vec12`, PAR4), an unsupported G and an unparsable value fall back to the
+        // per-GPU default.
         for backend in ["cuda", "hip", "sycl"] {
-            assert_eq!(bivariate_nodes_per_pass_for(backend, Some(12)), 12);
+            for name in ["", "Apple M5 Max", "Apple M5 Pro"] {
+                assert_eq!(bivariate_nodes_per_pass_for(backend, None, name), 4);
+                for g in [1, 2, 4, 12] {
+                    assert_eq!(
+                        bivariate_nodes_per_pass_for(backend, Some(&g.to_string()), name),
+                        g
+                    );
+                }
+                assert_eq!(bivariate_nodes_per_pass_for(backend, Some("3"), name), 4);
+                assert_eq!(bivariate_nodes_per_pass_for(backend, Some("x"), name), 4);
+            }
         }
-        assert_eq!(bivariate_nodes_per_pass_for("metal", Some(12)), 4);
+        for (name, default) in
+            [("Apple M5 Max", 4), ("Apple M5 Max Ultra", 1), ("Apple M5 Pro", 1), ("", 1)]
+        {
+            assert_eq!(bivariate_nodes_per_pass_for("metal", None, name), default, "{name:?}");
+            assert_eq!(bivariate_nodes_per_pass_for("metal", Some(""), name), default, "{name:?}");
+            for g in [1, 2, 4] {
+                assert_eq!(
+                    bivariate_nodes_per_pass_for("metal", Some(&g.to_string()), name),
+                    g,
+                    "{name:?}"
+                );
+            }
+            for rejected in ["12", "3", "vec4"] {
+                assert_eq!(
+                    bivariate_nodes_per_pass_for("metal", Some(rejected), name),
+                    default,
+                    "{name:?} {rejected}"
+                );
+            }
+        }
 
         assert!(coop_code_in_lds_for("cuda"));
         assert!(coop_code_in_lds_for("sycl"));
@@ -4436,7 +4522,16 @@ mod tests {
         assert_eq!(coop_max_phys() == 0, metal);
         if metal {
             assert_eq!(unsafe { zerocheck_coop_smem_cap() }, 32 * 1024);
-            assert_eq!(bivariate_nodes_per_pass_default(sp1_gpu_cudart::sys::BACKEND), 4);
+            // E-W7-9 (c): G = 4 on this GPU exactly when it is an M5 Max (not an Ultra part).
+            #[cfg(target_os = "macos")]
+            {
+                let name = sp1_gpu_cudart::sys::metal_device_name().unwrap_or("");
+                let m5_max = name.starts_with("Apple M5 Max") && !name.contains("Ultra");
+                assert_eq!(
+                    bivariate_nodes_per_pass_default("metal", name),
+                    if m5_max { 4 } else { 1 }
+                );
+            }
             assert!(!rdna_defaults());
             // The one shape a zero-slot cap would still admit without the `> 0` guard.
             let chunk = ChunkStaticC {
