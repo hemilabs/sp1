@@ -1,5 +1,5 @@
 //! O3: the node-vectorised bivariate zerocheck kernels
-//! (`zerocheck_fused_sequential_bivariate_vec{2,4,12}_kb_128_kernel`, `metal/kernels/zerocheck_seq.metal`)
+//! (`zerocheck_fused_sequential_bivariate_vec{2,4}_kb_128_kernel`, `metal/kernels/zerocheck_seq.metal`)
 //! against the CPU model of CUDA's `sys/lib/zerocheck/sequential.cu` (`tests/support/zc_seq.rs`) and
 //! against the scalar bivariate kernel (`zerocheck_fused_sequential_bivariate_kb_128_kernel`), word
 //! for word.
@@ -148,7 +148,7 @@ fn assert_same<T: PartialEq + std::fmt::Debug>(what: &str, got: &[T], want: &[T]
 const SCALAR: K = kernels::zerocheck_fused_sequential_bivariate_kb_128_kernel;
 
 /// The node-vectorised kernels: (G, getter, name). All are tier 128, as on CUDA.
-const VEC: [(usize, K, &str); 3] = [
+const VEC: [(usize, K, &str); 2] = [
     (
         2,
         kernels::zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel,
@@ -158,11 +158,6 @@ const VEC: [(usize, K, &str); 3] = [
         4,
         kernels::zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel,
         "zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel",
-    ),
-    (
-        12,
-        kernels::zerocheck_fused_sequential_bivariate_vec12_kb_128_kernel,
-        "zerocheck_fused_sequential_bivariate_vec12_kb_128_kernel",
     ),
 ];
 

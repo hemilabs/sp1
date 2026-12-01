@@ -650,7 +650,3 @@ template [[host_name("zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel")]
 template [[host_name("zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel")]] kernel void zerocheck_fused_sequential_bivariate_vec<4, 128>(
     constant FusedBivParams& p [[buffer(0)]], SP1_SMEM_ARG, SP1_FAULT_ARG,
     SP1_KERNEL_INDEX_ARGS);
-// @sp1-kernel zerocheck_fused_sequential_bivariate_vec12_kb_128_kernel args=ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,u32,ptr simd32
-template [[host_name("zerocheck_fused_sequential_bivariate_vec12_kb_128_kernel")]] kernel void zerocheck_fused_sequential_bivariate_vec<12, 128>(
-    constant FusedBivParams& p [[buffer(0)]], SP1_SMEM_ARG, SP1_FAULT_ARG,
-    SP1_KERNEL_INDEX_ARGS);

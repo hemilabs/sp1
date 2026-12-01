@@ -3061,22 +3061,35 @@ fn bivariate_nodes_per_pass() -> u32 {
 /// `requested`.
 fn bivariate_nodes_per_pass_for(backend: &str, requested: Option<u32>) -> u32 {
     let default = bivariate_nodes_per_pass_default(backend);
-    // Metal arm (docs/metal-port/PLAN.md H3, O3): Metal has the scalar tiered kernels (G = 1) and
-    // the node-vectorised `_bivariate_vec{2,4,12}` kernels (O3), as CUDA, so every G is honoured.
-    requested
+    let g = requested
         .filter(|g| [1, 2, 4, 12].contains(g))
         // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
         // keccak / recursion shards (kr/zerocheck harness).
-        .unwrap_or(default)
+        .unwrap_or(default);
+    // Metal arm (docs/metal-port/PLAN.md H3, O3): Metal has the scalar tiered kernels (G = 1) and
+    // the node-vectorised `_bivariate_vec{2,4}` kernels (O3). `_bivariate_vec12` is not ported
+    // (PAR4; under Metal shader validation its 6 KiB-per-thread register file left blocks
+    // unwritten, docs/metal-port/notes/O3.md), so G = 12 falls back to the default.
+    if backend == "metal" && g == 12 {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "SP1_GPU_ZEROCHECK_BIV_G=12 ignored: Metal has no `_bivariate_vec12` zerocheck \
+                 kernel (docs/metal-port/PLAN.md PAR4); using G = {default}"
+            )
+        });
+        return default;
+    }
+    g
 }
 
 /// The default of [`bivariate_nodes_per_pass`] on `backend`: 4 (CUDA, HIP, SYCL, and Metal since
 /// O3).
 fn bivariate_nodes_per_pass_default(backend: &str) -> u32 {
     match backend {
-        // Metal arm (docs/metal-port/PLAN.md H3, O3): 4, CUDA's default. The vec4 kernel took the
-        // bivariate kernel time of a zkop-mix proof from 0.87 s (G = 1, I3b) down; measurements in
-        // docs/metal-port/notes/O3.md.
+        // Metal arm (docs/metal-port/PLAN.md H3, O3): 4, CUDA's default. The vec4 kernel cut the
+        // bivariate kernel time of a zkop-mix(3202) proof by 41 % (0.88 -> 0.52 s at 2^28) against
+        // the scalar G = 1 kernel of I3b (docs/metal-port/notes/O3.md).
         "metal" => 4,
         _ => 4,
     }
@@ -4370,15 +4383,19 @@ mod tests {
         assert_eq!(backend_max_fused_regs("metal"), Some(128));
         assert_eq!(bivariate_nodes_per_pass_default("metal"), 4);
 
-        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on every backend (Metal since O3, which
-        // ported the `_bivariate_vec{2,4,12}` kernels); anything else falls back to the default.
+        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on CUDA, HIP and SYCL; on Metal (O3) for
+        // the ported G = 1, 2 and 4, while G = 12 (`_bivariate_vec12`, PAR4) falls back to 4.
         for backend in ["cuda", "hip", "sycl", "metal"] {
             assert_eq!(bivariate_nodes_per_pass_for(backend, None), 4);
-            for g in [1, 2, 4, 12] {
+            for g in [1, 2, 4] {
                 assert_eq!(bivariate_nodes_per_pass_for(backend, Some(g)), g);
             }
             assert_eq!(bivariate_nodes_per_pass_for(backend, Some(3)), 4);
         }
+        for backend in ["cuda", "hip", "sycl"] {
+            assert_eq!(bivariate_nodes_per_pass_for(backend, Some(12)), 12);
+        }
+        assert_eq!(bivariate_nodes_per_pass_for("metal", Some(12)), 4);
 
         assert!(coop_code_in_lds_for("cuda"));
         assert!(coop_code_in_lds_for("sycl"));

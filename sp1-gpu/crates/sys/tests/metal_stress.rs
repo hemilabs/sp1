@@ -886,10 +886,9 @@ const ZC_SEQ_KERNELS: [(&str, u16, bool, bool); 9] = [
 /// O3's node-vectorised bivariate kernels (tier 128): (name, G). Their register file is
 /// `felt_t regs[MAX_REGS][G]`, runtime-indexed in the interpreter loop (the R17 shape), and they
 /// run `12 / G` blocks per dispatch tile.
-const ZC_SEQ_VEC_KERNELS: [(&str, usize); 3] = [
+const ZC_SEQ_VEC_KERNELS: [(&str, usize); 2] = [
     ("zerocheck_fused_sequential_bivariate_vec2_kb_128_kernel", 2),
     ("zerocheck_fused_sequential_bivariate_vec4_kb_128_kernel", 4),
-    ("zerocheck_fused_sequential_bivariate_vec12_kb_128_kernel", 12),
 ];
 
 /// One case on the device: every buffer, the parameter words and the CPU result words.
@@ -1016,7 +1015,7 @@ fn zc_seq_family(scale: usize, reps: usize, family: &str) {
 }
 
 /// `zerocheck_seq`: every interpreter kernel (3 tiers x kb/ext univariate, 3 tiers bivariate, and
-/// O3's three node-vectorised bivariate kernels) on five chips (the tallest `SP1_STRESS_N / 1024`
+/// O3's two node-vectorised bivariate kernels) on five chips (the tallest `SP1_STRESS_N / 1024`
 /// rows, at least 1,024) with 256-instruction chunks whose registers span the tier, forwarding
 /// flags and skipped stores, against the CPU.
 #[test]
