@@ -2274,3 +2274,15 @@ The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
   `target-merge/tmp`; scratch `scratch/sp1/W7/{LH1,O5,WH1,O3}` review dirs and binaries, the merge dirs' server
   binaries, and `scratch/sp1/W7/GATE/{bin,home-wb}`. Keep `deps/sp1-wt-IT1` and `scratch/sp1/W7/IT1` (re-merge),
   `target-merge/release`, the O2/SB1 owner packs, `scratch/sp1/leads/LEADS.md` and the `GATE.log` indexes.
+- **E-W7-9. Owner decisions (2026-12-01) on E-W7-6 (a)-(d).**
+  - (a) IT1: accepted once re-merged. The +0.158 s first proof after a trim on the 16 GiB tier is accepted; the
+    default stays `SP1_METAL_IDLE_TRIM_SECS=30` (5 s floor, 1 s keyless grace) on every tier.
+  - (b) BASELINES bands widened to the measured base, which the W7 start and the merged tree share: 2^28
+    `phys_footprint` lifetime max 16.01-16.10 GiB; 16 GiB tier to 15.12 GiB; Groth16 group bound ~19.6 GiB median,
+    single rounds to 19.83 GiB. This is documentation; no tier, cap or charge changes.
+  - (c) O3's vec4 bivariate kernel becomes the default on "Apple M5 Max" only (as E-W6b-11/12); other GPUs keep
+    G = 1 (the scalar kernel) until the owner pack (`metal_o3`, `o3_bivariate_timings`) passes on one.
+    `SP1_GPU_ZEROCHECK_BIV_G` still overrides both ways. Code change after the KS1 re-gate, with IT1's re-merge.
+  - (d) WH1's eager commit stays on "Apple M5 Max" only until an owner A/B on another chip; O2's owner pack is
+    rebuilt on the merged tip so other Macs validate O5's fused kernel and finalize.
+  - (e) Pending (explained to the owner).
