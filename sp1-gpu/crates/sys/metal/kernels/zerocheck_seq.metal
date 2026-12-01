@@ -483,12 +483,14 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
         const bool full_quad = ((quad_idx << 2) | 3u) < lay.height;
 
         ext_t acc[G];
-        felt_t prev[G];
+        // The previous instruction's values as raw Montgomery words: a `uint` array has no
+        // constructor, so no -O0 constructor loop initialises it (the R17 tier-A shape, PLAN 4.4).
+        uint prev[G];
         // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
         for (int g = 0; g < G; g++) {
             acc[g] = ext_t::zero();
-            prev[g] = felt_t::zero();
+            prev[g] = 0u;  // felt_t::zero()
         }
         uint k = 0;
         uint next = stc.n_asserts != 0 ? uint(stc.assert_pos[0]) : 0xffffffffu;
@@ -550,8 +552,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
                 // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
                 for (int g = 0; g < G; g++) {
-                    const felt_t va = a_prev ? prev[g] : regs[ra][g];
-                    const felt_t vb = b_prev ? prev[g] : regs[rb][g];
+                    const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
+                    const felt_t vb = b_prev ? felt_t(prev[g]) : regs[rb][g];
                     x[g] = (op == BC_ADD_F) ? (va + vb) : (op == BC_SUB_F) ? (va - vb) : (va * vb);
                 }
                 break;
@@ -562,7 +564,7 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
                 // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
                 for (int g = 0; g < G; g++) {
-                    const felt_t va = a_prev ? prev[g] : regs[ra][g];
+                    const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
                     x[g] = va * c;
                 }
                 break;
@@ -572,7 +574,7 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
                 // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
                 for (int g = 0; g < G; g++) {
-                    const felt_t va = a_prev ? prev[g] : regs[ra][g];
+                    const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
                     x[g] = felt_t::zero() - va;
                 }
                 break;
@@ -600,7 +602,7 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
             for (int g = 0; g < G; g++) {
-                prev[g] = x[g];
+                prev[g] = x[g].val;
             }
             // @sp1-loop: the asserts rooted at instruction i; by-value field elements, no call
             while (i == next) {
