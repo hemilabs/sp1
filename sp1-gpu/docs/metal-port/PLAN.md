@@ -2285,7 +2285,11 @@ The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
     `SP1_GPU_ZEROCHECK_BIV_G` still overrides both ways. Code change after the KS1 re-gate, with IT1's re-merge.
   - (d) WH1's eager commit stays on "Apple M5 Max" only until an owner A/B on another chip; O2's owner pack is
     rebuilt on the merged tip so other Macs validate O5's fused kernel and finalize.
-  - (e) Pending (explained to the owner).
+  - (e) Hand-off levers (owner decision 2026-12-01, until more hardware is tested): O7's overlap and O11's
+    commit-only cache stay off on the 24 GB tier until a real 24 GB Mac runs them (E-W6b-10 unchanged); the lift's
+    CPU verification stays before the task reports (no change to when a failed verification fails the task) until
+    more Mac models pass the owner packs; the trimmed 4 GiB arena chunk is neither kept nor pre-created (it would
+    undo IT1's idle trim).
 - **E-W7-10. IT1 merged** (`c579b88e8`, branch `sp1metal/IT1` at `133f182aa`: the merge of `e1ef39d09` plus the
   H3 citation on `server.rs`'s idle-trim comparison). Merge gate (`scratch/sp1/W7/merge-IT1b.log`): metal and
   `SP1_GPU_BACKEND=none` checks, strict `metal_policy_arms` 2/2 and `metal_kernel_table` 11/11, IT1's unit tests,
