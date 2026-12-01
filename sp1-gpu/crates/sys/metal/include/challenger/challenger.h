@@ -584,10 +584,96 @@ struct WarpDuplex {
         return kb31_t::from_raw(r);
     }
 
+    // observe_exts_sample_ext(c0, c1, c2, c3) (16 observations, coefficient 0 of c0 first, then
+    // one extension sample) for a state with fewer than RATE pending inputs (always so between
+    // calls: an observation that fills the rate duplexes), written for latency (O5): the LogUp-GKR
+    // round finalize runs it once per dispatch in one SIMD-group, where the generic path (20
+    // step() iterations around an unrolled permutation) took ~28 us of a 37 us finalize, most of it
+    // fetching cold code. With k inputs pending, the 16 observations and the sample cause exactly
+    // these duplexings (overwrite mode, rate 8): d = 0: words w < k keep their pending input,
+    // words k..7 take observations 0..7-k; d = 1: words 0..7 take observations 8-k..15-k; and when
+    // k > 0, d = 2 (the sample's): words w < k take observations 16-k+w, the others keep the
+    // sponge. So word w < RATE of duplexing d takes observation pos = 8d + w - k when 0 <= pos < 16,
+    // its pending input when pos < 0, else the sponge. Each lane w < 16 holds observation w and
+    // reads observation pos by a shuffle; one rolled quad permutation per duplexing. Afterwards no
+    // input is pending, input words 0..7 hold the last observation written to each (as step()
+    // leaves them), the output buffer is the last duplexing's rate, of which the sample took
+    // words 7, 6, 5, 4 (coefficients 0..3), leaving 4. The same state and sample as the generic
+    // path (the device-round tests compare every challenge with Plonky3's DuplexChallenger, from
+    // starting states with 0..7 inputs pending).
+    SP1_FN kb31_extension_t round_observe_sample_ext(kb31_extension_t c0, kb31_extension_t c1,
+                                                     kb31_extension_t c2,
+                                                     kb31_extension_t c3) thread {
+        const uint w = lane & (DUPLEX_WIDTH - 1u);
+        const uint quarter = w >> 2;
+        const kb31_extension_t cq = quarter == 0   ? c0
+                                    : quarter == 1 ? c1
+                                    : quarter == 2 ? c2
+                                                   : c3;
+        // Observation w (coefficient w & 3 of c_{w >> 2}).
+        const uint observation = *api::coefficient(cq, w & 3u);
+        const uint pending = uint(n_in);
+        const uint duplexings = pending == 0 ? 2u : 3u;
+        const bool rate = w < DUPLEX_RATE;
+        const p2kb::quad::ctx<constant uint*> c{p2kb::EXT_RC, lane & 3u, lane};
+        uint sponge = sp;
+        uint input = in;
+#pragma unroll(1)
+        // @sp1-loop: two or three duplexings around one inlined rolled permutation (code size: this runs once per dispatch); by-value words, the quad's four words in registers
+        for (uint d = 0; d < duplexings; d++) {
+            const int pos = int(DUPLEX_RATE * d + w) - int(pending);
+            const uint observed = metal::simd_shuffle(observation, ushort(uint(pos) & 15u));
+            const bool takes = rate && pos >= 0 && pos < int(DUPLEX_WIDTH);
+            const uint word = takes ? observed : (rate && pos < 0 ? in : sponge);
+            input = takes ? observed : input;
+            uint x[4];
+#pragma unroll
+            // @sp1-loop: unrolled fixed-count gather of the quad's four words by shuffles; no call
+            for (uint k = 0; k < 4; k++) {
+                x[k] = metal::simd_shuffle(word, ushort((4u * c.j + k) & (DUPLEX_WIDTH - 1u)));
+            }
+            p2kb::quad::permute_rolled(x, c);
+            const ushort owner = ushort(w >> 2);
+            const uint t0 = metal::simd_shuffle(x[0], owner);
+            const uint t1 = metal::simd_shuffle(x[1], owner);
+            const uint t2 = metal::simd_shuffle(x[2], owner);
+            const uint t3 = metal::simd_shuffle(x[3], owner);
+            const uint k = w & 3u;
+            sponge = k == 0 ? t0 : k == 1 ? t1 : k == 2 ? t2 : t3;
+        }
+        sp = sponge;
+        in = input;
+        out = rate ? sponge : 0u;
+        n_in = 0;
+        n_out = DUPLEX_RATE - 4;
+        return kb31_extension_t(kb31_t::from_raw(metal::simd_shuffle(sponge, ushort(7))),
+                                kb31_t::from_raw(metal::simd_shuffle(sponge, ushort(6))),
+                                kb31_t::from_raw(metal::simd_shuffle(sponge, ushort(5))),
+                                kb31_t::from_raw(metal::simd_shuffle(sponge, ushort(4))));
+    }
+
     // The shared API (warp_duplex.cuh has observe_ext and sample_ext; sample_bits and
     // check_witness have no live caller on the warp path and serve the transcript tests).
     SP1_CHAL_API_MEMBERS()
 };
+
+// observe_exts_sample_ext(c0, c1, c2, c3), the LogUp-GKR round shape (the finalize, and the
+// replay kernel's 4-element OBSERVE_EXTS_SAMPLE_EXT, which tests it): on the warp challenger
+// WarpDuplex::round_observe_sample_ext (O5) unless RATE or more inputs are pending (never between
+// API calls), on the others the shared API.
+template <typename C>
+SP1_FN kb31_extension_t gkr_round_observe_sample_ext(thread C& c, kb31_extension_t c0,
+                                                     kb31_extension_t c1, kb31_extension_t c2,
+                                                     kb31_extension_t c3) {
+    return c.observe_exts_sample_ext(c0, c1, c2, c3);
+}
+
+SP1_FN kb31_extension_t gkr_round_observe_sample_ext(thread WarpDuplex& c, kb31_extension_t c0,
+                                                     kb31_extension_t c1, kb31_extension_t c2,
+                                                     kb31_extension_t c3) {
+    return c.n_in < ulong(DUPLEX_RATE) ? c.round_observe_sample_ext(c0, c1, c2, c3)
+                                       : c.observe_exts_sample_ext(c0, c1, c2, c3);
+}
 
 // Lane 0's `v`, in every lane of the SIMD-group (item SB1: a value that one lane later overwrites in
 // device memory is read by that lane only and broadcast, never read by every lane).
