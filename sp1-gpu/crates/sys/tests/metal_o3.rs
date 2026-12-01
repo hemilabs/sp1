@@ -172,10 +172,10 @@ struct DevCase {
     alphas: Dev,
     lagrange: Dev,
     lambda: Dev,
+    gkr: Dev,
 }
 
 fn upload_case(c: &Case) -> DevCase {
-    assert!(!c.ext, "the bivariate kernels read the base-field trace");
     let flat = Flat::new(&c.chunks);
     let tables = vec![
         Dev::upload(&flat.instrs),
@@ -192,11 +192,12 @@ fn upload_case(c: &Case) -> DevCase {
         _tables: tables,
         dispatch: Dev::upload(&c.dispatch),
         layouts: Dev::upload(&c.layouts),
-        trace: Dev::upload(&c.trace_felt),
+        trace: if c.ext { Dev::upload(&c.trace_ext) } else { Dev::upload(&c.trace_felt) },
         pv: Dev::upload(&c.public_values),
         alphas: Dev::upload(&c.alphas),
         lagrange: Dev::upload(&c.lagrange),
         lambda: Dev::upload(&c.lambda),
+        gkr: Dev::upload(&c.gkr_powers),
     }
 }
 
@@ -460,6 +461,95 @@ fn o3_bivariate_timings() {
         println!(
             "O3 G-PERF bivariate {name}: kernel {:.3} ms median (min {:.3}) of {reps} ({quads} \
              quads x 12 nodes x {n_instrs} instructions, {regs} registers, block {block})",
+            t[t.len() / 2],
+            t[0]
+        );
+    }
+}
+
+/// Kernel-only time of the univariate extension-field rounds' kernel (`zerocheck_fused_sequential_
+/// ext_128_kernel`, unchanged by O3) at the blocks `SP1_GPU_ZEROCHECK_SEQ_BLOCK` allows (256, the
+/// default, 128 and 64), with the launcher's tiles of one row per thread and grid `3 n_tiles`, on
+/// a case whose tallest chip has `2^O3_TIMING_ROWS_LOG` rows (default 17; smaller values model the
+/// late rounds). Records the measurement behind keeping the default block (O3 note); every output
+/// is checked against the CPU model. Interleaved as [`o3_bivariate_timings`].
+#[test]
+#[ignore = "timing (G-PERF, informational)"]
+fn o3_ext_round_block_timings() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let reps = env("O3_TIMING_REPS", 15).max(1);
+    let n_instrs = env("O3_TIMING_INSTRS", 270);
+    let regs = env("O3_TIMING_REGS", 94) as u16;
+    let lg = env("O3_TIMING_ROWS_LOG", 17).clamp(6, 20) as u32;
+    let chips: Vec<ChipShape> =
+        vec![(40, 4, 1 << lg), (90, 0, 1 << (lg - 2)), (12, 2, 1 << (lg - 3))];
+    let kernel: K = kernels::zerocheck_fused_sequential_ext_128_kernel;
+    let blocks = [256usize, 128, 64];
+    let cases: Vec<Case> = blocks
+        .iter()
+        .map(|&block| {
+            Case::random(
+                &mut Rng(0x03c6),
+                &CaseShape {
+                    ext: true,
+                    bivariate: false,
+                    chips: &chips,
+                    chunks_per_chip: 4,
+                    n_instrs,
+                    max_reg: regs,
+                    tile: block as u32,
+                    rest_point_dim: lg - 1,
+                },
+            )
+        })
+        .collect();
+    let devs: Vec<DevCase> = cases.iter().map(upload_case).collect();
+    let outs: Vec<Dev> = cases.iter().map(|c| Dev::poisoned(3 * c.dispatch.len() * 16)).collect();
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); blocks.len()];
+    for round in 0..=reps {
+        for (j, &block) in blocks.iter().enumerate() {
+            let rpd = cases[j].rest_point_dim;
+            let d = &devs[j];
+            let args = [
+                arg(&d.dispatch.ptr),
+                arg(&d.statics.ptr),
+                arg(&d.layouts.ptr),
+                arg(&d.trace.ptr),
+                arg(&d.pv.ptr),
+                arg(&d.alphas.ptr),
+                arg(&d.lagrange.ptr),
+                arg(&d.lambda.ptr),
+                arg(&d.gkr.ptr),
+                arg(&rpd),
+                arg(&outs[j].ptr),
+            ];
+            let t0 = std::time::Instant::now();
+            launch(
+                kernel,
+                dim(3 * cases[j].dispatch.len(), 1, 1),
+                dim(block, 1, 1),
+                &args,
+                shmem(block),
+            );
+            sync();
+            if round > 0 {
+                times[j].push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+    for (j, &block) in blocks.iter().enumerate() {
+        let c = &cases[j];
+        assert_same(
+            &format!("ext_128 block {block}"),
+            &outs[j].download::<EF>(3 * c.dispatch.len()),
+            &c.univariate_model(),
+        );
+        let mut t = times[j].clone();
+        t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let rows: u32 = c.dispatch.iter().map(|d| d.n_rows).sum();
+        println!(
+            "O3 G-PERF ext round ext_128 block {block}: kernel {:.3} ms median (min {:.3}) of \
+             {reps} ({rows} rows x 3 points x {n_instrs} instructions, {regs} registers)",
             t[t.len() / 2],
             t[0]
         );
