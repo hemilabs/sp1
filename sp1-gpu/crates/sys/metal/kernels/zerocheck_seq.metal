@@ -458,8 +458,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
 
     BivariateNode nodes[G];
     ext_t thread_acc[G];
-    // @sp1-loop: unrolled over the G nodes of this pass (compile-time trip count), no call
 #pragma unroll
+    // @sp1-loop: unrolled over the G nodes of this pass (compile-time trip count), no call
     for (int g = 0; g < G; g++) {
         nodes[g] = bivariate_node(e0 + g);
         thread_acc[g] = ext_t::zero();
@@ -486,8 +486,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
         // The previous instruction's values as raw Montgomery words: a `uint` array has no
         // constructor, so no -O0 constructor loop initialises it (the R17 tier-A shape, PLAN 4.4).
         uint prev[G];
-        // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+        // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
         for (int g = 0; g < G; g++) {
             acc[g] = ext_t::zero();
             prev[g] = 0u;  // felt_t::zero()
@@ -519,8 +519,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
                     r10 = trace[qb + 2];
                     r11 = trace[qb + 3];
                 }
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), scalar helper only
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), scalar helper only
                 for (int g = 0; g < G; g++) {
                     x[g] = bivariate_interp(r00, r01, r10, r11, nodes[g]);
                 }
@@ -528,8 +528,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             }
             case BC_LOAD_CONST: {
                 const felt_t c = consts[a];
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     x[g] = c;
                 }
@@ -537,8 +537,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             }
             case BC_LOAD_PUBLIC: {
                 const felt_t c = p.public_values[stc.publics[a]];
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     x[g] = c;
                 }
@@ -549,8 +549,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             case BC_MUL_F: {
                 bad_reg = bad_reg || (!a_prev && a >= MAX_REGS) || (!b_prev && b >= MAX_REGS);
                 const uint op = instr.opcode;
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
                     const felt_t vb = b_prev ? felt_t(prev[g]) : regs[rb][g];
@@ -561,8 +561,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             case BC_MUL_CONST: {
                 bad_reg = bad_reg || (!a_prev && a >= MAX_REGS);
                 const felt_t c = consts[b];
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
                     x[g] = va * c;
@@ -571,8 +571,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             }
             case BC_NEG_F: {
                 bad_reg = bad_reg || (!a_prev && a >= MAX_REGS);
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     const felt_t va = a_prev ? felt_t(prev[g]) : regs[ra][g];
                     x[g] = felt_t::zero() - va;
@@ -582,8 +582,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             default: {
                 // Rust/MSL bytecode drift (CUDA traps).
                 bad_op = true;
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     x[g] = felt_t::zero();
                 }
@@ -593,22 +593,22 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
             if (!(fl & DAG_FLAG_NO_STORE)) {
                 bad_reg = bad_reg || uint(instr.out) >= MAX_REGS;
                 const uint ro = uint(instr.out) & (MAX_REGS - 1u);
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     regs[ro][g] = x[g];
                 }
             }
-            // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+            // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
             for (int g = 0; g < G; g++) {
                 prev[g] = x[g].val;
             }
             // @sp1-loop: the asserts rooted at instruction i; by-value field elements, no call
             while (i == next) {
                 const ext_t alpha = p.powers_of_alpha[stc.chip_alpha_offset + stc.assert_alphas[k]];
-                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+                // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
                 for (int g = 0; g < G; g++) {
                     acc[g] += alpha * x[g];
                 }
@@ -616,8 +616,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
                 next = k < stc.n_asserts ? uint(stc.assert_pos[k]) : 0xffffffffu;
             }
         }
-        // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
 #pragma unroll
+        // @sp1-loop: unrolled over the G nodes (compile-time trip count), no call
         for (int g = 0; g < G; g++) {
             thread_acc[g] += acc[g] * w;
         }
@@ -630,8 +630,8 @@ kernel void zerocheck_fused_sequential_bivariate_vec(constant FusedBivParams& p 
     }
 
     SP1_EXTERN_SHARED(ext_t, shared);
-    // @sp1-loop: unrolled over the G nodes (compile-time trip count); one block reduction per node
 #pragma unroll
+    // @sp1-loop: unrolled over the G nodes (compile-time trip count); one block reduction per node
     for (int g = 0; g < G; g++) {
         const ext_t block_sum = zc_block_reduce(sp1_thread_rank, block_size, thread_acc[g], shared);
         if (sp1_thread_rank == 0) {
