@@ -329,7 +329,14 @@ impl Transcript {
 enum Rounds {
     Host,
     Device,
+    /// Device rounds whose interactions-layer rounds and last fix run in one threadgroup
+    /// (`logup_gkr_interactions_rounds`, O5), as `materialized_rounds_on_device` does by default.
+    Fused,
 }
+
+/// Launches of `logup_gkr_interactions_rounds` by the `Rounds::Fused` driver (the tests check that
+/// the fused path ran).
+static FUSED_LAUNCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// sumcheck.rs `DEVICE_ROUNDS_MIN`.
 const DEVICE_ROUNDS_MIN: usize = 3;
@@ -1331,7 +1338,26 @@ impl<'s> HostRounds<'s> {
         let base = buffer.addr();
         let ext = |index: usize| base + 4 * ext_words(index) as u64;
 
+        let mut fused = None;
         for round in 0..rounds {
+            if self.rounds == Rounds::Fused && matches!(self.layer, Layer::Interactions(..)) {
+                let fin = Finalize([
+                    ext(layout.constants() + round * ROUND_CONSTANTS),
+                    ext(layout.state()),
+                    ext(layout.messages() + 4 * round),
+                    base,
+                    base + 4 * width as u64,
+                    base + 4 * 3 * width as u64,
+                    base + 4 * 2 * width as u64,
+                    0,
+                ]);
+                fused = Some(self.interactions_rounds(
+                    rounds - round,
+                    ext(layout.alphas() + round),
+                    fin,
+                ));
+                break;
+            }
             self.point.pop().unwrap();
             let fin = Finalize([
                 ext(layout.constants() + round * ROUND_CONSTANTS),
@@ -1347,7 +1373,10 @@ impl<'s> HostRounds<'s> {
             let (_partials, _grid, _what) =
                 self.fold_and_sum(Alpha::device(ext(layout.alphas() + round)), fin);
         }
-        let evaluations = self.last_fold(Alpha::device(ext(layout.alphas() + rounds)));
+        let evaluations = match fused {
+            Some(evaluations) => evaluations,
+            None => self.last_fold(Alpha::device(ext(layout.alphas() + rounds))),
+        };
         // SAFETY: both ranges hold 64 bytes of device memory; stream ordered.
         ok(unsafe {
             cuda_mem_copy_device_to_device_async(
@@ -1379,6 +1408,62 @@ impl<'s> HostRounds<'s> {
         std::array::from_fn(|k| ext_at(&host, layout.evaluations() + k))
     }
 
+    /// `interactions_rounds_on_device` (O5): the last `rounds` rounds of an interactions layer and
+    /// the last fix in one threadgroup; `alphas` holds the first round's challenge, `fin` is the
+    /// first round's finalize. Returns the `[4, 1]` evaluations.
+    fn interactions_rounds(&mut self, rounds: usize, alphas: u64, fin: Finalize) -> Dev {
+        let s = self.s;
+        let layer = std::mem::replace(&mut self.layer, Layer::Interactions(Dev::alloc(16, s), 0));
+        let Layer::Interactions(guts, height) = layer else { unreachable!() };
+        let eq_height = self.eq_interaction_len;
+        let mut final_height = height;
+        for _ in 0..=rounds {
+            final_height = final_height.div_ceil(2);
+            self.point.pop().unwrap();
+        }
+        assert_eq!(final_height, 1);
+        let layers = Dev::alloc(2 * 4 * height.div_ceil(2) * 16, s);
+        let eqs = Dev::alloc(2 * eq_height.div_ceil(2) * 16, s);
+        let partials = Self::partials(3, 1, s);
+        let out = Dev::alloc(4 * final_height * 16, s);
+        let (g, l, o, e, es, u) = (
+            guts.addr(),
+            layers.addr(),
+            out.addr(),
+            self.eq_interaction.addr(),
+            eqs.addr(),
+            partials.addr(),
+        );
+        let (h, eh, r) = (height as u64, eq_height as u64, rounds as u64);
+        let lambda = self.lambda;
+        launch(
+            sp1_gpu_sys::logup_gkr::logup_gkr_interactions_rounds,
+            (1, 1),
+            BLOCK,
+            &[
+                arg(&g),
+                arg(&l),
+                arg(&o),
+                arg(&e),
+                arg(&es),
+                arg(&u),
+                arg(&alphas),
+                arg(&h),
+                arg(&eh),
+                arg(&r),
+                arg(&lambda),
+                arg(&fin),
+            ],
+            SHMEM,
+            s,
+        );
+        FUSED_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Stream ordered: the buffers go when the kernel is done.
+        drop((guts, layers, eqs, partials));
+        self.layer = Layer::Interactions(Dev::alloc(16, s), 0);
+        out
+    }
+
     /// The whole sumcheck: messages, challenges, component evaluations.
     fn run(mut self, claim: EF) -> Proof {
         sp1_gpu_sys::metal_profile_stage("logup_gkr_sumcheck");
@@ -1386,7 +1471,7 @@ impl<'s> HostRounds<'s> {
         let done = self.first_rounds(claim);
         let remaining = num_variables - done;
         // `remaining_rounds`: on the device when asked for and worth it.
-        let evals = if self.rounds == Rounds::Device && remaining >= DEVICE_ROUNDS_MIN {
+        let evals = if self.rounds != Rounds::Host && remaining >= DEVICE_ROUNDS_MIN {
             self.start_round();
             let evals = self.device_rounds(remaining);
             self.end_round("device rounds and openings");
@@ -2105,10 +2190,14 @@ fn child_host_round_variant_with_a_counter() {
 fn check_device_rounds(l: &HostLayer, grid: Grid, seed: u64) -> bool {
     let host = check_sumcheck_with(l, grid, seed, Transcript::duplex(seed), Rounds::Host);
     let device = check_sumcheck_with(l, grid, seed, Transcript::duplex(seed), Rounds::Device);
+    let fused = check_sumcheck_with(l, grid, seed, Transcript::duplex(seed), Rounds::Fused);
     let case = format!("heights {:?} rv {} grid {grid:?}", l.heights, l.num_row_variables);
     assert_eq!(device.messages, host.messages, "{case}: messages");
     assert_eq!(device.challenges, host.challenges, "{case}: challenges");
     assert_eq!(device.evals, host.evals, "{case}: evaluations");
+    assert_eq!(fused.messages, host.messages, "{case}: fused messages");
+    assert_eq!(fused.challenges, host.challenges, "{case}: fused challenges");
+    assert_eq!(fused.evals, host.evals, "{case}: fused evaluations");
     // (The readback count of the device rounds is checked in a child process,
     // `readbacks_per_device_round`: the counters are process-wide.)
     device.stats.iter().any(|r| r.what == "device rounds and openings")
@@ -2129,6 +2218,9 @@ fn device_rounds_circuit_layers_match_host_rounds() {
     }
     // Every shape but [2, 2] (3 variables, 2 remaining rounds) and [4, 2] runs on the device.
     assert!(on_device >= 5 * DEVICE_GRIDS.len(), "{on_device}");
+    // ... and its interactions-layer rounds in one threadgroup in the fused mode (O5).
+    let fused = FUSED_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(fused >= on_device, "fused launches {fused} for {on_device} device-round cases");
 }
 
 #[test]
@@ -2198,19 +2290,14 @@ fn device_rounds_are_identical_across_runs() {
     let s = Stream::new();
     for run in 0..repeats {
         for grid in [Grid::Production, Grid::Fixed(512)] {
-            let got = HostRounds::new(
-                &s,
-                grid,
-                &l,
-                &point,
-                lambda,
-                Transcript::duplex(1501),
-                Rounds::Device,
-            )
-            .run(claim);
-            assert_eq!(got.messages, want.messages, "run {run} {grid:?}");
-            assert_eq!(got.challenges, want.challenges, "run {run} {grid:?}");
-            assert_eq!(got.evals, want.evals, "run {run} {grid:?}");
+            for mode in [Rounds::Device, Rounds::Fused] {
+                let got =
+                    HostRounds::new(&s, grid, &l, &point, lambda, Transcript::duplex(1501), mode)
+                        .run(claim);
+                assert_eq!(got.messages, want.messages, "run {run} {grid:?} {mode:?}");
+                assert_eq!(got.challenges, want.challenges, "run {run} {grid:?} {mode:?}");
+                assert_eq!(got.evals, want.evals, "run {run} {grid:?} {mode:?}");
+            }
         }
     }
 }
@@ -2392,10 +2479,15 @@ mod kernel_times {
     fn gpu_ms(s: &Stream, n: usize, mut f: impl FnMut()) -> f64 {
         let (a, b) = (event(), event());
         ok(unsafe { cuda_event_record(a, s.0) });
+        let t0 = std::time::Instant::now();
         for _ in 0..n {
             f();
         }
+        let cpu = t0.elapsed();
         ok(unsafe { cuda_event_record(b, s.0) });
+        if std::env::var("SP1_O5_CPU").is_ok() {
+            println!("O5 cpu enqueue {:.4} ms/launch", cpu.as_secs_f64() * 1e3 / n as f64);
+        }
         ok(unsafe { cuda_event_synchronize(b) });
         let mut ms = 0f32;
         ok(unsafe { cuda_event_elapsed_time(&mut ms, a, b) });
@@ -2446,6 +2538,92 @@ mod kernel_times {
         }
     }
 
+    /// O5: GPU time of one `logup_gkr_interactions_rounds` launch (all the rounds of an
+    /// interactions layer of `2^log` values and the last fix), against the per-round launches it
+    /// replaces (`SP1_O5_LOGS`, default 4,7,10,13).
+    #[test]
+    #[ignore = "measurement: run with --ignored --nocapture"]
+    fn interactions_rounds_kernel_times() {
+        let reps: usize =
+            std::env::var("SP1_I2C_KERNEL_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        let logs: Vec<usize> = std::env::var("SP1_O5_LOGS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![4, 7, 10, 13]);
+        let s = Stream::new();
+        for log in logs {
+            let mut rng = Rng(500 + log as u64);
+            let height = 1usize << log;
+            let rounds = log - 1;
+            let guts: Vec<EF> = (0..4 * height).map(|_| rng.ext()).collect();
+            let eq: Vec<EF> = (0..height).map(|_| rng.ext()).collect();
+            let consts: Vec<EF> = (0..ROUND_CONSTANTS * rounds)
+                .map(|i| if i % ROUND_CONSTANTS == 2 { EF::zero() } else { rng.ext() })
+                .collect();
+            let state: Vec<EF> = (0..3).map(|_| rng.ext()).collect();
+            let alphas: Vec<EF> = (0..rounds + 1).map(|_| rng.ext()).collect();
+            let (g, e, c, st, al) = (
+                Dev::upload(&guts, &s),
+                Dev::upload(&eq, &s),
+                Dev::upload(&consts, &s),
+                Dev::upload(&state, &s),
+                Dev::upload(&alphas, &s),
+            );
+            let coeffs = Dev::filled(4 * rounds, EF::zero(), &s);
+            let chal = Dev::filled(64, 0u32, &s);
+            let layers = Dev::alloc(2 * 4 * height.div_ceil(2) * 16, &s);
+            let eqs = Dev::alloc(2 * height.div_ceil(2) * 16, &s);
+            let partials = Dev::alloc(3 * 16, &s);
+            let out = Dev::alloc(4 * 16, &s);
+            let ch = chal.addr();
+            let fin =
+                Finalize([c.addr(), st.addr(), coeffs.addr(), ch, ch + 64, ch + 192, ch + 128, 0]);
+            let lambda = rng.ext();
+            let (ga, la, oa, ea, esa, pa, ala) = (
+                g.addr(),
+                layers.addr(),
+                out.addr(),
+                e.addr(),
+                eqs.addr(),
+                partials.addr(),
+                al.addr(),
+            );
+            let (h, eh, r) = (height as u64, height as u64, rounds as u64);
+            let fused = || {
+                launch(
+                    sp1_gpu_sys::logup_gkr::logup_gkr_interactions_rounds,
+                    (1, 1),
+                    BLOCK,
+                    &[
+                        arg(&ga),
+                        arg(&la),
+                        arg(&oa),
+                        arg(&ea),
+                        arg(&esa),
+                        arg(&pa),
+                        arg(&ala),
+                        arg(&h),
+                        arg(&eh),
+                        arg(&r),
+                        arg(&lambda),
+                        arg(&fin),
+                    ],
+                    SHMEM,
+                    &s,
+                );
+            };
+            gpu_ms(&s, 5, fused);
+            let mut t: Vec<f64> = (0..7).map(|_| gpu_ms(&s, reps, fused)).collect();
+            t.sort_by(f64::total_cmp);
+            println!(
+                "O5 interactions_rounds 2^{log} ({rounds} rounds): med {:.4} min {:.4} ms/launch, {:.1} us/round",
+                t[3],
+                t[0],
+                1e3 * t[3] / rounds as f64
+            );
+        }
+    }
+
     #[test]
     #[ignore = "measurement: run with --ignored --nocapture"]
     fn fix_and_sum_kernel_times() {
@@ -2469,7 +2647,14 @@ mod kernel_times {
             );
         }
         let device_too = std::env::var("SP1_I2C_KERNEL_DEVICE").is_ok_and(|v| v == "1");
-        for log_pairs in [12u32, 16, 18, 20] {
+        // `SP1_I2C_KERNEL_LOGS=4,8,12` picks the sizes (log2 pairs, at least 4; default 12,16,18,20).
+        let logs: Vec<u32> = std::env::var("SP1_I2C_KERNEL_LOGS")
+            .ok()
+            .map(|v| {
+                v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&x| x >= 4).collect()
+            })
+            .unwrap_or_else(|| vec![12, 16, 18, 20]);
+        for log_pairs in logs {
             let mut rng = Rng(77 + u64::from(log_pairs));
             let heights = vec![1u32 << (log_pairs - 3); 8];
             let l = HostLayer::random_circuit(&mut rng, &heights, None);

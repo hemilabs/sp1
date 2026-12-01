@@ -64,6 +64,14 @@
 //!   layer's queue and commit hooks (H1e), so every stream's queue carries the residency set and
 //!   its changes are committed before a command buffer is.
 //!
+//! - **Eager commit (WH1).** A launch is normally committed with the rest of its command buffer
+//!   at the next synchronize, readback or dispatch cap. After a host wait the GPU therefore idles
+//!   while the host encodes the whole next step (measured ~80-90 us per readback round at 2^28).
+//!   With [`eager_commit`] on, a launch encoded while the stream has no committed work left
+//!   running ([`Stream::flush_if_idle`]) commits its command buffer at once, so the GPU starts on
+//!   it while the host encodes the rest. Only when and how often work is committed changes: the
+//!   same dispatches, in the same order, with the order events above between command buffers.
+//!
 //! [`Stream::encode_compute`] and [`Stream::encode_blit`] are the entry points for launches and
 //! copies (H1c); [`add_queue_hook`] and [`add_commit_hook`] let the residency layer (H1e) attach
 //! its set to every queue and commit it before a command buffer is committed.
@@ -223,6 +231,46 @@ pub fn add_commit_hook(hook: CommitHook) {
 /// How long a host wait sleeps in `waitUntilSignaledValue:timeoutMS:` before it looks for a
 /// failed command buffer.
 const WAIT_SLICE_MS: u64 = 20;
+
+/// WH1: commits a launch's command buffer at once when the stream is idle ([`eager_commit`]):
+/// `1` on, `0` off, unset, empty or `auto` the per-GPU default ([`EAGER_COMMIT_VERIFIED_CHIPS`]).
+pub const EAGER_COMMIT_ENV: &str = "SP1_METAL_EAGER_COMMIT";
+
+/// WH1: device-name prefixes on which [`EAGER_COMMIT_ENV`] defaults to on: the chips it was
+/// measured on (the M5 Max; WH1 note). Elsewhere it stays off until an owner run on that chip
+/// shows no regression. It needs no ordering beyond the stream's own (no GPU-side waits between
+/// threadgroups), so this is a performance gate, not a correctness one.
+pub const EAGER_COMMIT_VERIFIED_CHIPS: &[&str] = &["Apple M5 Max"];
+
+/// WH1: whether eager commit is on for a [`EAGER_COMMIT_ENV`] value (`None`: unset) on a device
+/// called `device_name`. An unknown value is an error naming the accepted ones.
+pub fn select_eager_commit(value: Option<&str>, device_name: &str) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") | Some("auto") => {
+            Ok(EAGER_COMMIT_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip)))
+        }
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(format!("{EAGER_COMMIT_ENV}={other:?}: expected `auto`, `1` or `0`")),
+    }
+}
+
+/// WH1: the process's eager-commit choice, made once from [`EAGER_COMMIT_ENV`] and the device
+/// (off without a device). An invalid value panics with the accepted ones rather than being
+/// ignored, as `SP1_METAL_LOOKBACK` does.
+pub fn eager_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = super::alloc::device().map(|d| d.name().to_owned()).unwrap_or_default();
+        let value = std::env::var(EAGER_COMMIT_ENV).ok();
+        let on = select_eager_commit(value.as_deref(), &name)
+            .unwrap_or_else(|e| panic!("sp1-gpu (Metal): {e}"));
+        if super::residency::debug_enabled() {
+            eprintln!("sp1-gpu (Metal): eager commit {on} on {name}");
+        }
+        on
+    })
+}
 
 /// The most command buffers of a stream's queue that may hold one of Metal's 64 slots at once:
 /// in flight (committed, not seen complete), open, or being created by a thread. A stream at
@@ -400,6 +448,10 @@ struct State {
     /// Streams this one waited for since its last synchronize, with the highest value waited
     /// for: their failures are looked for before this stream reports its own work done.
     deps: Vec<(Weak<Stream>, u64)>,
+    /// WH1: launches in the command buffers [`Stream::flush_if_idle`] committed since the
+    /// stream's last other commit, so a fault's launch index still counts from that commit
+    /// (as it did with one batched command buffer).
+    eager_launches: usize,
 }
 
 /// A host callback waiting for its stream. It holds the stream, so a stream dropped with
@@ -498,6 +550,7 @@ impl Stream {
                 gate_pending: false,
                 error: None,
                 deps: Vec::new(),
+                eager_launches: 0,
             }),
             callbacks: Mutex::new(None),
             fail_next: AtomicU8::new(FAIL_NONE),
@@ -649,7 +702,7 @@ impl Stream {
             encoder: Encoder::None,
             encoders: 0,
             dispatches: 0,
-            launch: launch::CommandBufferState::default(),
+            launch: launch::CommandBufferState::starting_at(st.eager_launches),
         });
     }
 
@@ -759,6 +812,7 @@ impl Stream {
     fn flush_locked(&self, st: &mut State, force: bool) -> (u64, Option<CommandBuffer>) {
         debug_assert!(!force || st.open.is_some(), "a forced flush needs an open command buffer");
         let mut committed = None;
+        st.eager_launches = 0;
         if let Some(mut open) = st.open.take() {
             autoreleasepool(|| {
                 self.end_encoder(&mut open);
@@ -790,6 +844,24 @@ impl Stream {
         }
         self.retire_locked(st);
         (st.committed, committed)
+    }
+
+    /// WH1: commits the open command buffer if every command buffer committed before it is done
+    /// (the GPU has none of this stream's work left), and returns whether it did. It never waits:
+    /// the test is one read of the timeline. [`eager_commit`] calls it after a launch.
+    pub fn flush_if_idle(&self) -> Result<bool, CudaRustError> {
+        let mut st = self.lock();
+        if let Some(e) = self.error_locked(&st) {
+            return Err(e);
+        }
+        let Some(open) = &st.open else { return Ok(false) };
+        if self.timeline.signaled_value() < st.committed {
+            return Ok(false);
+        }
+        let launches = open.launch.launch_base() + open.launch.launches();
+        self.flush_locked(&mut st, false);
+        st.eager_launches = launches;
+        Ok(true)
     }
 
     /// Commits the open command buffer (PLAN section 3.5 flush); returns the timeline value that

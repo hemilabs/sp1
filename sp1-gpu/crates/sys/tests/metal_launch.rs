@@ -628,8 +628,19 @@ fn fault_launch(
 /// not (positive and negative control).
 #[test]
 fn fault_word_fails_the_request() {
-    let (okay, out) = run_child("child_fault_word", &[]);
-    assert!(okay, "child failed:\n{out}");
+    // WH1: once with the batched commit (one command buffer) and once with eager commit (the
+    // default on the M5 Max), where the launch index counts across the eagerly committed command
+    // buffers since the sync, so it is the same.
+    for eager in ["0", "1"] {
+        let (okay, out) = run_child("child_fault_word", &[("SP1_METAL_EAGER_COMMIT", eager)]);
+        assert!(okay, "eager {eager}, child failed:\n{out}");
+    }
+}
+
+/// WH1: the `launch N` index of a fault message.
+fn fault_launch_index(message: &str) -> u32 {
+    let rest = message.split("(launch ").nth(1).unwrap_or_else(|| panic!("no index: {message}"));
+    rest.split(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("no index: {message}"))
 }
 
 #[test]
@@ -652,8 +663,15 @@ fn child_fault_word() {
         must(fault_launch(&k, &a, n, if i == 6 { 5 } else { n }, &s));
     }
     let e = message_of(unsafe { cuda_stream_synchronize(h) }).unwrap();
-    assert!(
-        e.contains("h1c_fault") && e.contains("launch 6") && e.contains("index clamped"),
+    assert!(e.contains("h1c_fault") && e.contains("index clamped"), "{e}");
+    // The 7th launch since the sync: index 6, in one batched command buffer or (WH1, eager
+    // commit) counted across the eagerly committed ones since the sync; the first launch after
+    // the sync finds the stream idle, so with eager commit the fault's command buffer is a later
+    // one and the message says so.
+    assert_eq!(fault_launch_index(&e), 6, "{e}");
+    assert_eq!(
+        e.contains("since the stream's last batched commit"),
+        sp1_gpu_sys::metal::stream::eager_commit(),
         "{e}"
     );
     // Sticky: other calls fail too.
@@ -742,8 +760,88 @@ fn child_debug_mode() {
 /// `SP1_METAL_DISPATCHES_PER_CB` sets the dispatch cap.
 #[test]
 fn dispatch_cap_from_the_environment() {
-    let (okay, out) = run_child("child_dispatch_cap", &[("SP1_METAL_DISPATCHES_PER_CB", "4")]);
-    assert!(okay, "child failed:\n{out}");
+    // WH1: eager commit off, so that only the cap commits (the exact counts), and on (the M5
+    // Max default), where a command buffer may also be committed early but never holds more than
+    // the cap.
+    for eager in ["0", "1"] {
+        let (okay, out) = run_child(
+            "child_dispatch_cap",
+            &[("SP1_METAL_DISPATCHES_PER_CB", "4"), ("SP1_METAL_EAGER_COMMIT", eager)],
+        );
+        assert!(okay, "eager {eager}, child failed:\n{out}");
+    }
+}
+
+/// WH1: `SP1_METAL_EAGER_COMMIT=1` commits a launch's command buffer at once when the stream has
+/// no work running (the GPU starts while the host encodes the rest), and batches the launches
+/// encoded while that work runs; `0` keeps every launch open until a sync, as before. The results
+/// are the same either way.
+#[test]
+fn eager_commit_commits_on_an_idle_stream_only() {
+    let (okay, out) = run_child("child_eager_commit", &[("SP1_METAL_EAGER_COMMIT", "1")]);
+    assert!(okay, "eager on, child failed:\n{out}");
+    let (okay, out) = run_child("child_eager_commit", &[("SP1_METAL_EAGER_COMMIT", "0")]);
+    assert!(okay, "eager off, child failed:\n{out}");
+}
+
+#[test]
+#[ignore = "child process of eager_commit_commits_on_an_idle_stream_only"]
+fn child_eager_commit() {
+    assert!(is_child());
+    let on = std::env::var("SP1_METAL_EAGER_COMMIT").unwrap() == "1";
+    assert_eq!(sp1_gpu_sys::metal::stream::eager_commit(), on);
+    let s = new_stream();
+    let n = 1 << 16;
+    let a = DeviceMem::new(n * 4);
+    a.write_u32(&vec![0; n]);
+    let before = profile::snapshot();
+    // An idle stream: the first launch is committed by itself when eager commit is on.
+    must(add(a.addr(), n as u32, 1, &s));
+    if on {
+        assert_eq!(s.pending_value(), 1, "the first launch was not committed");
+        let start = Instant::now();
+        while s.completed_value() < 1 {
+            assert!(start.elapsed().as_secs() < 10, "the eager command buffer did not complete");
+            std::thread::yield_now();
+        }
+    } else {
+        // Still open: committing it now makes it the first command buffer.
+        assert_eq!(s.pending_value(), 1);
+        assert_eq!(s.completed_value(), 0);
+    }
+    // More launches, then one sync: every launch ran once, in order.
+    for _ in 0..63 {
+        must(add(a.addr(), n as u32, 1, &s));
+    }
+    must(s.synchronize());
+    assert!(a.read_u32(n).iter().all(|&x| x == 64));
+    let d = profile::snapshot().since(&before);
+    assert_eq!(d.launches, 64);
+    if on {
+        // At least the first launch; at most one per launch (each commits only on an idle stream).
+        assert!((1..=64).contains(&d.eager_flushes), "{d:?}");
+    } else {
+        assert_eq!(d.eager_flushes, 0, "{d:?}");
+    }
+}
+
+/// WH1: the eager-commit choice for each `SP1_METAL_EAGER_COMMIT` value and device name.
+#[test]
+fn eager_commit_selection() {
+    use sp1_gpu_sys::metal::stream::{select_eager_commit, EAGER_COMMIT_VERIFIED_CHIPS};
+    assert_eq!(EAGER_COMMIT_VERIFIED_CHIPS, &["Apple M5 Max"]);
+    for unset in [None, Some(""), Some("auto"), Some(" auto ")] {
+        assert_eq!(select_eager_commit(unset, "Apple M5 Max"), Ok(true));
+        for other in ["Apple M5", "Apple M5 Pro", "Apple M1", "Apple M4 Max", ""] {
+            assert_eq!(select_eager_commit(unset, other), Ok(false), "{other}");
+        }
+    }
+    assert_eq!(select_eager_commit(Some("1"), "Apple M1"), Ok(true));
+    assert_eq!(select_eager_commit(Some("0"), "Apple M5 Max"), Ok(false));
+    for bad in ["true", "2", "on"] {
+        let e = select_eager_commit(Some(bad), "Apple M5 Max").unwrap_err();
+        assert!(e.contains("SP1_METAL_EAGER_COMMIT") && e.contains(bad), "{e}");
+    }
 }
 
 #[test]
@@ -751,6 +849,9 @@ fn dispatch_cap_from_the_environment() {
 fn child_dispatch_cap() {
     assert!(is_child());
     assert_eq!(dispatches_per_command_buffer(), 4);
+    if sp1_gpu_sys::metal::stream::eager_commit() {
+        return child_dispatch_cap_eager();
+    }
     let s = new_stream();
     let a = DeviceMem::new(256 * 4);
     a.write_u32(&[0; 256]);
@@ -770,6 +871,28 @@ fn child_dispatch_cap() {
     // 10 dispatches with a cap of 4: committed after 4 and 8, two left open.
     assert_eq!(s.pending_value(), 3);
     assert_eq!(profile::snapshot().full_flushes, 2);
+    must(s.synchronize());
+    assert!(a.read_u32(256).iter().all(|&x| x == 10));
+}
+
+/// WH1: the dispatch cap with eager commit on. Which launches commit early depends on when the
+/// GPU finishes, so the checks are the invariants: every launch runs once, in order; the open
+/// command buffer is committed by the cap or by an idle stream, never left behind (all complete
+/// with no sync once the last launch fills or finds the stream idle); and no command buffer holds
+/// more than the cap (at least ceil(launches / cap) of them).
+fn child_dispatch_cap_eager() {
+    let s = new_stream();
+    let a = DeviceMem::new(256 * 4);
+    a.write_u32(&[0; 256]);
+    let before = profile::snapshot();
+    for _ in 0..10 {
+        must(add(a.addr(), 256, 1, &s));
+    }
+    let d = profile::snapshot().since(&before);
+    assert_eq!(d.launches, 10, "{d:?}");
+    assert!(d.eager_flushes >= 1, "the first launch on an idle stream was not committed: {d:?}");
+    assert!(s.pending_value() >= 3, "a command buffer above the cap: {}", s.pending_value());
+    assert!(d.full_flushes + d.eager_flushes <= s.pending_value(), "{d:?}");
     must(s.synchronize());
     assert!(a.read_u32(256).iter().all(|&x| x == 10));
 }
