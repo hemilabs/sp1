@@ -42,12 +42,14 @@ pub(crate) const KEYLESS_GRACE: Duration = Duration::from_secs(1);
 /// How often the trimmer looks at the server's activity.
 const POLL: Duration = Duration::from_millis(250);
 
-/// For its log line, the trimmer reads `phys_footprint` again every [`FOOTPRINT_POLL`] until two
-/// readings differ by less than [`FOOTPRINT_STEADY`], for at most [`FOOTPRINT_SETTLE`], and stops
-/// when a request arrives (the figure would include that request's memory).
+/// For its log line, the trimmer reads `phys_footprint` again every [`FOOTPRINT_POLL`] and
+/// reports the reading [`FOOTPRINT_SETTLE`] after the trim; it stops early when a request arrives
+/// (a later figure would include that request's memory) and says so. Released pages leave the
+/// footprint in steps, with plateaus of up to about 1 s between them (notes/IT1.md), so it does not
+/// stop at the first steady pair of readings. The line is a diagnostic: the 10 Hz sampler
+/// (`SP1_METAL_MEM_SAMPLE_MS`) is the measurement.
 const FOOTPRINT_POLL: Duration = Duration::from_millis(250);
-const FOOTPRINT_STEADY: u64 = 16 << 20;
-const FOOTPRINT_SETTLE: Duration = Duration::from_secs(5);
+const FOOTPRINT_SETTLE: Duration = Duration::from_secs(3);
 
 /// The idle time [`IDLE_TRIM_ENV`] asks for: [`DEFAULT_IDLE_TRIM`] when unset or empty, `None`
 /// (no trim) for `0`, `off` or a value that is not a number of seconds, at least
@@ -188,13 +190,9 @@ impl IdleTrim {
                     format!("read {waited:.2} s after the trim: a request arrived, not settled"),
                 );
             }
-            let now = crate::server::phys_footprint().0;
-            if now.abs_diff(last) < FOOTPRINT_STEADY {
-                return (now, format!("settled {waited:.2} s after the trim"));
-            }
-            last = now;
+            last = crate::server::phys_footprint().0;
             if started.elapsed() >= FOOTPRINT_SETTLE {
-                return (now, format!("read {waited:.2} s after the trim, still moving"));
+                return (last, format!("read {waited:.2} s after the trim"));
             }
         }
     }
@@ -218,8 +216,8 @@ impl IdleTrim {
             // Requests waiting for the trim go on now, before the log line below.
             drop(trimming);
             let Ok(Some(t)) = trimmed else { continue };
-            // The pages of released buffers leave `phys_footprint` a little later (measured: not
-            // at once; mostly within 0.5 s, the first trim of a server later, notes/IT1.md).
+            // The pages of released buffers leave `phys_footprint` a little later, in steps (up to
+            // about 1.3 s after the trim in the measured runs, notes/IT1.md).
             let (footprint_after, settled) = self.settled_footprint().await;
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             eprintln!(
