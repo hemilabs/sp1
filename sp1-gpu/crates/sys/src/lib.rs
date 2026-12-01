@@ -215,6 +215,30 @@ pub fn metal_alloc_phase_peak_resident_bytes() -> Option<u64> {
     None
 }
 
+/// The Metal device's name (`MTLDevice.name`, e.g. `Apple M5 Max`), or `None` without a device,
+/// for per-GPU defaults in the crates above `sys` (the zerocheck bivariate kernel, O3G). `None` on
+/// macOS builds of the other backends.
+#[cfg(all(target_os = "macos", metal_backend))]
+pub fn metal_device_name() -> Option<&'static str> {
+    metal::info::device_name()
+}
+
+/// See the Metal build's function: `None` here.
+#[cfg(all(target_os = "macos", not(metal_backend)))]
+pub fn metal_device_name() -> Option<&'static str> {
+    None
+}
+
+/// Whether `SP1_METAL_DEBUG=1` (`metal::residency::debug_enabled`, PLAN 3.7), under which the
+/// per-GPU default choices are reported on stderr. `false` on macOS builds of the other backends.
+#[cfg(target_os = "macos")]
+pub fn metal_debug_enabled() -> bool {
+    #[cfg(metal_backend)]
+    return metal::residency::debug_enabled();
+    #[cfg(not(metal_backend))]
+    false
+}
+
 /// The Metal allocator's GPU-resident bytes now and their peak since process start (live, cached,
 /// pinned and registered: `metal::alloc::stats()`), or `None` on macOS builds of the other
 /// backends. For the server's per-proof G-MEM line (docs/metal-port/PLAN.md V0; added by V0).

@@ -1688,7 +1688,7 @@ net -5.82 %. The 16 GiB tier now scores 2.70 M c/s, at PLAN §8's M-3 target (~1
 Peaks against the tier figures (P4): GPU-resident is inside both tiers. The 2^28 `phys_footprint` lifetime max
 reaches 16.08 (new) and 16.10 (old) GiB, 0.01-0.03 GiB above the 16.01-16.07 band, in **both** arms: base drift
 already seen at every W7 merge, not a W7 change (no W7 item allocates more). One profiled 16 GiB new process reached
-15.12 GiB (unprofiled max 15.11). The tier figures are unchanged (owner decision, PLAN E-W7-6).
+15.12 GiB (unprofiled max 15.11). The tier figures are unchanged (owner decision, PLAN E-W7-6). Since E-W7-9 (b) these values are inside the documented bands (W7.6).
 
 ### W7.2 Host waits and GPU idle by cause (one profiled process per arm, `SP1_METAL_PROFILE=1`, `SP1_METAL_TIMELINE`, scored proofs 1-3)
 
@@ -1736,7 +1736,7 @@ old rounds. With `SP1_METAL_EAGER_COMMIT=0` on the new server (2 processes, 4 ro
 5.31 s, so the slow rounds are not shown to come from eager commit (WH1's only change on the helper's path). The
 median is +0.5 %, inside P3's 3 % stage limit, and the job is faster; recorded as a lead. Single rounds of both arms
 reach a 19.82-19.83 GiB group bound (helper peak 14.62-14.64 GiB) against the accepted ~19.6 GiB (E-W6b-9): the
-same helper variance on both trees.
+same helper variance on both trees. E-W7-9 (b) documents these single rounds in the band (W7.6).
 
 ### W7.4 Correctness at the gate
 
@@ -1774,3 +1774,16 @@ One server (new), `SP1_V8_REPEAT=4` (4 × [zkop-mix(200) warm-up + 3 scored zkop
 sha1 `169d24c77f65`, IT1 at `8ed10ec0e` on base `96d2f582a`), one process, `SP1_V8_IDLE_SECS=12`, default trim
 (30 s, 1 s with no key): the trim fired 1.2 s after the last `Destroy`, released 3.76 GiB in 13.3 ms; **GPU-resident
 9.58 → 5.82 GiB, `phys_footprint` 10.37 → 6.60 GiB** (`o12/it1trim-28.log`). This matches IT1's own figures.
+
+### W7.6 Documented memory bands, widened to the measured base (owner decision 2026-12-01, PLAN E-W7-9 (b))
+
+Documentation only: no tier, cap, budget or charge changes. The bands below replace the earlier figures
+(2^28 lifetime max 16.01-16.07 GiB; 16 GiB tier up to 15.11 GiB; Groth16 group bound ~19.6 GiB, E-W6b-9) as the
+reference later gates compare against. Every value was measured at this gate (W7.1, W7.3, W7.5; logs in
+`scratch/sp1/W7/GATE/`, index `GATE.log`) on both the W7 start `acde45312` and the merged `f76993bf8`.
+
+| figure | band | measured at the W7 gate |
+|---|---|---|
+| 2^28 (36 GB tier) server `phys_footprint` lifetime max | **16.01-16.10 GiB** | old 16.04-16.10, new 16.05-16.08 (W7.1); sustained 16.03 → 16.07 over 16 proofs (W7.5) |
+| 16 GiB budget, arena off (24 GB tier), `phys_footprint` lifetime max | **up to 15.12 GiB** | old 14.85-15.10, new 14.87-15.11 (W7.1); one profiled new process 15.12 |
+| Groth16 group bound (helper lifetime peak + server `phys_footprint` at the Groth16 end), 2^28 | **median ~19.6 GiB; single rounds up to 19.83 GiB** | old median 19.645 (19.57-19.82, n = 6), new 19.605 (19.10-19.83, n = 10) (W7.3) |
