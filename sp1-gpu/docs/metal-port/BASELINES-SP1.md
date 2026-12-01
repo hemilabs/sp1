@@ -1631,24 +1631,26 @@ O7's 2^28 range (20.36-20.44 GiB). An idle worker server holds **11.2-11.3 GiB**
 The holders (pool cache up to the tier's 4 GiB cap, pinned trace buffers and the per-process caches) are not
 broken down here. This is a lead for small Macs: E-W6b-5 in PLAN.
 
-## WH1: eager commit, waits and hand-off (W7, 2026-11-30; `notes/WH1.md`)
+## WH1: eager commit, waits and hand-off (W7, 2026-11-30, fix round 1 2026-12-01; `notes/WH1.md`)
 
-Interleaved A/B, zkop-mix(3202) compressed `stark_secs` through V8's worker benchmark, one process per run under
-exclusive `gpu-run --huge`, warm-up process discarded. A = `zkminer/metal` `acde45312`, B = `sp1metal/WH1` (eager
-commit on by default on the M5 Max). 2^28 = `GPU_RUN_SP1_CEILING=0 --no-budget` (arena on by `hw.memsize`);
-16 GiB = `--budget 16G`, `SP1_METAL_POOL_ARENA=0`. Load 1.8-9.4 (ZS13 and IT1 between the runs); "kept" sets aside
-processes above load 6.
+Interleaved A/B, zkop-mix(3202) compressed `stark_secs` through V8's worker benchmark, one process per run (3 scored
+proofs) under exclusive `gpu-run --huge`, warm-up process discarded, 4+4 processes per setting. A = `zkminer/metal`
+`96d2f582a`, B = `sp1metal/WH1` `9c142ee6a` (eager commit on by default on the M5 Max). 2^28 =
+`GPU_RUN_SP1_CEILING=0 --no-budget` (arena on by `hw.memsize`); 16 GiB = `--budget 16G`, `SP1_METAL_POOL_ARENA=0`.
+Quiet machine: no build process before each lock attempt; other processes' %CPU median 114-121 (idle) during every
+kept lock hold; 1-minute load 1.6-5.1 (three 16 GiB holds 4-19 while decaying from a build that ended before the
+lock); one process invalidated by a build during its hold and re-run.
 
 | setting | A median (range, n) | B median (range, n) | B vs A | host waits/proof | GPU-resident peak A / B | `phys_footprint` max A / B |
 |---|---|---|---|---|---|---|
-| 2^28, all | 12.021 s (11.972-12.265, 15) | **11.949 s** (11.924-12.091, 15) | -0.60 % | 3,435 / 3,435 | 13.56-13.59 / 13.56-13.58 GiB | 16.05-16.09 / 16.05-16.09 GiB |
-| 2^28, kept | 12.020 s (12) | 11.949 s (9) | -0.59 % | | | |
-| 16 GiB, all | 19.707 s (19.666-21.653, 12) | **19.576 s** (19.514-21.646, 12) | -0.67 % | 6,759 / 6,759 | 12.73-12.76 / 12.73-12.74 GiB | 14.70-15.09 / 14.71-15.10 GiB |
-| 16 GiB, kept | 19.701 s (19.666-19.762, 9) | 19.576 s (19.514-19.618, 6) | -0.63 % | | | |
+| 2^28 | 11.933 s (11.907-12.076, 12) | **11.880 s** (11.853-11.989, 12) | -0.44 % | 3,435 / 3,435 | 13.58 / 13.56-13.58 GiB | 16.05-16.10 / 16.05-16.07 GiB |
+| 16 GiB | 19.572 s (19.502-19.616, 12) | **19.405 s** (19.378-19.509, 12) | -0.85 % | 6,759 / 6,759 | 12.73-12.74 / 12.72-12.75 GiB | 14.84-15.07 / 14.86-15.11 GiB |
 
-GPU idle per proof (timeline, profiled processes, proofs 1-3): 2^28 1.477 -> 1.411 s (12 %; R1's 2.31 s was with the
-overlap off), 16 GiB 4.060 -> 3.840 s. Per readback round ~250 us of idle: ~65-70 us completion latency, ~75-90 us
+The base's 2^28 `phys_footprint` lifetime max reaches 16.10 GiB (16.09-16.11 in other sessions), above the
+16.01-16.07 figure: base drift, recorded for the owner; the tier figures are unchanged.
+
+GPU idle per proof (timeline, 3 profiled processes per arm): 2^28 1.444 -> 1.358 s; 2^28 overlap off 2.358 ->
+2.310 s; 16 GiB 4.038 -> 3.853 s. Per readback round ~250 us of idle: ~65-70 us completion latency, ~75-90 us
 host, ~85 us launch latency on an idle GPU. Hand-off per core shard: recursion executor 23-24 ms (both settings),
 lift host tracegen 10 ms (2^28) / 16-18 ms plus 10-25 ms device-stage gaps (16 GiB), lift CPU verify 9-30 ms and the
 next record 33-40 ms (16 GiB, overlap off).
-

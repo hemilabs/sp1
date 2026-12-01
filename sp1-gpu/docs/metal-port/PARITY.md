@@ -661,8 +661,8 @@ No rows: B6 adds no deviation and closes none (its note). Its numbers are in `BA
 
 | Feature | CUDA / HIP / SYCL | Metal (WH1) | Parity item |
 |---|---|---|---|
-| When a launch is submitted | CUDA/HIP: at launch (the driver's queue); SYCL: at submit | batched: with its command buffer at the next sync/readback or the 2,048-dispatch cap; `SP1_METAL_EAGER_COMMIT` (`auto` = on for "Apple M5 Max" only, `1`/`0` override): a launch on a stream with no committed work running commits at once (closer to CUDA); same dispatches and order. Measured -0.6 % at 2^28 and at 16 GiB | owner A/B on other chips to extend the default |
-| Kernel fault message "launch N" | n/a | N counts from the launch's command buffer; with eager commit a new command buffer starts after an idle stream, so N can be smaller than the caller's count | none (diagnostic text) |
+| When a launch is submitted | CUDA/HIP: at launch (the driver's queue); SYCL: at submit | batched: with its command buffer at the next sync/readback or the 2,048-dispatch cap; `SP1_METAL_EAGER_COMMIT` (`auto` = on for "Apple M5 Max" only, `1`/`0` override): a launch on a stream with no committed work running commits at once (closer to CUDA); same dispatches and order. Measured -0.44 % at 2^28 and -0.85 % at 16 GiB (fix round 1, quiet machine) | owner A/B on other chips to extend the default |
+| Kernel fault message "launch N" | n/a | N counts the stream's launches since its last batched commit, the same N as without eager commit (the stream carries the launches of its eagerly committed command buffers); when the faulting launch is in an eagerly started command buffer the message reads "launch N since the stream's last batched commit; i of its eagerly started command buffer" | none (diagnostic text) |
 | `SP1_METAL_PROFILE` report | n/a | gains `eager_flushes=` at the end of each line | none |
 
 ## 2. Rows from the W1 reviews
