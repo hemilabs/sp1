@@ -2317,3 +2317,17 @@ The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
   - zkop-mix compressed `stark_secs`, n = 9 per setting: **11.304 s at 2^28** (+0.04 % vs 11.30) and
     **18.577 s at 16 GiB with the arena off** (+0.15 % vs 18.55). Peaks are inside the W7.6 bands:
     16.07-16.08 GiB and 14.87-15.07 GiB.
+- **E-W7-12. SB1 M2 pack run on a 16 GB M2 (applegpu_g14): PASS, 0 unexpected.** Owner run of
+  `scratch/sp1/W5/SB1/m2pack/sp1-sb1-m2pack.tar.gz` (sha256 `2c8c53a0…`, unchanged since E-W5-9) on
+  2026-12-02, about 22 min in all; owner-side results tarball `results-sb1-20261202-202302.tar.gz` (not copied
+  here). Closes E-W5-10 (c) and the SB1 half of E-W6-8 (b).
+  - **new.metallib: 15/15 PASS.** Challenger 5/5, warp stress 10/10 runs, gkr device rounds 3/3 runs (6/6
+    each), jagged cached 3/3 (364 s).
+  - **old.metallib: 15/15 PASS.** The same steps; jagged cached 355 s.
+  - **Negative steps (neg.metallib) fail as expected:** challenger (3 of 5 fail, `metal_transcript.rs:430`
+    and `:771`), gkr device rounds (5 of 6 fail, `metal_logup_gkr_round.rs:1372`), jagged cached
+    (`metal_jagged_assist.rs:235/266`). The round-by-round control passes on neg (185 s), as expected.
+  - **What it decides:** SB1's form is correct on applegpu_g14. The old form did not show the fault on this
+    M2 either, so the pack neither confirms nor rules out the risc0 `f402661b0` fault class for SP1's kernels;
+    E-W5-6's rule (no SIMD-group barriers) stays binding. The O2 pack on M1/M2 is still owed (rebuild it on
+    the tip first; the E-W6-8 pack predates O5).
