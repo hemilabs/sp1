@@ -569,6 +569,11 @@ pub mod jagged;
 pub mod kernels;
 pub mod logup_gkr;
 pub mod merkle_tree;
+/// The Apple Metal backend (macOS only). Kept out of the cbindgen header that the CUDA, HIP and
+/// SYCL builds compile: its Rust stand-ins for the C ABI (e.g. `cuda_mem_copy_device_to_device_async`)
+/// and its constants would collide with the C++ declarations.
+///
+/// cbindgen:ignore
 #[cfg(metal_backend)]
 pub mod metal;
 pub mod mle;
