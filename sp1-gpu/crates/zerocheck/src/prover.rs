@@ -136,11 +136,27 @@ pub(crate) enum ZcInfMode {
 
 /// `SP1_GPU_ZC_INF_CHECK=1` wins; otherwise `SP1_GPU_ZC_INF=0/1`, by default
 /// on for the SYCL backend (measured on the Arc Pro B70) and off elsewhere.
+/// Always off on Metal, whose kernels have no top-degree path (see below).
 pub(crate) fn zc_inf_mode() -> ZcInfMode {
     static MODE: std::sync::OnceLock<ZcInfMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         // Unset or empty: None; "0": Some(false); anything else: Some(true).
         let flag = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| v != "0");
+        // Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): the Metal zerocheck kernels
+        // have no point-at-infinity variant (they never read `ChunkStatic::inf`, nor the
+        // bivariate kernels' `inf_mode` argument), so the mode stays off whatever the variables
+        // say; it would otherwise give wrong round messages. PARITY: not ported.
+        if !zc_inf_supported(sp1_gpu_cudart::sys::BACKEND) {
+            if flag("SP1_GPU_ZC_INF_CHECK") == Some(true) || flag("SP1_GPU_ZC_INF") == Some(true) {
+                tracing::warn!(
+                    "SP1_GPU_ZC_INF / SP1_GPU_ZC_INF_CHECK ignored: the {} zerocheck kernels \
+                     have no top-degree variant (docs/metal-port/PLAN.md PARITY)",
+                    sp1_gpu_cudart::sys::BACKEND
+                );
+            }
+            return ZcInfMode::Off;
+        }
+        // Metal arm (docs/metal-port/PLAN.md H3): Metal returned above.
         let inf_default = sp1_gpu_cudart::sys::BACKEND == "sycl";
         if flag("SP1_GPU_ZC_INF_CHECK") == Some(true) {
             ZcInfMode::Check
@@ -150,6 +166,12 @@ pub(crate) fn zc_inf_mode() -> ZcInfMode {
             ZcInfMode::Off
         }
     })
+}
+
+/// Whether `backend`'s zerocheck kernels have the top-degree ("point at infinity") variant of
+/// `SP1_GPU_ZC_INF`: CUDA, HIP and SYCL do, Metal does not (REBASE-02d758e20, PARITY).
+fn zc_inf_supported(backend: &str) -> bool {
+    backend != "metal"
 }
 
 /// `SP1_GPU_ZC_STATS=1`: print per-chip full vs top-degree instruction counts
@@ -1677,6 +1699,8 @@ const ZEROCHECK_SYCL_BIV_VRF_DEFAULT: u32 = 8;
 /// Registers the wave-uniform G = 4 bivariate kernel keeps in VGPRs
 /// (`SP1_GPU_ZEROCHECK_BIV_VRF` ∈ {0, 8, 16, 32}).
 pub(crate) fn zerocheck_biv_vrf_size() -> u32 {
+    // Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): not read on Metal, which has no
+    // wave-uniform kernels (`uniform_kernels_available_for`).
     let default = if rdna_defaults() {
         0
     } else if sp1_gpu_cudart::sys::BACKEND == "sycl" {
@@ -1701,6 +1725,8 @@ pub(crate) fn zerocheck_vrf_size() -> u32 {
     if !zerocheck_uniform_enabled() {
         return 0;
     }
+    // Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): Metal returned 0 above (no
+    // wave-uniform kernels).
     let default = if rdna_defaults() || sp1_gpu_cudart::sys::BACKEND == "sycl" {
         // ZEROCHECK_SYCL_VRF_DEFAULT on SYCL; RDNA's tuned value happens to be the same.
         ZEROCHECK_SYCL_VRF_DEFAULT
@@ -4422,6 +4448,10 @@ mod tests {
             }
         }
         assert!(!uniform_kernels_available_for("metal"));
+        assert!(!zc_inf_supported("metal"));
+        for backend in ["cuda", "hip", "sycl"] {
+            assert!(zc_inf_supported(backend), "{backend}");
+        }
         assert_eq!(backend_max_fused_regs("metal"), Some(128));
 
         // Metal (E-W7-9 (c)): the vec4 kernel (G = 4) only on the M5 Max, not on an Ultra part;
@@ -4552,6 +4582,7 @@ mod tests {
                 coop_assert_slots: std::ptr::null(),
                 coop_n_levels: 1,
                 coop_n_phys: 0,
+                inf: std::ptr::null(),
             };
             assert!(!coop_fits(&chunk));
             assert!(!coop_wide_fits(&chunk));

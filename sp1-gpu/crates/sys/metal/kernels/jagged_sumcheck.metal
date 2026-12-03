@@ -7,6 +7,8 @@
 //   2 getters;
 // - `sys/lib/jagged_sumcheck/jagged_sumcheck.cu:9-84`   jaggedTwoRoundSumAsPoly, 1 getter;
 // - `sys/lib/jagged_sumcheck/jagged_sumcheck.cu:86-149` jaggedTwoRoundFixAndSum, 1 getter;
+// - `sys/lib/jagged_sumcheck/jagged_sumcheck.cu:151-276` jaggedTwoRoundSumAsPolyFactored and
+//   jaggedTwoRoundFixAndSumFactored (hemilabs/sp1 #22, eq(z_row, ·) factored), 2 getters;
 // - `sys/lib/jagged_sumcheck/jagged_sumcheck.cu:151-237` paddedHadamardFixAndSum, 1 getter
 //   (with CUDA's guarded stores at `secondIdx`);
 // - `sys/lib/jagged_sumcheck/jagged_sumcheck.cu:245-335` hadamardFoldOne / hadamardFoldAndGrid
@@ -275,16 +277,20 @@ hadamard_fix_last_variable_and_sum_as_poly<ext_t>(
 // ---------------------------------------------------------------------------------------------
 
 // JaggedMle<JaggedSumcheckData> (jagged.cuh, jagged_sumcheck.cuh), passed by value: the Rust
-// `JaggedFirstRoundPolyRaw` (`jagged_sumcheck/src/sumcheck.rs`), 48 bytes, 8-aligned.
+// `JaggedFirstRoundPolyRaw` (`jagged_sumcheck/src/sumcheck.rs`), 56 bytes, 8-aligned.
 // colIndex[j] is the column of dense pair j, startIndices[c] the first pair of column c; the
 // first-round p is base[2j + y] and q is eqZCol[c] * eqZRow[2 (j - startIndices[c]) + y].
-// `height` is half the number of base values (the number of dense pairs).
+// With eq(z_row, ·) factored (hemilabs/sp1 #22, `EqZRow::Factored`), eqZRow is null and
+// eqZRow[4m + l] = eqZRowQuad[m] * E[l], E the eq table of z_row's last two coordinates (applied
+// by the host or passed in); else eqZRowQuad is null. `height` is half the number of base values
+// (the number of dense pairs).
 struct JaggedSumcheckMle {
     const device uint* col_index;
     const device uint* start_indices;
     const device felt_t* base;
     const device ext_t* eq_z_col;
     const device ext_t* eq_z_row;
+    const device ext_t* eq_z_row_quad;
     ulong height;
 };
 
@@ -322,7 +328,7 @@ struct JaggedTwoRoundSumParams {
     JaggedSumcheckMle mle;
 };
 
-// @sp1-kernel jagged_two_round_sum_as_poly args=ptr,bytes:48:8:ptrs5 simd32
+// @sp1-kernel jagged_two_round_sum_as_poly args=ptr,bytes:56:8:ptrs6 simd32
 kernel void jagged_two_round_sum_as_poly(constant JaggedTwoRoundSumParams& p [[buffer(0)]],
                                          SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
     const uint block_size = blockDim.x * blockDim.y * blockDim.z;
@@ -401,7 +407,7 @@ SP1_FN void jagged_fold_twice(constant JaggedSumcheckMle& m, ulong k, ext_t alph
     q_out = alpha2.interpolateLinear(q1, q0);
 }
 
-// @sp1-kernel jagged_two_round_fix_and_sum args=ptr,bytes:48:8:ptrs5,ptr,ptr,ext,ext simd32
+// @sp1-kernel jagged_two_round_fix_and_sum args=ptr,bytes:56:8:ptrs6,ptr,ptr,ext,ext simd32
 kernel void jagged_two_round_fix_and_sum(constant JaggedTwoRoundFixParams& p [[buffer(0)]],
                                          SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
     const uint block_size = blockDim.x * blockDim.y * blockDim.z;
@@ -421,6 +427,142 @@ kernel void jagged_two_round_fix_and_sum(constant JaggedTwoRoundFixParams& p [[b
         p.output_p[k0] = fp0;
         p.output_q[k0] = fq0;
         jagged_fold_twice(p.mle, k1, alpha1, alpha2, fp1, fq1);
+        p.output_p[k1] = fp1;
+        p.output_q[k1] = fq1;
+
+        eval_zero += fq0 * fp0;
+        eval_half += (fq0 + fq1) * (fp0 + fp1);
+    }
+
+    SP1_EXTERN_SHARED(ext_t, shared);
+    const ext_t zero_sum = block_sum(sp1_thread_rank, block_size, eval_zero, shared);
+    const ext_t half_sum = block_sum(sp1_thread_rank, block_size, eval_half, shared);
+    if (sp1_thread_rank == 0) {
+        const ulong slot = ulong(gridDim.x) * blockIdx.y + blockIdx.x;
+        p.evaluations[slot] = zero_sum;
+        p.evaluations[ulong(gridDim.x) * gridDim.y + slot] = half_sum;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two kernels above with eq(z_row, ·) factored (jagged_sumcheck.cu:151-276, hemilabs/sp1 #22)
+// ---------------------------------------------------------------------------------------------
+//
+// When every column's height is a multiple of 8 (the host checks it, `EqZRow::new`), the 4
+// elements of a sum-as-poly iteration and the 8 of a fix-and-sum iteration lie in one column at
+// rows 4m.. and 8m..; q is then eqZCol[c] * eqZRowQuad[m] times a constant of the element's
+// position, which the host applies (sum-as-poly) or passes in (fix-and-sum's `q_scale`: E folded
+// with both challenges). The field arithmetic is exact, so the outputs equal the full-table
+// kernels' values. Same launch shape, reductions and partial layout as those kernels.
+
+// acc[k] = sum of (base combination k) * eqZCol[c] * eqZRowQuad[m]: the host multiplies value k by
+// the combination of E that `jagged_two_round_sum_as_poly` applies to q.
+// @sp1-kernel jagged_two_round_sum_as_poly_factored args=ptr,bytes:56:8:ptrs6 simd32
+kernel void jagged_two_round_sum_as_poly_factored(
+    constant JaggedTwoRoundSumParams& p [[buffer(0)]], SP1_SMEM_ARG, SP1_KERNEL_INDEX_ARGS) {
+    const uint block_size = blockDim.x * blockDim.y * blockDim.z;
+    ext_t a0 = ext_t::zero(), a1 = ext_t::zero(), a2 = ext_t::zero(), a3 = ext_t::zero();
+    ext_t a4 = ext_t::zero(), a5 = ext_t::zero(), a6 = ext_t::zero(), a7 = ext_t::zero();
+
+    const ulong count = p.mle.height >> 1;
+    const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over pair couples; by-value accumulators, no call, no private array
+    for (ulong i = ulong(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        // Pairs 2i and 2i + 1: elements 4i..4i + 3, rows 4m..4m + 3 of one column.
+        const ulong j = i << 1;
+        const ulong col = p.mle.col_index[j];
+        const ulong row = j - ulong(p.mle.start_indices[col]);
+        const ext_t w = p.mle.eq_z_col[col] * p.mle.eq_z_row_quad[row >> 1];
+        const felt_t b00 = p.mle.base[i << 2];
+        const felt_t b01 = p.mle.base[(i << 2) + 1];
+        const felt_t b10 = p.mle.base[(i << 2) + 2];
+        const felt_t b11 = p.mle.base[(i << 2) + 3];
+
+        a0 += w * b00;
+        a1 += w * b01;
+        a2 += w * (b00 + b01);
+        a3 += w * b10;
+        a4 += w * (b10 + b11);
+        a5 += w * (b00 + b10);
+        a6 += w * (b01 + b11);
+        a7 += w * (b00 + b01 + b10 + b11);
+    }
+
+    SP1_EXTERN_SHARED(ext_t, shared);
+    const uint rank = sp1_thread_rank;
+    const ulong plane = ulong(gridDim.x) * gridDim.y;
+    const ulong slot = ulong(gridDim.x) * blockIdx.y + blockIdx.x;
+    const ext_t s0 = block_sum(rank, block_size, a0, shared);
+    const ext_t s1 = block_sum(rank, block_size, a1, shared);
+    const ext_t s2 = block_sum(rank, block_size, a2, shared);
+    const ext_t s3 = block_sum(rank, block_size, a3, shared);
+    const ext_t s4 = block_sum(rank, block_size, a4, shared);
+    const ext_t s5 = block_sum(rank, block_size, a5, shared);
+    const ext_t s6 = block_sum(rank, block_size, a6, shared);
+    const ext_t s7 = block_sum(rank, block_size, a7, shared);
+    if (rank == 0) {
+        p.evaluations[slot] = s0;
+        p.evaluations[plane + slot] = s1;
+        p.evaluations[2 * plane + slot] = s2;
+        p.evaluations[3 * plane + slot] = s3;
+        p.evaluations[4 * plane + slot] = s4;
+        p.evaluations[5 * plane + slot] = s5;
+        p.evaluations[6 * plane + slot] = s6;
+        p.evaluations[7 * plane + slot] = s7;
+    }
+}
+
+// jaggedTwoRoundFixAndSumFactored(..., ext_t alpha1, ext_t alpha2, ext_t qScale): the doubly
+// folded q at rows 4m.. is eqZCol[c] * eqZRowQuad[m] * qScale, with
+// qScale = sum_{u,y} L_{alpha2}(u) L_{alpha1}(y) E[2u + y]; p is folded as in the full kernel.
+struct JaggedTwoRoundFixFactoredParams {
+    device ext_t* evaluations;
+    JaggedSumcheckMle mle;
+    device ext_t* output_p;
+    device ext_t* output_q;
+    ext_t alpha1;
+    ext_t alpha2;
+    ext_t q_scale;
+};
+
+// The doubly-folded p at output k (dense pairs 2k and 2k + 1), as `jagged_fold_twice`'s.
+SP1_FN ext_t jagged_fold_p_twice(constant JaggedSumcheckMle& m, ulong k, ext_t alpha1,
+                                 ext_t alpha2) {
+    const ulong j0 = k << 1;
+    const ulong j1 = j0 + 1;
+    const ext_t once0 = alpha1.interpolateLinear(m.base[(j0 << 1) + 1], m.base[j0 << 1]);
+    const ext_t once1 = alpha1.interpolateLinear(m.base[(j1 << 1) + 1], m.base[j1 << 1]);
+    return alpha2.interpolateLinear(once1, once0);
+}
+
+// @sp1-kernel jagged_two_round_fix_and_sum_factored args=ptr,bytes:56:8:ptrs6,ptr,ptr,ext,ext,ext simd32
+kernel void jagged_two_round_fix_and_sum_factored(
+    constant JaggedTwoRoundFixFactoredParams& p [[buffer(0)]], SP1_SMEM_ARG,
+    SP1_KERNEL_INDEX_ARGS) {
+    const uint block_size = blockDim.x * blockDim.y * blockDim.z;
+    const ext_t alpha1 = p.alpha1;
+    const ext_t alpha2 = p.alpha2;
+    const ext_t q_scale = p.q_scale;
+    ext_t eval_zero = ext_t::zero();
+    ext_t eval_half = ext_t::zero();
+
+    const ulong count = p.mle.height >> 2;
+    const ulong stride = ulong(blockDim.x) * gridDim.x;
+    // @sp1-loop: grid-stride over output pairs; by-value accumulators, inline calls only
+    for (ulong i = ulong(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        // Pairs 4i..4i + 3: elements 8i..8i + 7, rows 8m..8m + 7 of one column.
+        const ulong j0 = i << 2;
+        const ulong col = p.mle.col_index[j0];
+        const ulong row = j0 - ulong(p.mle.start_indices[col]);
+        const ext_t w = p.mle.eq_z_col[col] * q_scale;
+        const ulong k0 = i << 1;
+        const ulong k1 = k0 + 1;
+        const ext_t fp0 = jagged_fold_p_twice(p.mle, k0, alpha1, alpha2);
+        const ext_t fq0 = w * p.mle.eq_z_row_quad[row >> 1];
+        p.output_p[k0] = fp0;
+        p.output_q[k0] = fq0;
+        const ext_t fp1 = jagged_fold_p_twice(p.mle, k1, alpha1, alpha2);
+        const ext_t fq1 = w * p.mle.eq_z_row_quad[(row >> 1) + 1];
         p.output_p[k1] = fp1;
         p.output_q[k1] = fq1;
 

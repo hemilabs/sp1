@@ -636,10 +636,11 @@ impl Jagged {
     }
 }
 
-/// The device copy plus the 48-byte `JaggedMle<JaggedSumcheckData>` (`JaggedFirstRoundPolyRaw`).
+/// The device copy plus the 56-byte `JaggedMle<JaggedSumcheckData>` (`JaggedFirstRoundPolyRaw`):
+/// five pointers, the factored table's pointer (null here: the full table) and the height.
 struct DevJagged {
     _bufs: [Dev; 5],
-    raw: [u64; 6],
+    raw: [u64; 7],
 }
 
 fn upload_jagged(j: &Jagged) -> DevJagged {
@@ -656,6 +657,7 @@ fn upload_jagged(j: &Jagged) -> DevJagged {
         bufs[2].ptr as u64,
         bufs[3].ptr as u64,
         bufs[4].ptr as u64,
+        0,
         j.pairs() as u64,
     ];
     DevJagged { _bufs: bufs, raw }
@@ -802,23 +804,166 @@ fn two_round_model_matches_the_claim() {
     assert_eq!(s[0] + s[1] + s[3] + h11, claim);
 }
 
-// ---- the JaggedMle argument: five pointer words, then a scalar -----------------------------------
+// ---- eq(z_row, ·) factored (hemilabs/sp1 #22): the `*_factored` kernels ---------------------------
 
-/// The packer collects only the first five words of a `bytes:48:8:ptrs5` struct as pointers, so
-/// `SP1_METAL_DEBUG` does not report the `height` field (a plain `bytes:48:8:ptrs` would).
+/// A jagged polynomial whose row eq table factors as eq_z_row[4m + l] = quad[m] · e[l] (what
+/// `EqZRow::Factored` describes), with its full table filled in from the factors, so that the
+/// factored kernels can be checked against the full-table kernels and their models.
+struct FactoredJagged {
+    full: Jagged,
+    quad: Vec<EF>,
+    e: [EF; 4],
+}
+
+impl FactoredJagged {
+    fn random(rng: &mut Rng, pairs_per_col: &[usize]) -> Self {
+        let mut full = Jagged::random(rng, pairs_per_col);
+        let rows = full.eq_z_row.len();
+        let quad = rng.exts(rows.div_ceil(4).max(1));
+        let e = [rng.ext(), rng.ext(), rng.ext(), rng.ext()];
+        for (r, v) in full.eq_z_row.iter_mut().enumerate() {
+            *v = quad[r >> 2] * e[r & 3];
+        }
+        Self { full, quad, e }
+    }
+
+    /// The device copy with the factored table: eqZRow null, eqZRowQuad the quad table.
+    fn upload(&self) -> DevJagged {
+        let j = &self.full;
+        let bufs = [
+            Dev::upload(&j.col_index),
+            Dev::upload(&j.start_indices),
+            Dev::upload(&j.base),
+            Dev::upload(&j.eq_z_col),
+            Dev::upload(&self.quad),
+        ];
+        let raw = [
+            bufs[0].ptr as u64,
+            bufs[1].ptr as u64,
+            bufs[2].ptr as u64,
+            bufs[3].ptr as u64,
+            0,
+            bufs[4].ptr as u64,
+            j.pairs() as u64,
+        ];
+        DevJagged { _bufs: bufs, raw }
+    }
+
+    /// The combinations of e that `sumcheck.rs` multiplies the factored sum's 8 values by.
+    fn sum_scales(&self) -> [EF; 8] {
+        let [e00, e01, e10, e11] = self.e;
+        [e00, e01, e00 + e01, e10, e10 + e11, e00 + e10, e01 + e11, e00 + e01 + e10 + e11]
+    }
+
+    /// `q_scale` of the factored fix-and-sum, as `sumcheck.rs` computes it.
+    fn q_scale(&self, a1: EF, a2: EF) -> EF {
+        let [e00, e01, e10, e11] = self.e;
+        let fold_y0 = e00 + a1 * (e01 - e00);
+        let fold_y1 = e10 + a1 * (e11 - e10);
+        fold_y0 + a2 * (fold_y1 - fold_y0)
+    }
+}
+
+/// The factored sum-as-poly kernel, scaled on the host as the prover does, equals the full-table
+/// model value for value and block for block.
 #[test]
-fn the_jagged_struct_packs_five_pointer_words() {
-    let kinds = [ArgKind::Ptr, ArgKind::BytesPtrPrefix { size: 48, align: 8, ptr_words: 5 }];
-    let (a, raw) = (0xA000u64, [0xB000u64, 0xB100, 0xB200, 0xB300, 0xB400, 12345]);
+fn jagged_two_round_sum_as_poly_factored_kernel() {
+    let mut rng = Rng(11);
+    for layout in jagged_layouts(&mut rng) {
+        let fj = FactoredJagged::random(&mut rng, &layout);
+        let dj = fj.upload();
+        let j = &fj.full;
+        let mut grids = shapes(j.pairs() / 2);
+        grids.push((256, j.pairs().div_ceil(256 * 32 * 2)));
+        for (block, gx) in grids {
+            let res = Dev::zeroed(8 * gx * 16);
+            launch(
+                kernels::jagged_two_round_sum_as_poly_factored,
+                (gx, 1),
+                block,
+                &[arg(&res.ptr), arg(&dj.raw)],
+            );
+            let scales = fj.sum_scales();
+            let got: Vec<EF> = res
+                .download::<EF>(8 * gx)
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| v * scales[i / gx])
+                .collect();
+            assert_same(
+                &format!(
+                    "factored two-round sum, {} columns, {} pairs, block {block} grid {gx}",
+                    layout.len(),
+                    j.pairs()
+                ),
+                &got,
+                &two_round_sum_model(j, block, gx),
+            );
+        }
+    }
+}
+
+/// The factored fix-and-sum kernel gives the full-table model's folded (p, q) and partials.
+#[test]
+fn jagged_two_round_fix_and_sum_factored_kernel() {
+    let mut rng = Rng(12);
+    for layout in jagged_layouts(&mut rng) {
+        let fj = FactoredJagged::random(&mut rng, &layout);
+        let dj = fj.upload();
+        let j = &fj.full;
+        let (a1, a2) = (rng.ext(), rng.ext());
+        let q_scale = fj.q_scale(a1, a2);
+        let n = j.pairs() / 2;
+        let mut grids = shapes(n / 2);
+        grids.push((256, j.pairs().div_ceil(256 * 32 * 4)));
+        for (block, gx) in grids {
+            let (po, qo, res) =
+                (Dev::zeroed(n * 16), Dev::zeroed(n * 16), Dev::zeroed(2 * gx * 16));
+            launch(
+                kernels::jagged_two_round_fix_and_sum_factored,
+                (gx, 1),
+                block,
+                &[
+                    arg(&res.ptr),
+                    arg(&dj.raw),
+                    arg(&po.ptr),
+                    arg(&qo.ptr),
+                    arg(&a1),
+                    arg(&a2),
+                    arg(&q_scale),
+                ],
+            );
+            let (wp, wq, ws) = two_round_fix_model(j, a1, a2, block, gx);
+            let what = format!(
+                "factored two-round fix, {} columns, {} pairs, block {block} grid {gx}",
+                layout.len(),
+                j.pairs()
+            );
+            assert_same(&format!("{what} p"), &po.download::<EF>(n), &wp);
+            assert_same(&format!("{what} q"), &qo.download::<EF>(n), &wq);
+            assert_same(&format!("{what} partials"), &res.download::<EF>(2 * gx), &ws);
+        }
+    }
+}
+
+// ---- the JaggedMle argument: six pointer words, then a scalar ------------------------------------
+
+/// The packer collects only the first six words of a `bytes:56:8:ptrs6` struct as pointers, so
+/// `SP1_METAL_DEBUG` does not report the `height` field (a plain `bytes:56:8:ptrs` would). A null
+/// word (eqZRow or eqZRowQuad, whichever the table is not) is one of them.
+#[test]
+fn the_jagged_struct_packs_six_pointer_words() {
+    let kinds = [ArgKind::Ptr, ArgKind::BytesPtrPrefix { size: 56, align: 8, ptr_words: 6 }];
+    let (a, raw) = (0xA000u64, [0xB000u64, 0xB100, 0xB200, 0xB300, 0xB400, 0, 12345]);
     let args = [arg(&a), arg(&raw)];
     let mut ptrs = Vec::new();
     // SAFETY: values of the listed kinds.
     let params = unsafe { pack("k", &kinds, args.as_ptr() as _, &mut ptrs) }.unwrap();
-    assert_eq!(params.as_bytes().len(), 56);
-    assert_eq!(params.as_bytes()[48..56], 12345u64.to_le_bytes());
+    assert_eq!(params.as_bytes().len(), 64);
+    assert_eq!(params.as_bytes()[56..64], 12345u64.to_le_bytes());
     assert_eq!(
         ptrs,
-        vec![(0, 0xA000), (1, 0xB000), (1, 0xB100), (1, 0xB200), (1, 0xB300), (1, 0xB400)]
+        vec![(0, 0xA000), (1, 0xB000), (1, 0xB100), (1, 0xB200), (1, 0xB300), (1, 0xB400), (1, 0)]
     );
 }
 

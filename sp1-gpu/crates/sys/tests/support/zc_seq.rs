@@ -91,6 +91,8 @@ pub struct ChunkStatic {
     pub coop_assert_slots: u64,
     pub coop_n_levels: u32,
     pub coop_n_phys: u32,
+    /// hemilabs/sp1 #22's top-degree descriptor (`ChunkStatic::inf`): always null on Metal.
+    pub inf: u64,
 }
 
 #[repr(C)]

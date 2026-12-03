@@ -287,6 +287,8 @@ struct ChunkStatic {
     coop_assert_slots: u64,
     coop_n_levels: u32,
     coop_n_phys: u32,
+    /// hemilabs/sp1 #22's top-degree descriptor (`ChunkStatic::inf`): always null on Metal.
+    inf: u64,
 }
 
 /// `JaggedMleRaw` / `JaggedMleMutRaw` (utils/src/jagged.rs): passed by value.
@@ -310,7 +312,7 @@ fn layouts_match_cuda() {
     assert_eq!(std::mem::size_of::<ColumnTermEntry>(), 16);
     assert_eq!(std::mem::size_of::<LeafRef>(), 8);
     assert_eq!(std::mem::size_of::<DagInstr>(), 8);
-    assert_eq!(std::mem::size_of::<ChunkStatic>(), 104);
+    assert_eq!(std::mem::size_of::<ChunkStatic>(), 112);
     assert_eq!(std::mem::size_of::<EF>(), 16);
     assert_eq!(std::mem::size_of::<F>(), 4);
 }
@@ -328,8 +330,8 @@ fn layout_probes_report_the_msl_structs() {
         assert_eq!(read(k::zerocheck_layout_dag_instr(), 6), [8, 0, 1, 2, 4, 6]);
         assert_eq!(read(k::zerocheck_layout_leaf_ref(), 4), [8, 0, 1, 4]);
         assert_eq!(
-            read(k::zerocheck_layout_chunk_static(), 18),
-            [104, 0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 96, 100]
+            read(k::zerocheck_layout_chunk_static(), 19),
+            [112, 0, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 72, 80, 88, 96, 100, 104]
         );
         assert_eq!(read(k::zerocheck_layout_chip_layout(), 5), [24, 0, 8, 16, 20]);
         assert_eq!(read(k::zerocheck_layout_block_dispatch(), 4), [12, 0, 4, 8]);

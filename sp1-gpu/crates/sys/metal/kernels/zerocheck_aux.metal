@@ -892,6 +892,7 @@ kernel void zerocheck_layout_probe(constant LayoutProbeParams& p [[buffer(0)]],
     ZC_OFF(2, 15, ChunkStatic, coop_assert_slots);
     ZC_OFF(2, 16, ChunkStatic, coop_n_levels);
     ZC_OFF(2, 17, ChunkStatic, coop_n_phys);
+    ZC_OFF(2, 18, ChunkStatic, inf);
 
     ZC_SIZE(3, ChipLayout);
     ZC_OFF(3, 1, ChipLayout, main_ptr);

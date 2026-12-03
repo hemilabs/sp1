@@ -124,7 +124,7 @@ pub fn metal_sizing() -> Result<MetalTier, MetalSizingError> {
 /// Checks that this GPU can run the prover before anything is allocated for it: on Metal, that
 /// the working-set budget reaches the 24 GB tier (PLAN 2.1: 16 GB Macs are refused cleanly, never
 /// with a panic). Always `Ok` on CUDA, HIP and SYCL, whose checks are unchanged (`local_gpu_opts`
-/// still panics below 16 GB there).
+/// still panics below an 11 GB card there).
 pub fn check_gpu_sizing() -> Result<(), MetalSizingError> {
     if is_metal() {
         metal_sizing()?;
@@ -405,7 +405,7 @@ pub fn local_gpu_opts() -> SP1CoreOpts {
 
 /// The core options of the GPU prover, sized for this GPU. On Metal from the tier table
 /// (`metal_tier.rs`), with the refusal for budgets below the 24 GB tier as an error. On CUDA,
-/// HIP and SYCL never an error (below 16 GB they panic, as before).
+/// HIP and SYCL never an error (below an 11 GB card they panic, as before).
 pub fn try_local_gpu_opts() -> Result<SP1CoreOpts, MetalSizingError> {
     let mut opts = SP1CoreOpts::default();
 

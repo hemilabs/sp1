@@ -108,9 +108,12 @@ EXPECTED = {
     # live. O6 fix round 1 adds the three query-window kernels (reached through
     # `fri_window_kernels()`): 277 declared, 181 live. W7 O5 adds the Metal-only LogUp-GKR
     # interactions-rounds kernel (`sys/src/logup_gkr.rs`, reached through
-    # `logup_gkr_interactions_rounds_kernel()`): 278 declared, 182 live.
-    "getters_declared": 278,
-    "getters_live": 182,
+    # `logup_gkr_interactions_rounds_kernel()`): 278 declared, 182 live. The rebase onto
+    # hemilabs/sp1 02d758e20 (notes/REBASE-02d758e20.md) adds upstream's two factored jagged
+    # two-round kernels (ported) and the two wave-uniform `v8` zerocheck kernels (unported; the
+    # wave-uniform kernels are off on Metal): 282 declared, 186 live.
+    "getters_declared": 282,
+    "getters_live": 186,
     "runtime_fns": 49,
     "runtime_statics": 4,
     # W5 B5: B1's GPU R1CS solver (`sys/src/r1cs.rs`: create, solve, destroy) is on the server

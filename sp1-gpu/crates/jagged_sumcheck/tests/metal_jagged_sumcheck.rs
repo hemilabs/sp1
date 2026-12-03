@@ -30,7 +30,7 @@ use slop_multilinear::{Mle, Point};
 use slop_sumcheck::{reduce_sumcheck_to_evaluation, PartialSumcheckProof};
 use sp1_gpu_cudart::{DeviceMle, TaskScope};
 use sp1_gpu_jagged_sumcheck::{
-    generate_jagged_sumcheck_poly, jagged_sumcheck, simple_hadamard_sumcheck,
+    generate_jagged_sumcheck_poly, jagged_sumcheck, simple_hadamard_sumcheck, EqZRow,
 };
 use sp1_gpu_utils::config::{Ext, Felt, TestGC};
 use sp1_gpu_utils::{AbstractChipLayoutWithHeights, JaggedTraceMle};
@@ -143,7 +143,7 @@ fn jagged_case(t: &TaskScope, rng: &mut StdRng, chips: &[(usize, usize, usize)],
     let device = host.into_device(t);
     let eq_z_row = DeviceMle::from_host(&eq_row, t).unwrap();
     let eq_z_col = DeviceMle::from_host(&eq_col, t).unwrap();
-    let poly = generate_jagged_sumcheck_poly(&device, eq_z_col, eq_z_row);
+    let poly = generate_jagged_sumcheck_poly(&device, eq_z_col, EqZRow::Full(eq_z_row.into()));
     let (got, got_evals, stacked) = jagged_sumcheck(poly, &mut gpu_ch, claim, lsh as usize);
 
     let what =
@@ -363,7 +363,7 @@ fn stage_at_fixture_scale() {
         let fp_before = phys_footprint();
         sp1_gpu_cudart::vram_reset_peak();
         let start_t = std::time::Instant::now();
-        let poly = generate_jagged_sumcheck_poly(&device, eq_z_col, eq_z_row);
+        let poly = generate_jagged_sumcheck_poly(&device, eq_z_col, EqZRow::Full(eq_z_row.into()));
         let (proof, evals, stacked) = jagged_sumcheck(poly, &mut ch, claim, lsh as usize);
         t.synchronize_blocking().unwrap();
         let elapsed = start_t.elapsed();

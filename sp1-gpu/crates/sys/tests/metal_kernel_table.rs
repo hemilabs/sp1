@@ -65,8 +65,8 @@ fn abi_coverage() {
     assert!(ok, "{out}");
     // The counts are part of the audit; check the summary lines too.
     for line in [
-        "getters_declared: 278",
-        "getters_live: 182",
+        "getters_declared: 282",
+        "getters_live: 186",
         "runtime_fns: 49",
         "runtime_statics: 4",
         "entry_points: 10",
@@ -103,9 +103,11 @@ fn table_is_sorted_and_counts_match_the_plan() {
     // getters (273 declared, live unchanged; notes/X5.md). O6 adds the Metal-only FRI codeword fold
     // (274 declared, 178 live) and, in its fix round 1, three query-window kernels (277 declared,
     // 181 live; notes/O6.md). W7 O5 adds the Metal-only LogUp-GKR interactions-rounds kernel (278
-    // declared, 182 live; notes/O5.md).
-    assert_eq!(KERNEL_COUNT, 278);
-    assert_eq!(KERNELS.iter().filter(|k| k.usage == KernelUsage::Live).count(), 182);
+    // declared, 182 live; notes/O5.md). The rebase onto hemilabs/sp1 02d758e20 adds upstream's two
+    // factored jagged two-round kernels (ported) and two wave-uniform `v8` zerocheck kernels
+    // (unported): 282 declared, 186 live (notes/REBASE-02d758e20.md).
+    assert_eq!(KERNEL_COUNT, 282);
+    assert_eq!(KERNELS.iter().filter(|k| k.usage == KernelUsage::Live).count(), 186);
     let live_unported = KERNELS
         .iter()
         .filter(|k| k.usage == KernelUsage::Live && k.status == KernelStatus::Unported)

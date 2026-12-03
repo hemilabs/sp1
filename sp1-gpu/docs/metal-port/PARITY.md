@@ -842,6 +842,17 @@ now.
 | `SP1_GPU_ZEROCHECK_BIV_G=12` | selects vec12 | falls back to the per-GPU default (vec4 on the M5 Max, scalar elsewhere; O3G) with a warning (vec12 not ported) | PAR4 | O3, O3G |
 | Linux-target `cargo check` of crates whose dev-dependencies build `ring` (`sp1-gpu-zerocheck --tests`, `sp1-gpu-logup-gkr`, `sp1-gpu-server`) | n/a | cannot run on this Mac (no `x86_64-linux-gnu-gcc` for ring's C build); the `sp1-gpu-sys` and `sp1-gpu-zerocheck` lib checks pass | C1 (owner hardware / Docker) | O3, O5, IT1 merges |
 
+### Added at the rebase onto hemilabs/sp1 `02d758e20` (2026-12-02, `notes/REBASE-02d758e20.md`)
+
+| Feature | CUDA | Metal (branch `zkminer/metal-rebase`) | Parity item | Found in |
+|---|---|---|---|---|
+| Jagged sumcheck with eq(z_row, ·) factored (#22, `EqZRow::Factored`, `jagged_two_round_*_factored`) | on when every column height is a multiple of 8 | **ported** (2 MSL kernels; `JaggedSumcheckMle` is 56 bytes with `eq_z_row_quad`); same rule; values equal the full-table kernels' (`metal_jagged_sumcheck` tests, det gate) | none | rebase |
+| Zerocheck point-at-infinity mode (#22, `SP1_GPU_ZC_INF`, `SP1_GPU_ZC_INF_CHECK`; `ChunkStatic::inf`, bivariate `inf_mode`) | default on SYCL, off on CUDA/HIP, env-selectable | **off; the variables are ignored with a warning** (`zc_inf_supported`): the Metal kernels have no top-degree variant. `ChunkStatic` carries the `inf` word (112 bytes, null) for the layout only | PAR4 (port if a Metal measurement wants it) | rebase |
+| Zerocheck wave-uniform `v8` register files (#22, `*_uniform_*_v8_kernel`) | selectable | 2 more unported live getters (unreachable: the wave-uniform kernels are off on Metal, H3 row) | PAR4 | rebase |
+| Proof progress file (#25, `SP1_PROGRESS_FILE`) | written by sp1-prover's local worker client | **the same** (the Metal server builds the same `SP1LocalNode`; nothing Metal-specific) | none | rebase |
+| "out of GPU memory" proof failure (#24) | a task whose error/panic text is a device allocation failing marks its proof | **the same**: a Metal allocation over the budget returns `CUDA_OUT_OF_MEMORY`, which reaches the proof as slop's `AllocError { .. }` panic text that #24 matches (not exercised on a Mac at this rebase) | none | rebase |
+| Windows/HIP/SYCL fixes (#18-#20, #26, #27, #29: video-memory budget, pipe owner check, `LockFileEx` queue, SYCL caches and reductions, 11 GB tier) | Windows, HIP, SYCL | not applicable (no code path on macOS); the macOS arms (`groth16_queue` `hw.memsize`, `transport` same-user check, `prep_cache` and tier table) are kept beside them | none | rebase |
+
 ## 3. Getter status (generated)
 
 `python3 -I sp1-gpu/tools/metal/gen_kernel_table.py --parity` prints one row per getter that is **not
