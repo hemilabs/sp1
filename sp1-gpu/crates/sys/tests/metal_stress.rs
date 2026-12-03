@@ -687,7 +687,7 @@ const PAD_ADJ_TIERS: [(u32, &str); 6] = [
     (1024, "zerocheck_pad_adj_1024_kernel"),
 ];
 
-/// Random chunks for one tier: the device `ChunkStatic` table (13 words each, `ChunkStaticC`), the
+/// Random chunks for one tier: the device `ChunkStatic` table (14 words each, `ChunkStaticC`), the
 /// buffers it points into, and the CPU result words (4 per chunk).
 struct PadAdjInputs {
     statics: Buffer,
@@ -760,7 +760,7 @@ fn pad_adj_inputs(n_chunks: usize, n_instrs: usize, max_reg: u32, seed: u64) -> 
     }
     let (bi, bc, bp) = (buffer(&instrs), buffer(&consts), buffer(&publics));
     let (bpos, bal) = (buffer(&pos), buffer(&alpha_idx));
-    let mut statics = Vec::with_capacity(13 * n_chunks);
+    let mut statics = Vec::with_capacity(14 * n_chunks);
     for (c, &(i0, a0, ni, na, offset)) in chunks.iter().enumerate() {
         statics.extend([
             bi.gpu_address() + 8 * i0 as u64,
@@ -775,6 +775,8 @@ fn pad_adj_inputs(n_chunks: usize, n_instrs: usize, max_reg: u32, seed: u64) -> 
             0,
             0,
             0,
+            0,
+            // `inf` (hemilabs/sp1 #22): null, never read on Metal.
             0,
         ]);
     }
