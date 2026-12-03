@@ -97,11 +97,14 @@ struct ChunkStatic {
     const device ushort* coop_assert_slots;  // 88: n_asserts entries
     uint coop_n_levels;                      // 96
     uint coop_n_phys;                        // 100
-    // Top-degree ("point at infinity") variant of this chunk, or null (hemilabs/sp1 #22,
-    // `SP1_GPU_ZC_INF`). Never read on Metal: the Rust side keeps that mode off there
-    // (`zc_inf_mode`, PARITY), so every descriptor the Metal kernels see has it null. Present for
-    // the layout only (the descriptors are an array: its stride is CUDA's 112 bytes).
-    const device ChunkStatic* inf;           // 104
+    // CUDA's `const ChunkStatic* inf`: the top-degree ("point at infinity") variant of this chunk,
+    // or null (hemilabs/sp1 #22, `SP1_GPU_ZC_INF`). Never read on Metal: the Rust side keeps that
+    // mode off there (`zc_inf_mode`, PARITY), so every descriptor the Metal kernels see has it
+    // null. Present for the layout only (the descriptors are an array: its stride is CUDA's 112
+    // bytes). A plain word, not a pointer to ChunkStatic: a self-referential struct gets a named
+    // LLVM type per translation unit, which the G-LIB same-body check would read as different
+    // kernels.
+    ulong inf;                               // 104
 };
 static_assert(sizeof(ChunkStatic) == 112, "ChunkStatic is 112 bytes (sequential.cuh)");
 
