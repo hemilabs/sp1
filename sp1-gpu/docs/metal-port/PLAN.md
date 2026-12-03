@@ -2331,3 +2331,31 @@ The numbers are in `BASELINES-SP1.md` § "Wave 7 gate".
     M2 either, so the pack neither confirms nor rules out the risc0 `f402661b0` fault class for SP1's kernels;
     E-W5-6's rule (no SIMD-group barriers) stays binding. The O2 pack on M1/M2 is still owed (rebuild it on
     the tip first; the E-W6-8 pack predates O5).
+
+## Rebase onto hemilabs/sp1 `02d758e20` (2026-12-02)
+
+- **E-W8-1. The port is rebased onto hemilabs/sp1 `02d758e20` on the new branch `zkminer/metal-rebase`;
+  re-qualified with E-W7-11's gate: PASS** (note `notes/REBASE-02d758e20.md`, log
+  `scratch/sp1/W8pre/FORK-REBASE/`). **Every sha cited above this entry, and in the notes written before
+  it, is on `zkminer/metal`** (unchanged at `a9564320b`); the note maps each of its 314 commits to its
+  rewrite (`63bd23b41` is `a9564320b`'s). All 314 commits and 84 merges kept, same parents, authors and
+  messages; each tree rebuilt as "the commit's tree with upstream's 53-file delta merged in" (the plain
+  `--rebase-merges` result lost evil-merge content in 5 files and was not kept). 5 commits needed hand
+  resolutions (`builder.rs` 11 GB tier vs the Metal tier table, `prep_cache.rs`, `plonk/prover.rs`,
+  `groth16_queue.rs` x2, `transport.rs`).
+  - **Metal follow-up** (`1ac2547e5`, `5ea857dd9`, `eca4c4b86`): upstream #22 changed two device structs the
+    Metal kernels read (`JaggedFirstRoundPolyRaw` 48→56 bytes, `ChunkStatic` 104→112): MSL structs,
+    probes and test mirrors follow; the factored jagged two-round kernels are ported (272 kernels);
+    `SP1_GPU_ZC_INF` stays off on Metal (not ported, PARITY); kernel table 282 getters / 186 live; H3 arms at
+    upstream's new backend sites.
+  - **Upstream features:** #25's `SP1_PROGRESS_FILE` works on the Metal server unchanged (same
+    `SP1LocalNode`; seen during a gate run); #24's out-of-GPU-memory reporting applies unchanged (Metal's
+    budget refusal surfaces as the `AllocError` text it matches; not exercised); #29 and the other
+    Windows/HIP/SYCL changes have no macOS path.
+  - **Gate vs E-W7-11:** T3 sp1-gpu-sys 413 pass / 0 fail / 73 ignored (+2 new tests); make metal-gates
+    PASS, kernels 272, sbar=0; det compressed and core zkop accepted, transcripts `69e9fb477625784a` and
+    `7844abe2b3f18a43` = the CPU goldens (none regenerated); Groth16 fixed randomness 8/8 byte-equal;
+    zerocheck 28/28 (+2 upstream), logup-gkr 6/6, IT1 5/5 + 1/1; none-backend and Linux checks as
+    E-W7-11. **zkop-mix stark_secs 11.124 s at 2^28 and 18.291 s at 16 GiB arena off (n=9 each), -1.6 %
+    both** (E-W7-11: 11.304 / 18.577), footprint inside the bands.
+  - Not pushed; the zk-miner kit built from this branch is KIT-FORK2 (zk-miner `docs/metal-port-notes/SP1-FORK2.md`).
