@@ -1,4 +1,8 @@
 //! The integration of all the prover components.
+#[cfg(target_os = "macos")]
+pub mod idle_trace_buffers;
+#[cfg(target_os = "macos")]
+pub mod metal_phases;
 mod prep_cache;
 mod prover;
 mod setup;

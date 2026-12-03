@@ -136,11 +136,27 @@ pub(crate) enum ZcInfMode {
 
 /// `SP1_GPU_ZC_INF_CHECK=1` wins; otherwise `SP1_GPU_ZC_INF=0/1`, by default
 /// on for the SYCL backend (measured on the Arc Pro B70) and off elsewhere.
+/// Always off on Metal, whose kernels have no top-degree path (see below).
 pub(crate) fn zc_inf_mode() -> ZcInfMode {
     static MODE: std::sync::OnceLock<ZcInfMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         // Unset or empty: None; "0": Some(false); anything else: Some(true).
         let flag = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| v != "0");
+        // Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): the Metal zerocheck kernels
+        // have no point-at-infinity variant (they never read `ChunkStatic::inf`, nor the
+        // bivariate kernels' `inf_mode` argument), so the mode stays off whatever the variables
+        // say; it would otherwise give wrong round messages. PARITY: not ported.
+        if !zc_inf_supported(sp1_gpu_cudart::sys::BACKEND) {
+            if flag("SP1_GPU_ZC_INF_CHECK") == Some(true) || flag("SP1_GPU_ZC_INF") == Some(true) {
+                tracing::warn!(
+                    "SP1_GPU_ZC_INF / SP1_GPU_ZC_INF_CHECK ignored: the {} zerocheck kernels \
+                     have no top-degree variant (docs/metal-port/PLAN.md PARITY)",
+                    sp1_gpu_cudart::sys::BACKEND
+                );
+            }
+            return ZcInfMode::Off;
+        }
+        // Metal arm (docs/metal-port/PLAN.md H3): Metal returned above.
         let inf_default = sp1_gpu_cudart::sys::BACKEND == "sycl";
         if flag("SP1_GPU_ZC_INF_CHECK") == Some(true) {
             ZcInfMode::Check
@@ -150,6 +166,12 @@ pub(crate) fn zc_inf_mode() -> ZcInfMode {
             ZcInfMode::Off
         }
     })
+}
+
+/// Whether `backend`'s zerocheck kernels have the top-degree ("point at infinity") variant of
+/// `SP1_GPU_ZC_INF`: CUDA, HIP and SYCL do, Metal does not (REBASE-02d758e20, PARITY).
+fn zc_inf_supported(backend: &str) -> bool {
+    backend != "metal"
 }
 
 /// `SP1_GPU_ZC_STATS=1`: print per-chip full vs top-degree instruction counts
@@ -255,6 +277,21 @@ where
                     bc.max_reg,
                     MAX_FUSED_REGS,
                 );
+                // Metal arm (docs/metal-port/PLAN.md H3, E6): Metal has the MAX_REGS 32/64/128
+                // interpreter tiers only (I3b; 256-1024 are PAR4). The measured maximum is 94
+                // (core), 76 (compress) and 17 (wrap), so a larger chunk is a chunker change that
+                // must fail here, not pick an unported kernel.
+                if let Some(cap) = backend_max_fused_regs(sp1_gpu_cudart::sys::BACKEND) {
+                    assert!(
+                        bc.max_reg <= cap,
+                        "chip {}: chunk max_reg={} exceeds the {} zerocheck interpreter's \
+                         MAX_REGS tiers (at most {}; docs/metal-port/PLAN.md H3, PAR4)",
+                        air.name(),
+                        bc.max_reg,
+                        sp1_gpu_cudart::sys::BACKEND,
+                        cap,
+                    );
+                }
                 if std::env::var("SP1_GPU_DEBUG_MAXREG").is_ok() {
                     let (accesses, overflow) =
                         register_overflow_accesses(&bc, zerocheck_vrf_size() as u16);
@@ -1470,10 +1507,19 @@ fn coop_max_phys() -> u32 {
 /// tables when a cooperative block holds `rows` rows.
 fn coop_max_phys_for(rows: u32) -> u32 {
     let cap = unsafe { zerocheck_coop_smem_cap() } as usize;
+    coop_max_phys_within(cap, rows, coop_code_in_lds())
+}
+
+/// [`coop_max_phys_for`] for a shared-memory cap of `cap` bytes. 0 when the capped instruction
+/// and level tables alone do not fit `cap`: then no chunk takes that cooperative kernel (see
+/// [`coop_fits`]), which is how Metal's 32 KiB cap turns both cooperative kernels off
+/// (docs/metal-port/PLAN.md H3, PAR4).
+fn coop_max_phys_within(cap: usize, rows: u32, code_in_lds: bool) -> u32 {
     // The eligibility caps stay as when the instruction stream was in shared memory everywhere
     // (same chunk routing on every backend; HIP just launches with less LDS).
-    let code_off_lds = if coop_code_in_lds() { 0 } else { COOP_MAX_INSTRS as usize * 8 };
-    let fixed = coop_smem_bytes_for(rows, COOP_MAX_INSTRS, COOP_MAX_LEVELS, 0) + code_off_lds;
+    let code_off_lds = if code_in_lds { 0 } else { COOP_MAX_INSTRS as usize * 8 };
+    let fixed = coop_smem_bytes_within(rows, COOP_MAX_INSTRS, COOP_MAX_LEVELS, 0, code_in_lds)
+        + code_off_lds;
     (cap.saturating_sub(fixed) / (rows as usize * std::mem::size_of::<Ext>())) as u32
 }
 
@@ -1484,11 +1530,30 @@ fn coop_smem_bytes(max_instrs: u32, max_levels: u32, max_phys: u32) -> usize {
 /// Whether the cooperative kernels copy the instruction stream into shared memory. On HIP they read
 /// it from global memory instead (`zerocheck_fused_sequential_coop`), so it takes no LDS.
 fn coop_code_in_lds() -> bool {
-    sp1_gpu_cudart::sys::BACKEND != "hip"
+    coop_code_in_lds_for(sp1_gpu_cudart::sys::BACKEND)
+}
+
+/// [`coop_code_in_lds`] for `backend`.
+fn coop_code_in_lds_for(backend: &str) -> bool {
+    // HIP reads the code from global memory. Metal arm (docs/metal-port/PLAN.md H3, E6): CUDA's
+    // layout, the code in threadgroup memory. With Metal's 32 KiB cap (`zerocheck_coop_smem_cap`)
+    // the 4096-instruction table alone fills the cap, so the cooperative kernels are never chosen
+    // until PAR4.
+    matches!(backend, "cuda" | "sycl" | "metal")
 }
 
 fn coop_smem_bytes_for(rows: u32, max_instrs: u32, max_levels: u32, max_phys: u32) -> usize {
-    let code_bytes = if coop_code_in_lds() { max_instrs as usize * 8 } else { 0 };
+    coop_smem_bytes_within(rows, max_instrs, max_levels, max_phys, coop_code_in_lds())
+}
+
+fn coop_smem_bytes_within(
+    rows: u32,
+    max_instrs: u32,
+    max_levels: u32,
+    max_phys: u32,
+    code_in_lds: bool,
+) -> usize {
+    let code_bytes = if code_in_lds { max_instrs as usize * 8 } else { 0 };
     32 * std::mem::size_of::<Ext>()
         + code_bytes
         + ((2 * (max_levels as usize + 1) + 15) & !15)
@@ -1500,7 +1565,9 @@ const COOP_THREADS: u32 = 64;
 const COOP_ROWS: u32 = 8;
 
 fn coop_fits(c: &ChunkStaticC) -> bool {
-    c.n_instrs > 0
+    // `coop_max_phys() == 0`: the capped tables do not fit the cap (Metal), no chunk fits.
+    coop_max_phys() > 0
+        && c.n_instrs > 0
         && c.n_instrs <= COOP_MAX_INSTRS
         && c.coop_n_levels <= COOP_MAX_LEVELS
         && c.coop_n_phys <= coop_max_phys()
@@ -1530,14 +1597,42 @@ fn coop_wide_mode() -> u32 {
 /// compressed by 2% and 11%). CUDA, where they are not measured, keeps the
 /// kernels as they were before that tuning. The env overrides work everywhere.
 fn tuned_defaults() -> bool {
-    sp1_gpu_cudart::sys::BACKEND != "cuda"
+    tuned_defaults_for(sp1_gpu_cudart::sys::BACKEND)
+}
+
+/// [`tuned_defaults`] for `backend`.
+fn tuned_defaults_for(backend: &str) -> bool {
+    // Metal arm (docs/metal-port/PLAN.md H3, E6): CUDA's untuned defaults (thread-per-row and
+    // generic bivariate kernels, wide cooperative mode 0, cooperative min cost 300). The HIP/SYCL
+    // values were tuned for AMD/Intel register files and are not measured on Apple GPUs; the
+    // cooperative kernels are off anyway (32 KiB cap).
+    !matches!(backend, "cuda" | "metal")
+}
+
+/// Whether `backend` has the wave-uniform zerocheck kernels at all. Metal arm
+/// (docs/metal-port/PLAN.md H3, E6): no; they are VGPR/`readfirstlane` designs that I3b does not
+/// port (PAR4), so `SP1_GPU_ZEROCHECK_UNIFORM` is ignored there instead of launching an unported
+/// kernel.
+fn uniform_kernels_available_for(backend: &str) -> bool {
+    !matches!(backend, "metal")
+}
+
+/// The interpreter's `MAX_REGS` cap on `backend` when it is below the 1024 template's: Metal arm
+/// (docs/metal-port/PLAN.md H3, E6) 128, the largest tier I3b ports (32/64/128); `None` on CUDA,
+/// HIP and SYCL, which have every tier up to 1024.
+fn backend_max_fused_regs(backend: &str) -> Option<u16> {
+    match backend {
+        "metal" => Some(128),
+        _ => None,
+    }
 }
 
 /// The chunk's level schedule fits the wide cooperative kernel's shared memory.
 fn coop_wide_fits(c: &ChunkStaticC) -> bool {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let max_phys = *CAP.get_or_init(|| coop_max_phys_for(COOP_WIDE_ROWS));
-    c.n_instrs > 0
+    max_phys > 0
+        && c.n_instrs > 0
         && c.n_instrs <= COOP_MAX_INSTRS
         && c.coop_n_levels <= COOP_MAX_LEVELS
         && c.coop_n_phys <= max_phys
@@ -1555,6 +1650,21 @@ fn env_u32(name: &str, default: u32) -> u32 {
 /// unranked register numbering, see `rank_registers_by_use`), and any other
 /// value turns it on. Same results.
 pub(crate) fn zerocheck_uniform_enabled() -> bool {
+    // Metal arm (docs/metal-port/PLAN.md H3, E6): always off on Metal, see
+    // `uniform_kernels_available_for`.
+    if !uniform_kernels_available_for(sp1_gpu_cudart::sys::BACKEND) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if std::env::var("SP1_GPU_ZEROCHECK_UNIFORM").is_ok_and(|v| v != "0") {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "SP1_GPU_ZEROCHECK_UNIFORM ignored: no wave-uniform zerocheck kernels on {} \
+                     (docs/metal-port/PLAN.md PAR4)",
+                    sp1_gpu_cudart::sys::BACKEND
+                )
+            });
+        }
+        return false;
+    }
     std::env::var("SP1_GPU_ZEROCHECK_UNIFORM").map_or_else(|_| tuned_defaults(), |v| v != "0")
 }
 
@@ -1568,9 +1678,13 @@ const ZEROCHECK_BIV_VRF_DEFAULT: u32 = 16;
 /// kernel (104 VGPRs, 12 waves) beats v32 (169 VGPRs, 8 waves) by 3-9%, on real chunk
 /// bytecode (bit-identical partials). The MI300X keeps the values it was tuned with.
 fn rdna_defaults() -> bool {
-    // SAFETY: takes nothing and only reads the current device's attributes.
-    sp1_gpu_cudart::sys::BACKEND == "hip"
-        && unsafe { sp1_gpu_cudart::sys::runtime::sp1_hip_wave64() } == 0
+    match sp1_gpu_cudart::sys::BACKEND {
+        // SAFETY: takes nothing and only reads the current device's attributes.
+        "hip" => unsafe { sp1_gpu_cudart::sys::runtime::sp1_hip_wave64() == 0 },
+        // Metal arm (docs/metal-port/PLAN.md H3, E-W0-7): not RDNA, and `sp1_hip_wave64` is not
+        // asked (it returns 0 on Metal, which would read as RDNA). CUDA and SYCL: not RDNA.
+        _ => false,
+    }
 }
 
 /// SYCL (Xe2): the register files are vectors indexed by the uniform register number, kept in
@@ -1585,6 +1699,8 @@ const ZEROCHECK_SYCL_BIV_VRF_DEFAULT: u32 = 8;
 /// Registers the wave-uniform G = 4 bivariate kernel keeps in VGPRs
 /// (`SP1_GPU_ZEROCHECK_BIV_VRF` ∈ {0, 8, 16, 32}).
 pub(crate) fn zerocheck_biv_vrf_size() -> u32 {
+    // Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): not read on Metal, which has no
+    // wave-uniform kernels (`uniform_kernels_available_for`).
     let default = if rdna_defaults() {
         0
     } else if sp1_gpu_cudart::sys::BACKEND == "sycl" {
@@ -1609,6 +1725,8 @@ pub(crate) fn zerocheck_vrf_size() -> u32 {
     if !zerocheck_uniform_enabled() {
         return 0;
     }
+    // Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): Metal returned 0 above (no
+    // wave-uniform kernels).
     let default = if rdna_defaults() || sp1_gpu_cudart::sys::BACKEND == "sycl" {
         // ZEROCHECK_SYCL_VRF_DEFAULT on SYCL; RDNA's tuned value happens to be the same.
         ZEROCHECK_SYCL_VRF_DEFAULT
@@ -1923,8 +2041,14 @@ fn compute_padded_row_adjustment(
         // Cooperative path (one 32-thread block per chunk over its level
         // schedule) unless disabled; every Sequential chunk has a schedule and
         // the zero-instruction GKR carriers contribute zero either way.
-        let use_coop = std::env::var("SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY").is_err();
         let max_phys = tier.static_host.iter().map(|c| c.coop_n_phys).max().unwrap_or(0);
+        // Metal arm (docs/metal-port/PLAN.md H3, I3a): threadgroup memory is capped at 32 KiB, so
+        // a tier whose value slots do not fit takes the tiered kernel below, which gives the same
+        // result bit for bit (pad_adj.cu); CUDA and the other backends launch the cooperative
+        // kernel as before.
+        let coop_fits = sp1_gpu_cudart::sys::BACKEND != "metal"
+            || (max_phys as usize) * std::mem::size_of::<Felt>() <= 32 * 1024;
+        let use_coop = std::env::var("SP1_GPU_ZEROCHECK_PAD_ADJ_LEGACY").is_err() && coop_fits;
         if use_coop {
             unsafe {
                 let args = args!(
@@ -2952,14 +3076,89 @@ fn launch_chunk_into<K: Field>(
 fn bivariate_nodes_per_pass() -> u32 {
     static G: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *G.get_or_init(|| {
-        std::env::var("SP1_GPU_ZEROCHECK_BIV_G")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|g| [1, 2, 4, 12].contains(g))
-            // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
-            // keccak / recursion shards (kr/zerocheck harness).
-            .unwrap_or(4)
+        // Metal arm (docs/metal-port/PLAN.md H3, O3, E-W7-9 (c)): `bivariate_nodes_per_pass_for`,
+        // G = 4 on [`BIV_VEC4_VERIFIED_CHIPS`] and G = 1 on other GPUs.
+        let backend = sp1_gpu_cudart::sys::BACKEND;
+        let value = std::env::var("SP1_GPU_ZEROCHECK_BIV_G").ok();
+        #[cfg(target_os = "macos")]
+        let device_name = sp1_gpu_cudart::sys::metal_device_name().unwrap_or("");
+        #[cfg(not(target_os = "macos"))]
+        let device_name = "";
+        let g = bivariate_nodes_per_pass_for(backend, value.as_deref(), device_name);
+        #[cfg(target_os = "macos")]
+        if backend == "metal" && sp1_gpu_cudart::sys::metal_debug_enabled() {
+            eprintln!(
+                "sp1-gpu (Metal): zerocheck bivariate G = {g} on {device_name:?} \
+                 (SP1_GPU_ZEROCHECK_BIV_G={value:?})"
+            );
+        }
+        g
     })
+}
+
+/// Device-name prefixes of the GPUs on which the Metal default of [`bivariate_nodes_per_pass`] is
+/// O3's node-vectorised vec4 kernel (G = 4): those its owner pack (`metal_o3`,
+/// `o3_bivariate_timings`) passed on. Owner decision (2026-12-01, PLAN E-W7-9 (c), as
+/// E-W6b-11/12): only the M5 Max, where O3 was validated; other GPUs keep the scalar kernel
+/// (G = 1) until the pack passes on one. Names containing one of
+/// [`BIV_VEC4_UNVERIFIED_MARKERS`] are left out. Mirrors `DEVICE_ROUNDS_VERIFIED_CHIPS`
+/// (`sys/src/metal/entry.rs`) and `lookback::VERIFIED_CHIPS`.
+const BIV_VEC4_VERIFIED_CHIPS: &[&str] = &["Apple M5 Max"];
+
+/// Device-name words that keep a GPU on the scalar bivariate kernel although its name starts with
+/// one of [`BIV_VEC4_VERIFIED_CHIPS`]: `Ultra` parts (two dies) are not validated (as
+/// `DEVICE_ROUNDS_UNVERIFIED_MARKERS`).
+const BIV_VEC4_UNVERIFIED_MARKERS: &[&str] = &["Ultra"];
+
+/// [`bivariate_nodes_per_pass`] on `backend` for the `SP1_GPU_ZEROCHECK_BIV_G` value `value`
+/// (`None`: unset; an unparsable value or one outside {1, 2, 4, 12} gives the default) on a GPU
+/// called `device_name` (empty without a device; only the Metal default reads it).
+fn bivariate_nodes_per_pass_for(backend: &str, value: Option<&str>, device_name: &str) -> u32 {
+    let default = bivariate_nodes_per_pass_default(backend, device_name);
+    let g = value
+        .and_then(|v| v.parse().ok())
+        .filter(|g| [1, 2, 4, 12].contains(g))
+        // G = 4 measured 0.97x / 0.76x / 0.85x of G = 2 on rsp core /
+        // keccak / recursion shards (kr/zerocheck harness).
+        .unwrap_or(default);
+    // Metal arm (docs/metal-port/PLAN.md H3, O3): Metal has the scalar tiered kernels (G = 1) and
+    // the node-vectorised `_bivariate_vec{2,4}` kernels (O3). `_bivariate_vec12` is not ported
+    // (PAR4; under Metal shader validation its 6 KiB-per-thread register file left blocks
+    // unwritten, docs/metal-port/notes/O3.md), so G = 12 falls back to the default.
+    if backend == "metal" && g == 12 {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "SP1_GPU_ZEROCHECK_BIV_G=12 ignored: Metal has no `_bivariate_vec12` zerocheck \
+                 kernel (docs/metal-port/PLAN.md PAR4); using G = {default}"
+            )
+        });
+        return default;
+    }
+    g
+}
+
+/// The default of [`bivariate_nodes_per_pass`] on `backend` and a GPU called `device_name`: 4 on
+/// CUDA, HIP and SYCL; on Metal 4 on [`BIV_VEC4_VERIFIED_CHIPS`] and 1 elsewhere.
+fn bivariate_nodes_per_pass_default(backend: &str, device_name: &str) -> u32 {
+    match backend {
+        // Metal arm (docs/metal-port/PLAN.md H3, O3, E-W7-9 (c)): the vec4 kernel cut the
+        // bivariate kernel time of a zkop-mix(3202) proof by 41 % (0.88 -> 0.52 s at 2^28) against
+        // the scalar G = 1 kernel of I3b on the M5 Max (docs/metal-port/notes/O3.md); other GPUs
+        // keep the scalar kernel until O3's owner pack passes on one.
+        "metal" => {
+            let verified = BIV_VEC4_VERIFIED_CHIPS.iter().any(|chip| device_name.starts_with(chip));
+            let excluded = BIV_VEC4_UNVERIFIED_MARKERS
+                .iter()
+                .any(|marker| device_name.split_whitespace().any(|word| word == *marker));
+            if verified && !excluded {
+                4
+            } else {
+                1
+            }
+        }
+        _ => 4,
+    }
 }
 
 /// The tiered bivariate kernel and its blocks per dispatch tile: the node-vectorised kernels run
@@ -3662,6 +3861,10 @@ where
     A: ZerocheckAir<Felt, Ext>,
     C: FieldChallenger<Felt>,
 {
+    // The SP1_METAL_PROFILE stage of zerocheck (E-W1b-6; I3b): host waits, readbacks and launches
+    // from here to the next stage are counted as "zerocheck".
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage("zerocheck");
     // Download `trace_mle.column_heights` once for the per-column demux at
     // the bottom of this function. This is the shard's input height vector
     // — set at trace construction and not mutated through the rounds.
@@ -4200,6 +4403,7 @@ mod tests {
             std::env::remove_var(var);
         }
 
+        // Metal arm (docs/metal-port/PLAN.md H3, E6): Metal is untuned, as CUDA.
         let tuned = matches!(sp1_gpu_cudart::sys::BACKEND, "hip" | "sycl");
         assert_eq!(tuned_defaults(), tuned);
         assert_eq!(zerocheck_uniform_enabled(), tuned);
@@ -4208,7 +4412,9 @@ mod tests {
 
         std::env::set_var("SP1_GPU_ZEROCHECK_UNIFORM", "1");
         std::env::set_var("SP1_GPU_ZEROCHECK_COOP_WIDE", "1");
-        assert!(zerocheck_uniform_enabled());
+        // Metal arm (docs/metal-port/PLAN.md H3, E6): no wave-uniform kernels, the override is
+        // ignored.
+        assert_eq!(zerocheck_uniform_enabled(), sp1_gpu_cudart::sys::BACKEND != "metal");
         assert_eq!(coop_wide_mode(), 1);
         std::env::set_var("SP1_GPU_ZEROCHECK_UNIFORM", "0");
         std::env::set_var("SP1_GPU_ZEROCHECK_COOP_WIDE", "0");
@@ -4220,6 +4426,166 @@ mod tests {
                 Some(value) => std::env::set_var(var, value),
                 None => std::env::remove_var(var),
             }
+        }
+    }
+
+    /// The Metal zerocheck policy (docs/metal-port/PLAN.md H3, E6), checked for every backend
+    /// string so that it runs on CUDA builds too: CUDA's untuned defaults, no wave-uniform
+    /// kernels, MAX_REGS at most 128, the scalar bivariate kernels, and both cooperative kernels
+    /// off under the 32 KiB cap. The CUDA, HIP and SYCL values are the ones before H3.
+    #[test]
+    fn zerocheck_backend_policy_per_backend() {
+        assert!(!tuned_defaults_for("cuda"));
+        assert!(tuned_defaults_for("hip"));
+        assert!(tuned_defaults_for("sycl"));
+        assert!(!tuned_defaults_for("metal"));
+
+        for backend in ["cuda", "hip", "sycl"] {
+            assert!(uniform_kernels_available_for(backend));
+            assert_eq!(backend_max_fused_regs(backend), None);
+            for name in ["", "Apple M5 Max", "Apple M1"] {
+                assert_eq!(bivariate_nodes_per_pass_default(backend, name), 4);
+            }
+        }
+        assert!(!uniform_kernels_available_for("metal"));
+        assert!(!zc_inf_supported("metal"));
+        for backend in ["cuda", "hip", "sycl"] {
+            assert!(zc_inf_supported(backend), "{backend}");
+        }
+        assert_eq!(backend_max_fused_regs("metal"), Some(128));
+
+        // Metal (E-W7-9 (c)): the vec4 kernel (G = 4) only on the M5 Max, not on an Ultra part;
+        // every other GPU, and no device, the scalar kernel (G = 1).
+        assert_eq!(BIV_VEC4_VERIFIED_CHIPS, &["Apple M5 Max"]);
+        assert_eq!(BIV_VEC4_UNVERIFIED_MARKERS, &["Ultra"]);
+        assert_eq!(bivariate_nodes_per_pass_default("metal", "Apple M5 Max"), 4);
+        for name in [
+            "Apple M5 Max Ultra",
+            "Apple M5 Ultra",
+            "Apple M5",
+            "Apple M5 Pro",
+            "Apple M4 Max",
+            "Apple M4 Pro",
+            "Apple M3 Ultra",
+            "Apple M2 Max",
+            "Apple M1",
+            "AMD Radeon Pro 5500M",
+            "",
+        ] {
+            assert_eq!(bivariate_nodes_per_pass_default("metal", name), 1, "{name:?}");
+        }
+
+        // `SP1_GPU_ZEROCHECK_BIV_G` (E-W1-12): honoured on CUDA, HIP and SYCL, whatever the
+        // device name; on Metal (O3) for the ported G = 1, 2 and 4 both ways, while G = 12
+        // (`_bivariate_vec12`, PAR4), an unsupported G and an unparsable value fall back to the
+        // per-GPU default.
+        for backend in ["cuda", "hip", "sycl"] {
+            for name in ["", "Apple M5 Max", "Apple M5 Pro"] {
+                assert_eq!(bivariate_nodes_per_pass_for(backend, None, name), 4);
+                for g in [1, 2, 4, 12] {
+                    assert_eq!(
+                        bivariate_nodes_per_pass_for(backend, Some(&g.to_string()), name),
+                        g
+                    );
+                }
+                assert_eq!(bivariate_nodes_per_pass_for(backend, Some("3"), name), 4);
+                assert_eq!(bivariate_nodes_per_pass_for(backend, Some("x"), name), 4);
+            }
+        }
+        for (name, default) in
+            [("Apple M5 Max", 4), ("Apple M5 Max Ultra", 1), ("Apple M5 Pro", 1), ("", 1)]
+        {
+            assert_eq!(bivariate_nodes_per_pass_for("metal", None, name), default, "{name:?}");
+            assert_eq!(bivariate_nodes_per_pass_for("metal", Some(""), name), default, "{name:?}");
+            for g in [1, 2, 4] {
+                assert_eq!(
+                    bivariate_nodes_per_pass_for("metal", Some(&g.to_string()), name),
+                    g,
+                    "{name:?}"
+                );
+            }
+            for rejected in ["12", "3", "vec4"] {
+                assert_eq!(
+                    bivariate_nodes_per_pass_for("metal", Some(rejected), name),
+                    default,
+                    "{name:?} {rejected}"
+                );
+            }
+        }
+
+        assert!(coop_code_in_lds_for("cuda"));
+        assert!(coop_code_in_lds_for("sycl"));
+        assert!(!coop_code_in_lds_for("hip"));
+        assert!(coop_code_in_lds_for("metal"));
+
+        // The shared-memory caps of `zerocheck_coop_smem_cap` (`sequential.cu:1073-1089`, Metal's
+        // in `sys/src/metal/entry.rs`): every non-Metal backend has room for value slots, Metal
+        // none, so `coop_fits` and `coop_wide_fits` reject every chunk there.
+        let ext = std::mem::size_of::<Ext>();
+        for rows in [COOP_ROWS, COOP_WIDE_ROWS] {
+            assert!(coop_max_phys_within(96 * 1024, rows, true) > 0, "cuda rows={rows}");
+            assert!(coop_max_phys_within(64 * 1024, rows, false) > 0, "hip rows={rows}");
+            assert!(coop_max_phys_within(64 * 1024 - 1024, rows, true) > 0, "sycl rows={rows}");
+            assert_eq!(coop_max_phys_within(32 * 1024, rows, true), 0, "metal rows={rows}");
+            // The fixed tables alone exceed 32 KiB: the 4096 8-byte instructions are 32 KiB.
+            assert!(
+                coop_smem_bytes_within(rows, COOP_MAX_INSTRS, COOP_MAX_LEVELS, 0, true) > 32 * 1024
+            );
+            // CUDA's value from before the split into `_within`.
+            let fixed = 32 * ext
+                + COOP_MAX_INSTRS as usize * 8
+                + ((2 * (COOP_MAX_LEVELS as usize + 1) + 15) & !15);
+            assert_eq!(
+                coop_max_phys_within(96 * 1024, rows, true) as usize,
+                (96 * 1024 - fixed) / (rows as usize * ext)
+            );
+        }
+    }
+
+    /// On this build's backend, the cooperative kernels are off exactly when the cap leaves no
+    /// value slots (Metal), and the Metal policy values are in force there.
+    #[test]
+    #[serial]
+    fn zerocheck_policy_on_this_backend() {
+        // Metal arm (docs/metal-port/PLAN.md H3, E6): the Metal values on a Metal build.
+        let metal = sp1_gpu_cudart::sys::BACKEND == "metal";
+        assert_eq!(coop_max_phys() == 0, metal);
+        if metal {
+            assert_eq!(unsafe { zerocheck_coop_smem_cap() }, 32 * 1024);
+            // E-W7-9 (c): G = 4 on this GPU exactly when it is an M5 Max (not an Ultra part).
+            #[cfg(target_os = "macos")]
+            {
+                let name = sp1_gpu_cudart::sys::metal_device_name().unwrap_or("");
+                let m5_max = name.starts_with("Apple M5 Max") && !name.contains("Ultra");
+                assert_eq!(
+                    bivariate_nodes_per_pass_default("metal", name),
+                    if m5_max { 4 } else { 1 }
+                );
+            }
+            assert!(!rdna_defaults());
+            // The one shape a zero-slot cap would still admit without the `> 0` guard.
+            let chunk = ChunkStaticC {
+                instrs: std::ptr::null(),
+                leaves: std::ptr::null(),
+                consts: std::ptr::null(),
+                publics: std::ptr::null(),
+                assert_pos: std::ptr::null(),
+                assert_alphas: std::ptr::null(),
+                n_instrs: 10,
+                n_asserts: 0,
+                chip_idx: 0,
+                gkr_main_width: 0,
+                gkr_prep_width: 0,
+                chip_alpha_offset: 0,
+                coop_code: std::ptr::null(),
+                coop_level_starts: std::ptr::null(),
+                coop_assert_slots: std::ptr::null(),
+                coop_n_levels: 1,
+                coop_n_phys: 0,
+                inf: std::ptr::null(),
+            };
+            assert!(!coop_fits(&chunk));
+            assert!(!coop_wide_fits(&chunk));
         }
     }
 }

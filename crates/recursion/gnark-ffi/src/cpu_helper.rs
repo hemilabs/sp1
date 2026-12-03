@@ -43,6 +43,70 @@ pub(crate) fn failure_is_final(code: i32) -> bool {
 /// Whether this binary called [`run_groth16_cpu_helper_if_requested`] and so can be its own helper.
 static SELF_HOSTED: AtomicBool = AtomicBool::new(false);
 
+/// In the helper: arms the registered GPU setup if the prover asked for it ([`HELPER_GPU_ENV`]),
+/// and where the circuit's GPU R1CS solver data is already built (never here: it takes ~16 GB)
+/// and `SP1_GPU_R1CS_SOLVER=gpu` asks for it, names it for the solve. Returns whether the GPU
+/// prover is armed. A failure is logged and leaves gnark's CPU prover (the helper's own fallback
+/// too, when a GPU proof fails or does not verify).
+#[cfg(target_os = "macos")]
+fn arm_gpu_if_asked(build_dir: &Path) -> bool {
+    use crate::metal_helper::HELPER_GPU_ENV;
+    if std::env::var(HELPER_GPU_ENV).as_deref() != Ok("1") {
+        return false;
+    }
+    let Some(setup) = crate::metal_helper::gpu_setup() else {
+        tracing::warn!(
+            "{HELPER_GPU_ENV}=1, but this binary registers no GPU prover; proving with gnark's \
+             CPU prover"
+        );
+        return false;
+    };
+    match setup(build_dir) {
+        Ok(what) => {
+            let solver = if std::env::var("SP1_GPU_R1CS_SOLVER").as_deref() == Ok("gpu")
+                && crate::ffi::groth16_gpu_r1cs_solver_registered()
+            {
+                match (build_dir.to_str(), Groth16Bn254Prover::built_prep_circuit_dir(build_dir)) {
+                    (Some(data_dir), Some(prep)) => {
+                        crate::ffi::set_groth16_r1cs_prep_dir(data_dir, prep.to_str());
+                        format!("the GPU R1CS solver with {}", prep.display())
+                    }
+                    _ => "gnark's solver (no built GPU R1CS solver data)".to_string(),
+                }
+            } else {
+                "gnark's solver".to_string()
+            };
+            tracing::info!(
+                "Groth16 helper: the GPU prover is armed ({what}); solving with {solver}"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Groth16 helper: the GPU prover is not armed ({e}); proving with gnark's CPU \
+                 prover"
+            );
+            false
+        }
+    }
+}
+
+/// [`arm_gpu_if_asked`], on another thread while gnark reads the circuit unless
+/// `SP1_METAL_GROTH16_SETUP_BESIDE_READ=0` (W6 G16: the Metal device's setup took ~0.6 s before the
+/// read; `metal_helper::Arming`).
+#[cfg(target_os = "macos")]
+fn start_arming_gpu_if_asked(build_dir: &Path) -> crate::metal_helper::Arming {
+    use crate::metal_helper::{Arming, HELPER_GPU_ENV};
+    if std::env::var(HELPER_GPU_ENV).as_deref() != Ok("1") {
+        return Arming::Done(false);
+    }
+    if !crate::metal_helper::setup_beside_read() {
+        return Arming::Done(arm_gpu_if_asked(build_dir));
+    }
+    let build_dir = build_dir.to_path_buf();
+    Arming::start(move || arm_gpu_if_asked(&build_dir))
+}
+
 /// Whether this binary can be its own Groth16 CPU helper, which marks a prover host for
 /// `groth16_queue`.
 pub(crate) fn self_hosted() -> bool {
@@ -127,6 +191,10 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
         return prepare(&args.build_dir);
     }
     let stripped = Groth16Bn254Prover::ensure_stripped_r1cs(&args.build_dir);
+    // Metal: the GPU prover, where the prover asked for it; `ProveGroth16WithR1cs` then proves on
+    // it with the R1CS read below (`go/sp1/prove_groth16_isolated_gpu.go`).
+    #[cfg(target_os = "macos")]
+    let arming = start_arming_gpu_if_asked(&args.build_dir);
     let (Some(witness_json), Some(out)) = (args.witness_json, args.out) else {
         unreachable!("clap requires both without --prepare");
     };
@@ -172,6 +240,25 @@ fn helper(args: impl IntoIterator<Item = OsString>) -> i32 {
     if let Err(e) = std::fs::write(&out, bytes) {
         tracing::error!("failed to write {}: {e}", out.display());
         return EXIT_CANNOT_WRITE;
+    }
+    // The helper's whole-life peak, for admission figures: a sampler misses its short peaks (the
+    // Metal GPU prover's MSMs by ~1.2 GiB at 1-s samples; sp1-gpu docs/metal-port/notes/B5.md).
+    // With the GPU prover armed, also its peak GPU-resident bytes (the Metal allocator's), whose
+    // sum with the server's stays within the server's budget only as of the helper's start.
+    #[cfg(target_os = "macos")]
+    if let Some(peak) = crate::macos_host::lifetime_max_phys_footprint() {
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        match crate::metal_helper::gpu_peak_resident().filter(|_| arming.armed()) {
+            Some(resident) => tracing::info!(
+                "Groth16 helper: lifetime peak phys_footprint {:.2} GiB, peak GPU-resident {:.2} \
+                 GiB",
+                gib(peak),
+                gib(resident)
+            ),
+            None => {
+                tracing::info!("Groth16 helper: lifetime peak phys_footprint {:.2} GiB", gib(peak))
+            }
+        }
     }
     0
 }
@@ -311,8 +398,17 @@ fn resolve(
 /// This binary. On Linux by `/proc/self/exe`, which is the build that is running even if the file
 /// has since been replaced (an upgrade), so a helper never comes from a different build than its
 /// prover; `ps` still shows the path it was started by.
+///
+/// On macOS by `proc_pidpath`, the file the kernel mapped for this process with symbolic links
+/// resolved (docs/metal-port/PLAN.md V2, S10); `ps` shows the path it was started by. macOS has no
+/// handle on a replaced file, so after an upgrade that replaced it this names the new file, as
+/// `current_exe` did. `current_exe` where the call fails.
 fn self_exe() -> (PathBuf, Option<OsString>) {
     let path = std::env::current_exe().ok();
+    #[cfg(target_os = "macos")]
+    if let Some(mapped) = crate::macos_host::executable_path() {
+        return (mapped, path.map(PathBuf::into_os_string));
+    }
     if cfg!(target_os = "linux") {
         (PathBuf::from("/proc/self/exe"), path.map(PathBuf::into_os_string))
     } else {
@@ -394,7 +490,14 @@ mod tests {
         for unset in [None, Some(OsString::new())] {
             let found = resolve(unset, true, some_installed).unwrap().unwrap();
             assert_eq!(found.leading_args, vec![OsString::from(CPU_HELPER_ARG)]);
+            #[cfg(not(target_os = "macos"))]
             assert_eq!(found.program, PathBuf::from("/proc/self/exe"));
+            // macOS (docs/metal-port/PLAN.md V2, S10): the file the kernel mapped.
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                found.program.canonicalize().unwrap(),
+                std::env::current_exe().unwrap().canonicalize().unwrap()
+            );
             assert_eq!(found.arg0, std::env::current_exe().ok().map(PathBuf::into_os_string));
         }
 

@@ -14,3 +14,7 @@ p3-challenger = { workspace = true }
 slop-symmetric = { workspace = true }
 slop-algebra = { workspace = true }
 serde = { workspace = true }
+
+[features]
+# The deterministic-grind test mode (src/deterministic_grind.rs; macOS only). Test builds only.
+deterministic-grind = []

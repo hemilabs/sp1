@@ -75,6 +75,24 @@ rand = { workspace = true }
 # Benchmarks
 criterion = "0.5"
 
+# T2′ (tests/metal_transcript.rs, macOS only; docs/metal-port/PLAN.md section 6): the execution
+# record types and serde for the recording `IopCtx`, both already in the graph. The
+# deterministic-grind mode is switched on from the command line (sp1-gpu/tools/metal/t2p/t2p.sh:
+# `--features sp1-gpu-challenger/deterministic-grind`), so no feature changes for any other build.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sp1-core-executor = { workspace = true }
+serde = { workspace = true }
+# V4 (the recursion machine in T2′): normalize programs, the recursion executor, the CPU
+# components and the local node for whole compressed proofs. Workspace crates already in the graph
+# (through sp1-gpu-prover).
+sp1-prover = { workspace = true }
+sp1-prover-types = { workspace = true }
+sp1-recursion-executor = { workspace = true }
+# V5 (shrink and wrap in T2′): the wrap context's BN254 digest type for the MultiField32 recording
+# challenger. Workspace crates already in the graph.
+slop-bn254 = { workspace = true }
+slop-symmetric = { workspace = true }
+
 [[bench]]
 name = "prove_trusted_evaluations"
 harness = false

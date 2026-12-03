@@ -1,3 +1,12 @@
+// S9 (sp1-gpu docs/metal-port/PLAN.md V2): `groth16-cuda` links ICICLE's CUDA libraries into gnark,
+// which do not exist for Apple GPUs. A Mac build proves Groth16 with gnark's CPU prover (S11) until
+// the Metal Groth16 prover (W5) is in.
+#[cfg(all(target_os = "macos", feature = "groth16-cuda"))]
+compile_error!(
+    "the `groth16-cuda` feature (ICICLE) is not supported on macOS: the Metal build proves \
+     Groth16 with gnark's CPU prover; build without `groth16-cuda` (sp1-gpu-server's feature too)"
+);
+
 mod koalabear;
 
 #[cfg(feature = "native")]
@@ -14,6 +23,12 @@ mod groth16_queue;
 #[cfg(feature = "native")]
 mod host_lock;
 pub mod host_memory;
+// The Metal GPU Groth16 helper's switches (sp1-gpu docs/metal-port/PLAN.md W5 B5): macOS only.
+#[cfg(target_os = "macos")]
+pub mod metal_helper;
+// macOS host queries for the final wrap (docs/metal-port/PLAN.md V2, S10).
+#[cfg(target_os = "macos")]
+mod macos_host;
 pub mod plonk_bn254;
 #[cfg(feature = "native")]
 pub mod plonk_helper_server;

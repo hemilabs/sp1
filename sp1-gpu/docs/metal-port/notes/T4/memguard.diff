@@ -1,0 +1,30 @@
+--- ~/zkminer/bin/memguard.bak-sp1t4	2026-11-14 10:54:15
++++ ~/zkminer/bin/memguard	2026-11-23 00:03:49
+@@ -80,7 +80,8 @@
+ Candidates: processes of this user whose executable path (proc_pidpath, so also when
+ started by a relative path such as target/release/deps/...) contains /target/ (cargo
+ test binaries, examples, worker builds) or whose name contains risc0 or starts with
+-rv32im/g16/z1/c1/r2/k1/n1/zkminer-prove, excluding build scripts and anything whose name matches the
++rv32im/g16/z1/c1/r2/k1/n1/zkminer-prove/sp1-gpu-server (SP1 item T4: the SP1 GPU prover server, which
++sp1-cuda starts from ~/.sp1/bin or a kit, outside any target/ dir), excluding build scripts and anything whose name matches the
+ SAFE list (claude, node, WindowServer, cargo, rustc, ld, clang, metal, python,
+ shells, ...). MEMGUARD_ONLY_MATCH=<regex on the full command line> replaces this
+ rule (for tests: only matching processes are candidates; SAFE still applies to them
+@@ -95,7 +96,7 @@
+ Single instance per state dir (MEMGUARD_DIR, default ~/zkminer/.gpulock): a second
+ copy exits. Log: $MEMGUARD_DIR/memguard.log. SIGTERM/SIGINT resume any process this
+ instance stopped and exit. Start: nohup ~/zkminer/bin/memguard >/dev/null 2>&1 &
+-Backups of previous versions: memguard.bak-w6, memguard.bak-t0r, memguard.bak-w7t1
++Backups of previous versions: memguard.bak-w6, memguard.bak-t0r, memguard.bak-w7t1, memguard.bak-sp1t4 (before SP1 T4)
+ (the pre-fix-round W7-T1 version: ~/zkminer/scratch/w7/W7-T1/r1/memguard.r0)."""
+ import collections, ctypes, fcntl, os, re, signal, subprocess, sys, time
+ 
+@@ -178,7 +179,7 @@
+ SAFE = re.compile(r'^(claude|node|WindowServer|kernel_task|launchd|cargo|rustc|rustdoc|ld|ld64.*|clang.*|cc|c\+\+|'
+                   r'metal|metallib|air-.*|xcrun|MTLCompilerService|python.*|Python|Brave.*|Terminal|iTerm.*|'
+                   r'zsh|bash|sh|sshd|login|tmux.*|screen|memguard|gpu-run|git|time|env)$', re.I)
+-PREFIXES = ('rv32im', 'g16', 'z1', 'c1', 'r2', 'k1', 'n1', 'zkminer-prove')
++PREFIXES = ('rv32im', 'g16', 'z1', 'c1', 'r2', 'k1', 'n1', 'zkminer-prove', 'sp1-gpu-server')  # T4: sp1-gpu-server(-metal)
+ PRODUCTION = re.compile(r'^zkminer-prove')  # production provers: no orphan preference outside gpu-run
+ LOCKDIR = os.path.realpath(os.path.expanduser(E.get('MEMGUARD_GPULOCK_DIR') or '~/zkminer/.gpulock'))  # gpu-run's lock dir
+ UID = os.getuid()

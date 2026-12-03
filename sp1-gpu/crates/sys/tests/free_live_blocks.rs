@@ -4,7 +4,9 @@
 //! nothing.
 //!
 //! A test binary of its own: after `cuda_free_live_blocks`, every free in the process does nothing.
-#![cfg(not(any(hip_backend, sycl_backend)))]
+// Metal arm (docs/metal-port/PLAN.md H3): runs on CUDA and on Metal, whose allocator (H1a) has
+// `cuda_free_live_blocks` with the same contract.
+#![cfg(any(metal_backend, not(any(hip_backend, sycl_backend))))]
 
 use std::{ffi::c_void, ptr};
 

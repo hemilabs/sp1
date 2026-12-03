@@ -1,0 +1,31 @@
+# Loops of the SP1 Metal sources reviewed for the R17 lost-store shape (PLAN 4.4; ir_scan.py
+# --scan-loops). The shape: a loop that is not unrolled calls a function that stays a call and
+# stores into a private array or aggregate that is read after the loop (risc0 R17/R17b).
+#
+# A loop is reviewed when its source line (or the line above) carries `// @sp1-loop: <reason>`, or
+# when this file has an entry `relpath | loop head | count | reason`: relpath is relative to sp1-gpu/,
+# the loop head is the `for (...)`/`while (...)` text after preprocessing (whitespace normalised),
+# `do` for a do-loop, and count is how many sites of that head in that file the entry covers. A new
+# site (or a changed head) fails the scan until someone reviews it. Kernel items prefer the source
+# comment, which cannot conflict between parallel items.
+#
+# Reviewed by T1 (2026-11-22) at all six G-IR settings. Shared facts for the field headers (F1):
+# every KB31_FN is always_inline + internal_linkage, so at O2/O0/Oz no call survives inside these
+# loops (ir_scan: 0 non-kernel functions); in the auto-* variants (KB31_FN without always_inline)
+# ir_scan reports only the informational tiers B/C there, and A/S/P = 0 (the gate).
+crates/sys/metal/include/fields/kb31.h | for (uint i = 0; i < l; i++) | 1 | operator<<: scalar uint update of a by-value kb31_t, no private array, no call (reduce_once is inline arithmetic)
+crates/sys/metal/include/fields/kb31.h | for (uint i = 0; i < r; i++) | 1 | operator>>: scalar uint update, no private array, no call
+crates/sys/metal/include/fields/kb31.h | while (e != 0) | 2 | pow / pow_u64: scalar square-and-multiply on kb31_t (one uint leaf), mul_raw inline; no private array
+crates/sys/metal/include/fields/kb31.h | for (uint i = 0; i < log_power; i++) | 1 | exp_power_of_two: scalar squaring, no private array
+crates/sys/metal/include/fields/kb31.h | for (uint i = 0; i < n; i++) | 1 | dot_product: reads thread arrays, accumulates in a ulong scalar; no store into a private array
+crates/sys/metal/include/fields/kb31_ext.h | while (e != 0) | 2 | ext pow / pow_u64: r and base are 4-leaf private aggregates updated by mul; production (O2/O0/Oz) inlines mul (always_inline); auto-* variants: tier B/C only, A/S = 0; base is a local copy (no by-value parameter written after a call: tier S)
+crates/sys/metal/include/fields/kb31_ext.h | for (uint i = 0; i < log_power; i++) | 1 | ext exp_power_of_two: r = mul(r, r) on a 4-leaf aggregate; as ext pow (inlined in production, tier B/C only in auto-*)
+crates/sys/metal/tests/fields/f1_kb31_bench.metal | for (uint k = 0; k < F1_BENCH_KB_ROUNDS; k++) | 2 | F1 benchmark kernels (test library only): scalar kb31_t / uint multiply chain, no private array
+crates/sys/metal/tests/fields/f1_kb31_bench.metal | for (uint k = 0; k < F1_BENCH_EXT_ROUNDS; k++) | 1 | F1 benchmark (test library only): x *= y on one ext aggregate, operator inline; checked bit-exact by F1
+crates/sys/metal/tests/fields/f1_kb31_conformance.metal | for (uint k = 0; k < 12; k++) | 1 | f1_constants (test library only): copies a constant table to device memory, no private array
+crates/sys/metal/tests/fields/f1_kb31_conformance.metal | for (uint k = 0; k < 6; k++) | 1 | f1_constants (test library only): constant table to device memory, no private array
+# compat.h: K1's 3 entries (word shuffles x4, cg::reduce, atomicCAS x4) were pruned by T1b
+# (2026-11-24, PLAN E-W1b-7 / E-W2-5): X1's inline `@sp1-loop` markers in compat.h cover all 9 sites,
+# and the registry entries had been reported stale since W1b. K1's finding stays binding (E-W1b-7):
+# cg::reduce instantiated with kb31_extension_t is tier S at auto-O0 and lane-unproven at -O2, and the
+# source marker does not make that instantiation safe.

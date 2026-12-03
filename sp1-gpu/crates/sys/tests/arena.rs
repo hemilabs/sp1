@@ -3,6 +3,7 @@
 //! every allocation maps device memory, which corrupts memory now and then on an RX 9070 XT.
 //!
 //! A test binary of its own, so that no other test allocates while it counts the arena's bytes.
+// Metal arm (docs/metal-port/PLAN.md H3): HIP only; Metal has no arena (`sp1_hip_arena_*` are 0).
 #![cfg(all(hip_backend, target_os = "linux"))]
 
 use std::{ffi::c_void, ptr};

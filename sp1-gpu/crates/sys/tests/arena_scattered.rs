@@ -3,6 +3,7 @@
 //! pages wherever they lie, holds what is written to it, and gives the pages back when freed.
 //!
 //! A test binary of its own, so that no other test allocates while it counts the arena's bytes.
+// Metal arm (docs/metal-port/PLAN.md H3): HIP only; Metal has no arena (`sp1_hip_arena_*` are 0).
 #![cfg(all(hip_backend, target_os = "linux"))]
 
 use std::{ffi::c_void, ptr};

@@ -72,12 +72,20 @@ pub(crate) fn fill_grid(iters: usize, block: usize, old: usize) -> usize {
 /// 5060 Ti; without the cap, bench-fib core took 5.84 -> 5.53 s and compressed 10.34 -> 9.80 s (an
 /// RTX 5060 Ti was unchanged either way). Wave64 HIP (CDNA, the MI300X) keeps the cap it was
 /// measured with.
+/// Not on Metal either (docs/metal-port/PLAN.md H3): `cuda_sm_count` there is the GPU core count
+/// (32 on an M5 Max), so one 256-thread threadgroup per core is the RDNA case of too few threads
+/// per core to hide memory latency, not CUDA's one wave over 170 SMs. Unmeasured on Metal; the
+/// partial sums are exact field sums, so the grid changes only timing (W6 measures it with the
+/// A/B switch below).
 /// `SP1_GPU_REDUCE_BLOCKS_PER_SM=<n>` sets the blocks per SM, `0` removes the cap (A/B switch).
 fn fill_grid_one_wave(iters: usize, block: usize, old: usize) -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let cap = *CAP.get_or_init(|| {
         match std::env::var("SP1_GPU_REDUCE_BLOCKS_PER_SM").ok().and_then(|v| v.parse().ok()) {
             Some(0) => usize::MAX,
+            // Metal arm (docs/metal-port/PLAN.md H3, E-W0-7): uncapped, as on RDNA (see above);
+            // `sp1_hip_wave64` is not asked.
+            None if sp1_gpu_cudart::sys::BACKEND == "metal" => usize::MAX,
             // SAFETY: takes nothing and only reads the current device's attributes.
             None if sp1_gpu_cudart::sys::BACKEND == "hip"
                 && unsafe { sp1_gpu_cudart::sys::runtime::sp1_hip_wave64() } == 0 =>
@@ -1132,9 +1140,17 @@ const DEVICE_ROUNDS_MIN: usize = 3;
 /// round trip does, and an RSP block (21000000) proved compressed in the same time either way
 /// (49.90 s against 49.91 s), with 115,000 fewer stream waits; untested on CUDA, CDNA (64-wide
 /// waves) and Windows, where a wait costs more.
+/// Metal arm (docs/metal-port/PLAN.md H3, item O2): unset, the backend's
+/// `logup_gkr_device_rounds()` decides alone (device rounds by default only on the GPUs where the
+/// finalize's cross-threadgroup fences are validated, `sys/src/metal/entry.rs`; on an M5 Max they
+/// remove ~150 us host round trips that cost more than the ~40 us device finalize); `1` keeps
+/// them, any other value forces host rounds. CUDA, HIP and SYCL keep the opt-in above.
 fn device_rounds_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SP1_GPU_GKR_DEVICE_ROUNDS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("SP1_GPU_GKR_DEVICE_ROUNDS") {
+        Err(_) if sp1_gpu_cudart::sys::BACKEND == "metal" => true,
+        value => value.is_ok_and(|v| v.trim() == "1"),
+    })
 }
 
 /// The last `rounds` rounds of a layer's sumcheck (after the first, whose challenge is
@@ -1324,6 +1340,8 @@ fn materialized_rounds_on_device<C: FieldChallenger<Felt>>(
     let base = device.as_mut_ptr();
     // Safety: within the buffer's capacity (`layout.words()`).
     let ext = unsafe { base.add(DeviceRoundsLayout::EXT_START).cast::<Ext>() };
+    // Whether the last fix is done (by the interactions-rounds kernel).
+    let mut last_fixed = false;
     for round in 0..rounds {
         // Safety: within the buffer (see `DeviceRoundsLayout`).
         let (alpha, finalize) = unsafe {
@@ -1343,16 +1361,25 @@ fn materialized_rounds_on_device<C: FieldChallenger<Felt>>(
                 },
             )
         };
+        // Once the polynomial is a small interactions layer, its rounds and the last fix run in
+        // one threadgroup on Metal (O5).
+        if let Some(kernel) = interactions_rounds_kernel(&poly, rounds - round) {
+            poly = interactions_rounds_on_device(kernel, poly, rounds - round, alpha, finalize);
+            last_fixed = true;
+            break;
+        }
         // The fix-and-sum kernel's partial sums go when it is done (stream ordered).
         let (_partials, next_poly) =
             fix_and_sum_materialized_round_partials(poly, Challenge::Device(alpha), finalize);
         poly = next_poly;
     }
-    // Safety: the last challenge is within the buffer.
-    poly = fix_last_variable_materialized_round(
-        poly,
-        Challenge::Device(unsafe { ext.add(layout.alphas() + rounds) }),
-    );
+    if !last_fixed {
+        // Safety: the last challenge is within the buffer.
+        poly = fix_last_variable_materialized_round(
+            poly,
+            Challenge::Device(unsafe { ext.add(layout.alphas() + rounds) }),
+        );
+    }
     let PolynomialLayer::InteractionsLayer(guts) = &poly.layer else { unreachable!() };
     debug_assert_eq!(guts.sizes(), [4, 1]);
     debug_assert_eq!(device.len(), DeviceRoundsLayout::EXT_START + 4 * layout.evaluations());
@@ -1383,6 +1410,109 @@ fn materialized_rounds_on_device<C: FieldChallenger<Felt>>(
         );
     }
     (0..4).map(|k| ext_at(&host, layout.evaluations() + k)).collect()
+}
+
+/// The largest interactions layer whose device rounds [`interactions_rounds_on_device`] runs in
+/// one threadgroup (a layer holds one value per interaction column, so production layers are far
+/// smaller; above it, a round is a launch over many threadgroups).
+const INTERACTIONS_ROUNDS_MAX_HEIGHT: usize = 1 << 14;
+
+/// The threads of the [`interactions_rounds_on_device`] threadgroup.
+const INTERACTIONS_ROUNDS_BLOCK: usize = 256;
+
+/// The Metal kernel that runs the last `rounds` device rounds of `poly` and its last fix in one
+/// threadgroup (`logup_gkr_interactions_rounds`, docs/metal-port/notes/O5.md), when `poly` is an
+/// interactions layer it applies to: at most [`INTERACTIONS_ROUNDS_MAX_HEIGHT`] values, one eq
+/// table, and every eq value a round's sum reads inside the table, as the per-round kernels
+/// read it (so the two paths read the same values). `None` on CUDA, HIP and SYCL, and on Metal
+/// with `SP1_METAL_GKR_FUSED_ROUNDS=0` (read once): the rounds are then launched one by one.
+fn interactions_rounds_kernel(poly: &LogupRoundPolynomial, rounds: usize) -> Option<KernelPtr> {
+    #[cfg(target_os = "macos")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on =
+            *ON.get_or_init(|| std::env::var("SP1_METAL_GKR_FUSED_ROUNDS").as_deref() != Ok("0"));
+        let PolynomialLayer::InteractionsLayer(guts) = &poly.layer else { return None };
+        let mut height = guts.sizes()[1];
+        let mut eq_height = poly.eq_interaction.num_non_zero_entries();
+        if !on
+            || rounds == 0
+            || height > INTERACTIONS_ROUNDS_MAX_HEIGHT
+            || poly.eq_interaction.num_polynomials() != 1
+        {
+            return None;
+        }
+        for _ in 0..rounds {
+            eq_height = eq_height.div_ceil(2);
+            height = height.div_ceil(2);
+            // The round's sum reads the fixed eq table at 2i and 2i + 1 for every output pair i.
+            if 2 * height.div_ceil(2) > eq_height {
+                return None;
+            }
+        }
+        sp1_gpu_cudart::sys::logup_gkr::logup_gkr_interactions_rounds_kernel()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (poly, rounds);
+        None
+    }
+}
+
+/// The last `rounds` device rounds of `poly`, an interactions layer, and its last fix, in one
+/// launch of `kernel` ([`interactions_rounds_kernel`]) with one threadgroup: what
+/// [`materialized_rounds_on_device`] otherwise queues as one eq fix and one fix-and-sum launch per
+/// round and two launches for the last fix, on the same values (the kernel's comment). `alpha` is
+/// the first of these rounds' challenge in the device buffer, `finalize` that round's finalize
+/// (the kernel steps its constants and coefficients). Returns the polynomial with the `[4, 1]`
+/// layer of the component evaluations.
+fn interactions_rounds_on_device(
+    kernel: KernelPtr,
+    poly: LogupRoundPolynomial,
+    rounds: usize,
+    alpha: *mut Ext,
+    finalize: GkrRoundFinalize,
+) -> LogupRoundPolynomial {
+    let PolynomialLayer::InteractionsLayer(guts) = &poly.layer else { unreachable!() };
+    let backend = guts.backend().clone();
+    let height = guts.sizes()[1];
+    let eq_height = poly.eq_interaction.num_non_zero_entries();
+    let mut final_height = height;
+    for _ in 0..=rounds {
+        final_height = final_height.div_ceil(2);
+    }
+    let mut layers =
+        Tensor::<Ext, TaskScope>::with_sizes_in([2, 4 * height.div_ceil(2)], backend.clone());
+    let mut eqs =
+        Tensor::<Ext, TaskScope>::with_sizes_in([2, eq_height.div_ceil(2)], backend.clone());
+    let mut partials = Tensor::<Ext, TaskScope>::with_sizes_in([3, 1], backend.clone());
+    let mut output = Tensor::<Ext, TaskScope>::with_sizes_in([4, final_height], backend.clone());
+    let shared_mem = INTERACTIONS_ROUNDS_BLOCK / 32 * std::mem::size_of::<Ext>();
+    unsafe {
+        layers.assume_init();
+        eqs.assume_init();
+        partials.assume_init();
+        output.assume_init();
+        let args = args!(
+            guts.as_ptr(),
+            layers.as_mut_ptr(),
+            output.as_mut_ptr(),
+            poly.eq_interaction.guts().as_ptr(),
+            eqs.as_mut_ptr(),
+            partials.as_mut_ptr(),
+            alpha,
+            height,
+            eq_height,
+            rounds,
+            poly.lambda,
+            finalize
+        );
+        backend
+            .launch_kernel(kernel, 1usize, INTERACTIONS_ROUNDS_BLOCK, &args, shared_mem)
+            .unwrap();
+    }
+    // The scratch tensors go when the kernel is done (stream ordered).
+    LogupRoundPolynomial { layer: PolynomialLayer::InteractionsLayer(output), ..poly }
 }
 
 pub fn first_round_sumcheck<C>(

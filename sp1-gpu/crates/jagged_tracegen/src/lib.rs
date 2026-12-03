@@ -44,6 +44,94 @@ pub mod test_utils;
 pub const MAX_COLS_PER_TRACE: usize = 1 << 14;
 pub const CORE_MAX_TRACE_SIZE: u32 = (ELEMENT_THRESHOLD + (ELEMENT_THRESHOLD >> 1)) as u32;
 
+/// Metal (docs/metal-port/PLAN.md E-W1b-10, I6): the host traces of a phase end at `end` felts of
+/// the shard's pinned trace buffer of `buffer_len` felts. They are written through
+/// `from_raw_parts_mut` with no bounds check, and on Metal the Global and recursion chips are
+/// generated on the host (G0), into this buffer, at full width. Checked before anything is
+/// written; a shard that does not fit panics here with its sizes instead of writing past the
+/// buffer. The largest fraction used is kept for [`pinned_trace_buffer_high_water`]. Compiled for
+/// macOS only (the Metal backend; a macOS build without it never fills a pinned buffer), so the
+/// CUDA, HIP and SYCL paths are unchanged.
+#[cfg(target_os = "macos")]
+fn check_host_traces_fit(phase: &str, end: usize, buffer_len: usize) {
+    assert!(
+        end <= buffer_len,
+        "the host {phase} traces need {end} felts but the pinned trace buffer holds {buffer_len} \
+         felts (E-W1b-10): raise the trace buffer size or lower the element threshold"
+    );
+    note_high_water(&HOST_TRACES_HIGH_WATER, end, buffer_len);
+}
+
+/// The largest fractions of a pinned trace buffer seen, as `(used felts, buffer felts)`.
+#[cfg(target_os = "macos")]
+static HOST_TRACES_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+#[cfg(target_os = "macos")]
+static STAGED_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+/// The largest end of the device dense buffer written by [`generate_jagged_traces`] (V0,
+/// E-W2-8: the padded traces fill it, and past its end the slice bound panics).
+#[cfg(target_os = "macos")]
+static DEVICE_DENSE_HIGH_WATER: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+
+/// Records `used` felts of a buffer of `buffer_len` felts in `hw` if that is the largest
+/// fraction seen.
+#[cfg(target_os = "macos")]
+fn note_high_water(hw: &std::sync::Mutex<(usize, usize)>, used: usize, buffer_len: usize) {
+    let mut hw = hw.lock().unwrap_or_else(|e| e.into_inner());
+    // used / buffer_len > hw.0 / hw.1, without division.
+    if hw.1 == 0 || (used as u128) * (hw.1 as u128) > (hw.0 as u128) * (buffer_len as u128) {
+        *hw = (used, buffer_len);
+    }
+}
+
+/// Metal (docs/metal-port/PLAN.md E-W2-8, V3): the {phase} traces, padded to the next multiple of
+/// the stacking height, end at `end` felts of the device dense trace buffer of `buffer_len` felts
+/// (its column index is half as long). [`generate_jagged_traces`] checks this before it writes
+/// anything, so a shard whose padded traces do not fit panics here with its sizes, not later in a
+/// slice bound. The trace buffers are sized for the worst shard the executor cuts at the tier's
+/// threshold (`metal_tier::metal_core_trace_buffer_len` in sp1-gpu-prover), so this is the
+/// safety net. macOS only, like [`check_host_traces_fit`].
+#[cfg(target_os = "macos")]
+fn check_device_dense_fits(phase: &str, end: usize, buffer_len: usize) {
+    assert!(
+        end <= buffer_len,
+        "the {phase} traces padded to the stacking height need {end} felts but the device dense \
+         trace buffer holds {buffer_len} felts (E-W2-8): raise the trace buffer size or lower the \
+         element threshold"
+    );
+}
+
+/// Records the end of the device inputs staged past the host traces ([`InputStager`], which
+/// never stages past the buffer: an input that does not fit is uploaded from where it is).
+#[cfg(target_os = "macos")]
+fn note_pinned_trace_buffer_use(used: usize, buffer_len: usize) {
+    note_high_water(&STAGED_HIGH_WATER, used, buffer_len);
+}
+
+/// The use of a shard's pinned trace buffer (E-W1b-10), as `(used felts, buffer felts)`.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinnedTraceBufferUse {
+    /// The largest end of a phase's host traces (checked by [`check_host_traces_fit`]).
+    pub host_traces: (usize, usize),
+    /// The largest end of the staged device inputs past them (bounded by the stager).
+    pub staged: (usize, usize),
+    /// The largest end of the device dense buffer after the final padding (V0, E-W2-8), as
+    /// `(used felts, dense buffer felts)`.
+    pub device_dense: (usize, usize),
+}
+
+/// Metal (E-W1b-10): the largest use of a shard's pinned trace buffer seen by this process. All
+/// zero before the first tracegen. macOS only.
+#[cfg(target_os = "macos")]
+pub fn pinned_trace_buffer_high_water() -> PinnedTraceBufferUse {
+    let read = |m: &std::sync::Mutex<(usize, usize)>| *m.lock().unwrap_or_else(|e| e.into_inner());
+    PinnedTraceBufferUse {
+        host_traces: read(&HOST_TRACES_HIGH_WATER),
+        staged: read(&STAGED_HIGH_WATER),
+        device_dense: read(&DEVICE_DENSE_HIGH_WATER),
+    }
+}
+
 /// The output of the host phase of the tracegen.
 pub struct HostPhaseTracegen<A> {
     /// Which airs need to be generated on device.
@@ -176,6 +264,8 @@ async fn stage_preprocessed_inputs<A: CudaTracegenAir<Felt>>(
             })
             .collect();
         stager.log("preprocessed");
+        #[cfg(target_os = "macos")]
+        note_pinned_trace_buffer_use(stager.end_felts(), buffer_len);
         phase
     })
     .await
@@ -306,6 +396,11 @@ impl TracePrefetcher {
         let large = match sp1_gpu_cudart::sys::BACKEND {
             "cuda" => total > 24 << 30,
             "hip" => total >= 64 << 30,
+            // Metal arm (docs/metal-port/PLAN.md H3, 2.2, PAR8): off by default. Host and device
+            // memory are one pool, so the prefetch is a second copy of up to 4 GiB of traces in
+            // the working set rather than an overlapped transfer; `SP1_GPU_TRACE_PREFETCH_MIB`
+            // still turns it on.
+            "metal" => false,
             _ => false,
         };
         let default_mib = if large && !cfg!(windows) { 4096 } else { 0 };
@@ -674,6 +769,14 @@ async fn generate_jagged_traces(
             }
         }
     }
+    // Metal (E-W2-8, V3): the padded end must fit the device dense buffer before anything is
+    // written (the final padding below ends at the next multiple of the stacking height).
+    #[cfg(target_os = "macos")]
+    check_device_dense_fits(
+        if initial_offset == 0 { "preprocessed" } else { "main" },
+        offset.next_multiple_of(1 << log_stacking_height),
+        dense_data.len(),
+    );
     offset = initial_offset;
     cols_so_far = initial_cols;
 
@@ -819,6 +922,10 @@ async fn generate_jagged_traces(
         (next_multiple, cols_so_far, next_multiple - offset, num_added_cols, table_index)
     });
 
+    // Metal (docs/metal-port/PLAN.md E-W2-8, V0): record how full the device dense buffer got.
+    #[cfg(target_os = "macos")]
+    note_high_water(&DEVICE_DENSE_HIGH_WATER, result.0, dense_data.len());
+
     result
 }
 
@@ -826,8 +933,11 @@ async fn generate_jagged_traces(
 async fn host_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
     machine: &Machine<Felt, A>,
     buffer_ptr: usize,
+    buffer_len: usize,
     program: Arc<<A as MachineAir<Felt>>::Program>,
 ) -> (HostPhaseTracegen<A>, usize) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = buffer_len;
     // Clone chips so we can move them into spawn_blocking.
     let chips: Vec<_> = machine.chips().iter().map(|chip| chip.air.clone()).collect();
 
@@ -862,6 +972,8 @@ async fn host_preprocessed_tracegen<A: CudaTracegenAir<Felt>>(
                     total_size += height * width;
                 }
             }
+            #[cfg(target_os = "macos")]
+            check_host_traces_fit("preprocessed", total_size, buffer_len);
 
             // Spawn a rayon task to generate the traces on the CPU.
             // `traces` is a futures Stream that will immediately begin buffering traces.
@@ -1196,7 +1308,7 @@ pub async fn setup_tracegen<A: CudaTracegenAir<Felt>>(
 ) -> (JaggedTraceMle<Felt, TaskScope>, ProverPermit) {
     // Generate traces on host.
     let (host_phase_tracegen, host_size) =
-        host_preprocessed_tracegen(machine, buffer_ptr, Arc::clone(&program)).await;
+        host_preprocessed_tracegen(machine, buffer_ptr, buffer_len, Arc::clone(&program)).await;
     let host_phase_tracegen =
         stage_preprocessed_inputs(host_phase_tracegen, buffer_ptr, buffer_len, host_size).await;
 
@@ -1392,6 +1504,8 @@ where
             jobs.push((air.clone(), total_size));
             total_size += air.num_rows(&record).unwrap() * air.width();
         }
+        #[cfg(target_os = "macos")]
+        check_host_traces_fit("main", total_size, buffer_len);
 
         // Get the smallest cluster containing our tracegen chip set.
         let shard_chips = shape.smallest_cluster(&chip_set).unwrap().clone();
@@ -1471,6 +1585,8 @@ where
         };
         stager.log("main");
         let staged_end = stager.end_felts();
+        #[cfg(target_os = "macos")]
+        note_pinned_trace_buffer_use(staged_end, buffer_len);
 
         (
             device_airs,
@@ -1668,6 +1784,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     prefetcher: Option<&TracePrefetcher>,
 ) -> MainTraces<A> {
     // Start generating traces on host.
+    tracegen_profile_stage("tracegen_host");
     let (host_phase_tracegen, host_phase_shape_info, _) =
         host_main_tracegen(machine, buffer.as_ptr() as usize, buffer.capacity(), 0, record.clone())
             .await;
@@ -1726,6 +1843,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
     // - Generating traces on the device.
+    tracegen_profile_stage("tracegen_device");
     let (traces, public_values, lookup_counts) = device_main_tracegen(
         device_airs,
         host_traces,
@@ -1739,6 +1857,7 @@ pub async fn main_tracegen<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &traces);
 
+    tracegen_profile_stage("tracegen_jagged");
     copy_main_jagged_traces(
         traces,
         &mut trace_buffer,
@@ -1781,6 +1900,16 @@ pub async fn main_tracegen_permit<GC: IopCtx<F = Felt>, A: CudaTracegenAir<Felt>
     .await
 }
 
+/// Names the `SP1_METAL_PROFILE` stage (docs/metal-port/PLAN.md V5): the host, device and jagged
+/// parts of a shard's tracegen, so that its host waits are counted per part. A no-op off macOS
+/// and on macOS builds of the other backends.
+fn tracegen_profile_stage(name: &str) {
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage(name);
+    #[cfg(not(target_os = "macos"))]
+    let _ = name;
+}
+
 /// Does tracegen for both preprocessed and main.
 ///
 /// TODO: output a `MainTraceData` (from shard_prover/types.rs)
@@ -1798,8 +1927,14 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     prover_permits: ProverSemaphore,
     global_dependencies_opt: bool,
 ) -> (Vec<Felt>, JaggedTraceMle<Felt, TaskScope>, BTreeSet<Chip<Felt, A>>, ProverPermit) {
-    let (prep_host_phase_tracegen, start_idx) =
-        host_preprocessed_tracegen(machine, buffer.as_ptr() as usize, program.clone()).await;
+    tracegen_profile_stage("tracegen_host");
+    let (prep_host_phase_tracegen, start_idx) = host_preprocessed_tracegen(
+        machine,
+        buffer.as_ptr() as usize,
+        buffer.capacity(),
+        program.clone(),
+    )
+    .await;
 
     let (
         main_host_phase_tracegen,
@@ -1828,6 +1963,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
     // Now that the permit is acquired, we can begin the following two tasks:
     // - Copying host traces to the device.
     // - Generating traces on the device.
+    tracegen_profile_stage("tracegen_device");
 
     let (preprocessed_traces, (main_traces, public_values, lookup_counts)) = join!(
         device_preprocessed_tracegen(program, prep_host_phase_tracegen, backend),
@@ -1844,6 +1980,7 @@ pub async fn full_tracegen<A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &main_traces);
 
+    tracegen_profile_stage("tracegen_jagged");
     let mut jagged_mle = allocate_and_initialize_traces(
         preprocessed_traces,
         max_trace_size,
@@ -1986,6 +2123,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     // on the device into the shard's traces instead of generating (and uploading) them again.
     // The traces are the same.
     drop(program);
+    tracegen_profile_stage("tracegen_host");
     let (
         main_host_phase_tracegen,
         HostPhaseShapeInfo { traces_by_name: initial_traces, chip_set, .. },
@@ -1996,6 +2134,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
     let permit =
         prover_permits.acquire().instrument(tracing::debug_span!("acquire")).await.unwrap();
 
+    tracegen_profile_stage("tracegen_device");
     let (main_traces, public_values, lookup_counts) = device_main_tracegen(
         main_host_phase_tracegen.device_airs,
         main_host_phase_tracegen.host_traces,
@@ -2009,6 +2148,7 @@ pub async fn full_tracegen_permit<A: CudaTracegenAir<Felt>>(
 
     log_chip_stats(machine, &chip_set, &main_traces);
 
+    tracegen_profile_stage("tracegen_jagged");
     let mut jagged_mle =
         copy_preprocessed_into(preprocessed, max_trace_size, MAX_COLS_PER_TRACE, backend);
 
@@ -2561,5 +2701,41 @@ mod tests {
             assert_eq!(cnt, final_cnt_host);
         })
         .await;
+    }
+}
+
+/// E-W1b-10 (I6): the pinned trace buffer bounds check.
+#[cfg(all(test, target_os = "macos"))]
+mod pinned_buffer_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn host_traces_that_fit_are_accepted_and_recorded() {
+        check_host_traces_fit("main", 0, 0);
+        check_host_traces_fit("main", 100, 100);
+        // Recorded as 100 % (other tests in the process may record too, never more than 100 %).
+        assert_eq!(pinned_trace_buffer_high_water().host_traces, (100, 100));
+        note_pinned_trace_buffer_use(7, 8);
+        let (used, len) = pinned_trace_buffer_high_water().staged;
+        assert!(len > 0 && used * 8 >= 7 * len, "{used} of {len}");
+    }
+
+    #[test]
+    #[should_panic(expected = "pinned trace buffer holds 100 felts (E-W1b-10)")]
+    fn host_traces_past_the_buffer_are_refused() {
+        check_host_traces_fit("main", 101, 100);
+    }
+
+    #[test]
+    fn padded_traces_that_fit_the_device_buffer_are_accepted() {
+        check_device_dense_fits("main", 0, 0);
+        check_device_dense_fits("main", 1 << 21, 1 << 21);
+    }
+
+    #[test]
+    #[should_panic(expected = "the main traces padded to the stacking height need 4194304 felts \
+                               but the device dense trace buffer holds 2097152 felts (E-W2-8)")]
+    fn padded_traces_past_the_device_buffer_are_refused() {
+        check_device_dense_fits("main", 1 << 22, 1 << 21);
     }
 }

@@ -35,7 +35,8 @@ extern "C" {
     /// where unknown, which is everywhere but HIP on Windows.
     pub fn sp1_video_memory_budget() -> u64;
 
-    /// SYCL only (`sycl_allocation_overruns_budget`).
+    /// SYCL only (`sycl_allocation_overruns_budget`). Metal arm (docs/metal-port/PLAN.md H3,
+    /// REBASE-02d758e20): not declared on Metal, whose runtime does not export it.
     #[cfg(sycl_backend)]
     fn sp1_sycl_allocation_overruns_budget(size: usize) -> u32;
 
@@ -281,6 +282,9 @@ impl From<(usize, usize, usize)> for Dim3 {
 /// Whether an allocation of `size` bytes would overrun the device's video memory budget (with the
 /// SYCL allocator's fit margin) even once the allocator freed its cached blocks: only on SYCL,
 /// where over-budget memory spills to shared system memory instead of failing; false elsewhere.
+///
+/// Metal arm (docs/metal-port/PLAN.md H3, REBASE-02d758e20): false; the Metal allocator refuses an
+/// allocation over its working-set budget instead of spilling it (`metal/alloc.rs`).
 pub fn sycl_allocation_overruns_budget(size: usize) -> bool {
     #[cfg(sycl_backend)]
     {

@@ -43,6 +43,8 @@ sp1-recursion-circuit = { workspace = true }
 sp1-gpu-prover = { workspace = true }
 sp1-recursion-compiler = { workspace = true }
 slop-stacked = { workspace = true }
+# X4 (docs/metal-port/PLAN.md): p3's RowMajorMatrix/Dimensions for the FieldMerkleTreeMmcs test (workspace crate).
+slop-matrix = { workspace = true }
 
 [lints]
 workspace = true

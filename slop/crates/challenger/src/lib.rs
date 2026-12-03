@@ -1,8 +1,10 @@
 #![allow(clippy::disallowed_types)]
+mod deterministic_grind;
 mod synchronize;
 
 use std::fmt::Debug;
 
+pub use deterministic_grind::*;
 pub use p3_challenger::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use slop_algebra::{ExtensionField, Field, PrimeField32};

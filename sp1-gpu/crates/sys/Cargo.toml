@@ -12,6 +12,38 @@ categories.workspace = true
 slop-koala-bear = { workspace = true }
 sp1-primitives = { workspace = true }
 
+# The Metal backend's runtime (docs/metal-port/PLAN.md section 3.0; owner-approved). It is a
+# dependency only for macOS targets, so CUDA/HIP/SYCL and Windows builds are unchanged.
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.29"
+
+# F1: the field conformance test (`tests/metal_fields.rs`) checks the Metal KoalaBear headers against
+# Plonky3's field traits. slop-algebra is a workspace crate (it re-exports p3-field).
+[dev-dependencies]
+slop-algebra = { workspace = true }
+
+# F2's field conformance test (tests/metal_fields_f2.rs) checks the MSL septic and BN254 Fr
+# headers against these Rust references. Workspace path crates only; macOS-only like `metal`.
+# (F2 also uses slop-algebra, which F1's [dev-dependencies] entry above already provides.)
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sp1-hypercube = { workspace = true }
+slop-bn254 = { workspace = true }
+# X3's NTT test (tests/metal_ntt.rs) checks batch_coset_dft against p3's Radix2DitParallel
+# (re-exported by slop-dft, its matrices by slop-matrix). Workspace path crates only.
+slop-dft = { workspace = true }
+slop-matrix = { workspace = true }
+# X1's Poseidon2 KoalaBear-16 test (tests/metal_poseidon2_kb.rs) checks the MSL permutation and
+# Merkle kernels against Plonky3's permutation, sponge and compressor (p3-symmetric's traits).
+slop-symmetric = { workspace = true }
+# I2c's device-round test (tests/metal_logup_gkr_round.rs) checks the GKR rounds' device challenges
+# against Plonky3's DuplexChallenger, the prover's. Workspace path crate.
+slop-challenger = { workspace = true }
+# B0's BN254 test (tests/metal_bn254.rs) checks the MSL BN254 headers against SP1's own Rust BN254
+# code (Fq/Fr/G1 from sp1-gpu-plonk, Fq2/G2 from sp1-gpu-groth16). Workspace path crates; their
+# `cuda` features (the only edge back to this crate) stay off, so there is no cycle.
+sp1-gpu-plonk = { path = "../plonk" }
+sp1-gpu-groth16 = { path = "../groth16" }
+
 [build-dependencies]
 sp1-core-executor = { workspace = true }
 sp1-core-machine = { workspace = true }

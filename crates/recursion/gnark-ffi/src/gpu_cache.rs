@@ -349,10 +349,14 @@ fn sweep_abandoned(root: &Path, prefix: &str) {
 }
 
 /// This host's part of per-proof directory names: the first 8 hex digits of its boot id (Linux),
-/// the same in every container on it, whose locks this host sees. `None` elsewhere.
+/// the same in every container on it, whose locks this host sees; on macOS of its boot session
+/// UUID (docs/metal-port/PLAN.md V2, S10). `None` elsewhere.
 fn host_tag() -> Option<&'static str> {
     static TAG: OnceLock<Option<String>> = OnceLock::new();
     TAG.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let id = crate::macos_host::boot_session_id()?;
+        #[cfg(not(target_os = "macos"))]
         let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         let tag: String = id.chars().filter(char::is_ascii_hexdigit).take(8).collect();
         (tag.len() == 8).then_some(tag)
@@ -456,6 +460,20 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".staging."))
             .collect()
+    }
+
+    /// macOS (docs/metal-port/PLAN.md V2, S10): no `/dev/shm`, so the default root is the temp
+    /// dir, and the host tag is 8 hex digits of the boot session UUID, the same on every call.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_root_and_host_tag() {
+        assert_eq!(default_root_from(None), std::env::temp_dir());
+        let tag = host_tag().expect("kern.bootsessionuuid");
+        assert_eq!(tag.len(), 8);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()), "{tag}");
+        let uuid = crate::macos_host::boot_session_id().unwrap();
+        let digits: String = uuid.chars().filter(char::is_ascii_hexdigit).take(8).collect();
+        assert_eq!(tag, digits);
     }
 
     /// `SP1_SHM_DIR` stands in for `/dev/shm`: as the default root, and for every proof's own

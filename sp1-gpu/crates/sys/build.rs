@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::{env, fs};
 
+mod build_metal;
+
 /// Which GPU backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GpuBackend {
@@ -304,6 +306,13 @@ fn resolve_cuda_toolkit_path() -> String {
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(hip_backend)");
     println!("cargo::rustc-check-cfg=cfg(sycl_backend)");
+    println!("cargo::rustc-check-cfg=cfg(metal_backend)");
+    // The Apple Metal backend (docs/metal-port/PLAN.md, item H0) only exists for macOS targets and
+    // takes none of the paths below: no cbindgen, CMake or nvcc.
+    if metal_backend_selected() {
+        build_metal_backend();
+        return;
+    }
     // Directives for tracking changes in folders
     println!("cargo:rerun-if-changed=include/");
     println!("cargo:rerun-if-changed=lib/");
@@ -1008,4 +1017,148 @@ fn sycl_def_file(icpx: &std::path::Path, objs: &[PathBuf]) -> String {
         def.push_str(&format!("    {sym}\n"));
     }
     def
+}
+
+/// Whether this is the Apple Metal build. It is when `SP1_GPU_BACKEND=metal` (or `apple`) is set,
+/// or when no backend is chosen and the target is aarch64 macOS. A backend is chosen by
+/// `SP1_GPU_BACKEND` naming another backend, or by `SP1_HIP_ENABLED`/`SP1_CUDA_ENABLED` set to 1.
+/// Any other target or choice takes the existing CUDA/HIP/SYCL/none paths unchanged. Metal on a
+/// non-macOS target is an error.
+fn metal_backend_selected() -> bool {
+    println!("cargo:rerun-if-env-changed=SP1_GPU_BACKEND");
+    println!("cargo:rerun-if-env-changed=SP1_HIP_ENABLED");
+    println!("cargo:rerun-if-env-changed=SP1_CUDA_ENABLED");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let choice = env::var("SP1_GPU_BACKEND").map(|v| v.to_lowercase()).unwrap_or_default();
+    match choice.as_str() {
+        "metal" | "apple" => {
+            assert!(
+                target_os == "macos",
+                "SP1_GPU_BACKEND={choice}: the Metal backend builds only for macOS targets (this \
+                 target is {target_os}/{target_arch})"
+            );
+            true
+        }
+        // The values `select_gpu_backend` knows: another backend, or none.
+        "hip" | "rocm" | "amd" | "sycl" | "intel" | "oneapi" | "cuda" | "nvidia" | "none"
+        | "off" => false,
+        _ => {
+            let forced =
+                |var: &str| env::var(var).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            target_os == "macos"
+                && target_arch == "aarch64"
+                && !forced("SP1_HIP_ENABLED")
+                && !forced("SP1_CUDA_ENABLED")
+        }
+    }
+}
+
+/// Builds the Metal kernel library (`build_metal.rs`) and links Metal and Foundation, without the
+/// CUDA/HIP system libraries (`stdc++`, `dl`, `gomp`).
+///
+/// The settings come from these variables:
+/// - `ZKMINER_MACOS_MIN`: the minimum macOS, 26.0 by default. `MACOSX_DEPLOYMENT_TARGET` is never
+///   used, because the explicit flag overrides it.
+/// - `METAL_TC`: a Metal.xctoolchain directory.
+/// - `SP1_METAL_CACHE_DIR`: the library cache, `~/Library/Caches/sp1-gpu/metal` by default; `off`
+///   disables it.
+/// - `SP1_METAL_DEBUG_SOURCES=1`: record sources and line tables in the library.
+/// - `NUM_JOBS` (set by cargo): how many `metal` compiles run at once.
+fn build_metal_backend() {
+    println!("cargo:rustc-cfg=metal_backend");
+    for var in [
+        "ZKMINER_MACOS_MIN",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "METAL_TC",
+        "SP1_METAL_CACHE_DIR",
+        "SP1_METAL_DEBUG_SOURCES",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let metal_dir = crate_dir.join("metal");
+    println!("cargo:rerun-if-changed={}", metal_dir.display());
+
+    if let Ok(target) = env::var("MACOSX_DEPLOYMENT_TARGET") {
+        println!(
+            "cargo:warning=MACOSX_DEPLOYMENT_TARGET={target} is ignored by the Metal kernels, which \
+             target ZKMINER_MACOS_MIN (default 26.0); unset it (the zk-miner kit refuses it)"
+        );
+    }
+    let macos_min = build_metal::MacosMin::parse(env::var("ZKMINER_MACOS_MIN").ok().as_deref())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let metal_tc = env::var_os("METAL_TC").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let toolchain =
+        build_metal::MetalToolchain::find(metal_tc.as_deref()).unwrap_or_else(|e| panic!("{e}"));
+    let cache_dir = match env::var("SP1_METAL_CACHE_DIR") {
+        Ok(v) if v.eq_ignore_ascii_case("off") || v == "0" => None,
+        Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches/sp1-gpu/metal"))
+        }
+    };
+    let build = build_metal::MetalBuild {
+        crate_dir: crate_dir.clone(),
+        kernels_dir: metal_dir.join("kernels"),
+        include_dirs: vec![metal_dir.join("include")],
+        out_dir,
+        cache_dir,
+        macos_min: macos_min.clone(),
+        debug_sources: env::var("SP1_METAL_DEBUG_SOURCES").is_ok_and(|v| v == "1"),
+        // cargo's `-j` (it does not change the result, so it is not a rerun trigger).
+        jobs: env::var("NUM_JOBS").ok().and_then(|v| v.parse().ok()),
+    };
+    let built = build.build(&toolchain).unwrap_or_else(|e| panic!("{e}"));
+    // Inputs outside metal/ (a header reached by a relative include) are tracked one by one.
+    let metal_dir = metal_dir.canonicalize().unwrap_or(metal_dir);
+    for input in built.inputs.iter().filter(|p| !p.starts_with(&metal_dir)) {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
+    println!(
+        "sp1-gpu-sys: Metal kernels {:?} (key {}): {} ({})",
+        built.origin,
+        built.key,
+        built.metallib.display(),
+        built.buildinfo.display()
+    );
+    println!("cargo:rustc-env=SP1_METAL_MACOS_MIN={}", macos_min.label());
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    check_go();
+}
+
+/// Warns when Go 1.24 or newer is missing. sp1-gpu-sys does not need Go, but `sp1-gpu-server`
+/// enables gnark-ffi's `native-gnark`, whose build script runs `go build` and fails on a missing Go
+/// with a bare "NotFound" (PLAN errata E-W0-5).
+fn check_go() {
+    let version = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    // `go version go1.26.11 darwin/arm64`
+    let parsed = version.as_deref().and_then(|v| {
+        let v = v.split_whitespace().nth(2)?.strip_prefix("go")?;
+        let mut parts = v.split('.');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts
+            .next()?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()?;
+        Some((major, minor))
+    });
+    match parsed {
+        Some(v) if v >= (1, 24) => {}
+        _ => println!(
+            "cargo:warning=Go 1.24 or newer is not on PATH ({}): sp1-gpu-server's gnark-ffi \
+             build needs it (on the zk-miner Macs `source ~/zkminer/env.sh` adds it)",
+            version.as_deref().map(str::trim).unwrap_or("no `go`")
+        ),
+    }
 }

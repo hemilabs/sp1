@@ -45,6 +45,9 @@ pub fn device_main_tracegen_enabled(name: &str) -> bool {
                     .filter(|s| DEVICE_MAIN_TRACEGEN_CHIPS.contains(&s.as_str()))
                     .collect(),
                 Err(_) if sp1_gpu_cudart::sys::BACKEND == "hip" => all(),
+                // Metal arm (docs/metal-port/PLAN.md H3, PAR3): `none`, as on CUDA. The Global
+                // and recursion chips have their own Metal gate (G0, `SP1_METAL_GPU_TRACEGEN`).
+                Err(_) if sp1_gpu_cudart::sys::BACKEND == "metal" => Vec::new(),
                 Err(_) => Vec::new(),
             }
         })

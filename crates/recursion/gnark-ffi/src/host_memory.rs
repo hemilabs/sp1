@@ -8,12 +8,44 @@ use std::path::Path;
 /// workers), host RAM says nothing about what this process may use. Page cache the kernel can drop
 /// counts as available, as it does in `MemAvailable`: a prover reads ~7.5 GB of circuit files each
 /// Groth16 proof, which its cgroup is charged for.
+///
+/// On macOS, where there is no `/proc` and no cgroup, it is what [`set_unified_memory_query`]
+/// registered (the Metal prover registers one; docs/metal-port/PLAN.md E-W0-10), and without one
+/// the host's free (speculative included) and inactive memory from the Mach VM statistics
+/// (docs/metal-port/PLAN.md V2, S10): the figure for processes without a Metal prover, such as
+/// the Groth16 CPU helper and CPU-only provers. Before V2 it was unknown there; sp1-prover's
+/// `release_recycled_event_buffers_if_short` (below 64 GiB) and `default_record_turns` now read
+/// the Mach figure on such a Mac (PARITY.md, V2 rows).
 pub fn available() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(query) = UNIFIED_MEMORY_QUERY.get() {
+            return query();
+        }
+        if let Some(available) = crate::macos_host::available() {
+            return Some(available);
+        }
+    }
     available_from(
         std::fs::read_to_string("/proc/meminfo").ok().as_deref(),
         std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
         Path::new("/sys/fs/cgroup"),
     )
+}
+
+/// [`set_unified_memory_query`]'s query.
+#[cfg(target_os = "macos")]
+static UNIFIED_MEMORY_QUERY: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// macOS only: makes [`available`] (and so the final wrap's choices: giving back the recycled event
+/// buffers, the CPU helper's heap limit, the GPU wrap's host-memory check, prestarting) ask `query`
+/// for the rest of the process. A Mac's GPU shares the host's memory, so the Metal prover answers
+/// from its working-set budget (docs/metal-port/PLAN.md E-W0-10). The first registration wins.
+/// Nothing registers one on other hosts, nor on a Mac without the Metal prover, where [`available`]
+/// reads the Mach VM statistics instead (V2, S10).
+#[cfg(target_os = "macos")]
+pub fn set_unified_memory_query(query: fn() -> Option<u64>) {
+    let _ = UNIFIED_MEMORY_QUERY.set(query);
 }
 
 /// [`available`], or on Windows, where that is unknown, the physical memory the system reports
@@ -184,5 +216,17 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(available().is_some());
         }
+    }
+
+    /// macOS (docs/metal-port/PLAN.md V2, S10): without a registered query, the Mach figure,
+    /// which is known and below the host's RAM; macOS has no cgroup to cap it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn available_memory_on_macos_comes_from_mach_without_a_query() {
+        assert!(UNIFIED_MEMORY_QUERY.get().is_none(), "no test here registers one");
+        let total = crate::macos_host::memsize().unwrap();
+        let available = available().expect("the Mach VM statistics");
+        assert!(available > 0 && available < total, "{available} of {total}");
+        assert_eq!(available_from(None, None, Path::new("/sys/fs/cgroup")), None);
     }
 }

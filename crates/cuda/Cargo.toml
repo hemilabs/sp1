@@ -33,5 +33,10 @@ thiserror = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-tls", "json"] }
 bytes = { workspace = true }
 
+# Metal (sp1-gpu docs/metal-port/PLAN.md V2): `tests/metal_groth16.rs` checks the on-chain-format
+# Groth16 seal with the CPU verifier. A workspace crate the prover already links; macOS only.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sp1-verifier = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

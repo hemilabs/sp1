@@ -65,9 +65,20 @@ fn main() {
             } else {
                 "-tags=debug"
             };
+            // The GPU Groth16 prover's fixed-randomness test mode (go/sp1/groth16_blinding_fixed.go,
+            // sp1-gpu docs/metal-port/PLAN.md W5 B4): macOS test builds only.
+            let tags = if cfg!(feature = "groth16-fixed-blinding") {
+                assert!(
+                    env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos"),
+                    "the groth16-fixed-blinding feature is for macOS test builds only"
+                );
+                format!("{tags},sp1_groth16_fixed_blinding")
+            } else {
+                tags.to_string()
+            };
 
             let mut go_build = Command::new("go");
-            go_build.current_dir("go").env("CGO_ENABLED", "1").envs(go_envs).args(["build", tags]);
+            go_build.current_dir("go").env("CGO_ENABLED", "1").envs(go_envs).args(["build", tags.as_str()]);
             if windows {
                 // The import library MSVC links against, written by the DLL's linker. Quoted for
                 // Go's flag parsing, which splits -extldflags on spaces.

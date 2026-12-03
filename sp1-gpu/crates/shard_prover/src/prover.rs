@@ -1,4 +1,4 @@
-use crate::prep_cache::{prep_cache_keeps_codeword, PrepCache, PrepEntry};
+use crate::prep_cache::{prep_cache_commit_only, prep_cache_keeps_codeword, PrepCache, PrepEntry};
 use crate::{MainTraceData, ShardData};
 use slop_algebra::AbstractField;
 use slop_alloc::{Buffer, HasBackend};
@@ -151,6 +151,12 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>> CudaShar
             Arc::new(upload_machine_bytecode(&chip_set, ChunkBudget::recommended(), &backend))
         };
         let prep_cache = PrepCache::new(backend.clone());
+        // Metal arm (docs/metal-port/PLAN.md H3, V5): the idle buffers are registered so the server
+        // can free them before gnark proves; other backends register nothing.
+        #[cfg(target_os = "macos")]
+        if sp1_gpu_cudart::sys::BACKEND == "metal" {
+            crate::idle_trace_buffers::register(Arc::downgrade(&trace_buffers));
+        }
         Self {
             inner: Arc::new(CudaShardProverInner {
                 trace_buffers,
@@ -232,7 +238,14 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
     CudaShardProverInner<GC, PC>
 {
     pub async fn get_buffer(&self) -> Worker<PinnedBuffer<GC::F>> {
-        self.trace_buffers.clone().pop().await.expect("buffer pool exhausted")
+        let mut buffer = self.trace_buffers.clone().pop().await.expect("buffer pool exhausted");
+        // Metal arm (docs/metal-port/PLAN.md H3, V1′, X4): the shrink and wrap provers' pools
+        // start with empty buffers (`sp1_gpu_prover::trace_buffers`), allocated here when first
+        // taken and then kept in the pool. CUDA, HIP and SYCL pools are always full-size.
+        if sp1_gpu_cudart::sys::BACKEND == "metal" && buffer.capacity() < self.max_trace_size {
+            *buffer = PinnedBuffer::with_capacity(self.max_trace_size);
+        }
+        buffer
     }
 
     fn machine(&self) -> &Machine<GC::F, PC::Air> {
@@ -337,11 +350,21 @@ where
         let record = Arc::new(record);
 
         // Generate trace. If the program's preprocessed traces and commitment are cached, the
-        // traces are copied on the device instead of being generated and committed again.
-        let (public_values, trace_data, chip_set, permit) = full_tracegen_permit(
+        // traces are copied on the device instead of being generated and committed again. A
+        // commitment-only entry (O11) has no traces: they are generated as for an uncached shard,
+        // and only the commitment is reused (below).
+        #[cfg(target_os = "macos")]
+        let o1_shard =
+            crate::metal_phases::mark_shard("setup_and_prove", std::any::type_name::<PC::Air>());
+        #[cfg(target_os = "macos")]
+        {
+            let _task = o1_shard.enter();
+            crate::metal_phases::begin("tracegen");
+        }
+        let tracegen = full_tracegen_permit(
             self.machine(),
             program,
-            cached.as_ref().map(|entry| &entry.traces),
+            cached.as_ref().and_then(|entry| entry.traces.as_ref()),
             record,
             &buffer,
             self.inner.max_trace_size,
@@ -350,10 +373,20 @@ where
             &self.inner.backend,
             prover_permits,
             true,
-        )
-        .instrument(tracing::debug_span!("generate all traces", cached = cached.is_some()))
-        .await;
+        );
+        // O1 (E-W2-4): the tracegen runs inside the shard's own profile stage.
+        #[cfg(target_os = "macos")]
+        let tracegen = o1_shard.in_task(tracegen);
+        let (public_values, trace_data, chip_set, permit) = tracegen
+            .instrument(tracing::debug_span!("generate all traces", cached = cached.is_some()))
+            .await;
 
+        // Metal: the setup (the preprocessed commit) is its own phase, apart from tracegen (V5).
+        #[cfg(target_os = "macos")]
+        {
+            let _task = o1_shard.enter();
+            crate::metal_phases::begin("setup");
+        }
         let (pk, vk) = if let Some(entry) = &cached {
             (
                 CudaShardProverData::from_shared(entry.shared.clone(), vec![trace_data]),
@@ -361,10 +394,15 @@ where
             )
         } else {
             let inner = self.inner.clone();
+            #[cfg(target_os = "macos")]
+            let task = o1_shard.task();
             tokio::task::spawn_blocking({
                 let span = tracing::debug_span!("setup_from_preprocessed_data_and_traces");
                 move || {
                     under_permit(|| {
+                        // O1 (E-W2-4): on the permit thread that runs the work.
+                        #[cfg(target_os = "macos")]
+                        let _task = task.enter();
                         let _guard = span.enter();
                         inner.setup_from_preprocessed_data_and_traces(
                             pc_start,
@@ -425,10 +463,15 @@ where
         let shard_data = ShardData { main_trace_data };
 
         let inner = self.inner.clone();
+        #[cfg(target_os = "macos")]
+        let task = o1_shard.task();
         let (shard_proof, permit) = tokio::task::spawn_blocking({
             let span = tracing::debug_span!("prove_shard_with_data");
             move || {
                 under_permit(|| {
+                    // O1 (E-W2-4): on the permit thread that runs the work.
+                    #[cfg(target_os = "macos")]
+                    let _task = task.enter();
                     let _guard = span.enter();
                     inner.prove_shard_with_data(shard_data, challenger)
                 })
@@ -436,6 +479,8 @@ where
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        o1_shard.end();
 
         // tracing::debug_span!("prove shard with data")
         //     .in_scope(|| self.prove_shard_with_data(shard_data, challenger));
@@ -456,7 +501,15 @@ where
 
         let buffer = self.inner.get_buffer().await;
 
-        let (public_values, chip_set, permit, trace_buffer) = main_tracegen_permit(
+        #[cfg(target_os = "macos")]
+        let o1_shard =
+            crate::metal_phases::mark_shard("prove_with_pk", std::any::type_name::<PC::Air>());
+        #[cfg(target_os = "macos")]
+        {
+            let _task = o1_shard.enter();
+            crate::metal_phases::begin("tracegen");
+        }
+        let tracegen = main_tracegen_permit(
             &self.inner.machine,
             record,
             &pk.preprocessed_data,
@@ -467,9 +520,12 @@ where
             prover_permits,
             true,
             self.inner.trace_prefetcher.as_ref(),
-        )
-        .instrument(tracing::debug_span!("generate main traces"))
-        .await;
+        );
+        // O1 (E-W2-4): the tracegen runs inside the shard's own profile stage.
+        #[cfg(target_os = "macos")]
+        let tracegen = o1_shard.in_task(tracegen);
+        let (public_values, chip_set, permit, trace_buffer) =
+            tracegen.instrument(tracing::debug_span!("generate main traces")).await;
 
         let shard_data = ShardData {
             main_trace_data: MainTraceData {
@@ -485,10 +541,15 @@ where
         pk.vk.observe_into(&mut challenger);
 
         let inner = self.inner.clone();
+        #[cfg(target_os = "macos")]
+        let task = o1_shard.task();
         let (shard_proof, permit) = tokio::task::spawn_blocking({
             let span = tracing::debug_span!("prove_shard_with_data");
             move || {
                 under_permit(|| {
+                    // O1 (E-W2-4): on the permit thread that runs the work.
+                    #[cfg(target_os = "macos")]
+                    let _task = task.enter();
                     let _guard = span.enter();
                     inner.prove_shard_with_data(shard_data, challenger)
                 })
@@ -496,6 +557,8 @@ where
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        o1_shard.end();
 
         drop(buffer);
 
@@ -537,7 +600,9 @@ where
             (data.shared.clone(), data.trace_buffer_pool.clone())
         };
         let traces = pool.pop().await.expect("trace buffer of a set-up shard");
-        let traces_bytes = preprocessed_copy_bytes(&traces) as u64;
+        // A commitment-only entry (O11) copies no traces.
+        let commit_only = prep_cache_commit_only();
+        let traces_bytes = if commit_only { 0 } else { preprocessed_copy_bytes(&traces) as u64 };
         // A shard of the same program that missed the cache at the same time may have cached it
         // already: then nothing is copied (the device copies would only be dropped again).
         if traces.dense().preprocessed_offset == 0
@@ -548,12 +613,16 @@ where
         }
         // Ordered on the prover's stream after the setup; the shard's proof leaves the
         // preprocessed part of its traces as they were set up.
-        let traces = copy_preprocessed_traces(&traces, &self.inner.backend);
+        let traces = (!commit_only).then(|| copy_preprocessed_traces(&traces, &self.inner.backend));
         // The codeword is most of the data (the traces at the FRI blowup, ~2.7x the cached traces
         // of a normalize program) and cheap to encode again when basefold opens it, unlike its
         // Merkle tree; `SP1_GPU_PREP_CACHE_CODEWORD=1` keeps it.
-        let shared =
-            if prep_cache_keeps_codeword() { shared } else { Arc::new(shared.without_codeword()) };
+        // A commitment-only entry never keeps the codeword (its point is to hold next to nothing).
+        let shared = if prep_cache_keeps_codeword() && !commit_only {
+            shared
+        } else {
+            Arc::new(shared.without_codeword())
+        };
         let entry =
             PrepEntry::new(program, initial_global_cumulative_sum, vk.clone(), shared, traces);
         tracing::debug!(bytes = entry.bytes(), "caching preprocessed data");
@@ -695,6 +764,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
 
         let log_stacking_height = self.basefold_prover.log_height as usize;
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("jagged_sumcheck");
         sp1_gpu_cudart::vram_reset_peak();
         let (sumcheck_proof, component_poly_evals, column_evals) =
             tracing::debug_span!("jagged sumcheck").in_scope(|| {
@@ -710,6 +781,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         );
         let final_eval_point = sumcheck_proof.point_and_eval.0.clone();
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("jagged_eval");
         sp1_gpu_cudart::vram_reset_peak();
         // Use sync GPU jagged evaluation proof
         let jagged_eval_proof = tracing::debug_span!("jagged evaluation proof").in_scope(|| {
@@ -759,6 +832,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             challenger.observe_ext_element(evaluation);
         }
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("basefold");
         sp1_gpu_cudart::vram_reset_peak();
         let pcs_proof = tracing::debug_span!("prove trusted evaluations basefold")
             .in_scope(|| {
@@ -864,6 +939,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // reports just that phase's high-water mark. Used to attribute the
         // single-shard prove peak (~26 GiB on 5090 at 100K) to specific
         // phases and prioritise VRAM-reduction work.
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("commit");
         sp1_gpu_cudart::vram_reset_peak();
         // Commit to the traces.
         let (main_commit, main_data) =
@@ -889,6 +966,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             }
         }
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("logup_gkr");
         sp1_gpu_cudart::vram_reset_peak();
         let logup_gkr_proof = tracing::debug_span!("logup gkr proof").in_scope(|| {
             prove_logup_gkr::<GC, _>(
@@ -919,6 +998,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // The bytecode is compiled + uploaded once per machine at prover
         // construction (see `machine_bytecode`); `zerocheck` just selects
         // this shard's chips from it.
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("zerocheck");
         sp1_gpu_cudart::vram_reset_peak();
         let (shard_open_values, zerocheck_partial_sumcheck_proof) =
             tracing::debug_span!("zerocheck").in_scope(|| {
@@ -943,6 +1024,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             "phase peak"
         );
 
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::begin("evaluation_claims");
         // Get the evaluation point for the trace polynomials.
         let evaluation_point = zerocheck_partial_sumcheck_proof.point_and_eval.0.clone();
         let mut preprocessed_host: Vec<GC::EF> = Vec::new();
@@ -1033,6 +1116,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         // A proving key kept between proofs gives back the room its main traces took.
         drop(main_data);
         shared.release_main_traces(&mut trace_buffer);
+        #[cfg(target_os = "macos")]
+        crate::metal_phases::finish();
 
         (proof, permit)
     }

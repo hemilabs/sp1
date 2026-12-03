@@ -138,6 +138,10 @@ pub fn prove_gkr_circuit<'a, C: FieldChallenger<Felt> + DeviceGrindingChallenger
     challenger: &mut C,
     recompute_first_layer: bool,
 ) -> (Point<Ext>, Vec<LogupGkrRoundProof<Ext>>) {
+    // The Metal backend's SP1_METAL_PROFILE stage of the sumcheck rounds (docs/metal-port I2b,
+    // E-W1b-4/6): every round reads its sums back once (host rounds).
+    #[cfg(target_os = "macos")]
+    sp1_gpu_cudart::sys::metal_profile_stage("logup_gkr_sumcheck");
     let mut round_proofs = Vec::new();
     // Follow the GKR protocol layer by layer.
     let mut numerator_eval = numerator_value;

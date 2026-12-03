@@ -1111,6 +1111,7 @@ impl PlonkProver {
             // proves leave this unset.
             false
         } else if sp1_gpu_sys::is_hip_backend() {
+            // Metal arm (docs/metal-port/PLAN.md H3): not compiled on macOS (`cuda` feature, lib.rs).
             // HIP forced to CPU-fusion path (see comment above).
             false
         } else {
@@ -1764,6 +1765,7 @@ impl PlonkProver {
                 let keep_lroz_device = std::env::var("SP1_PLONK_KEEP_LROZ_DEVICE")
                     .ok()
                     .map(|v| v != "0")
+                    // Metal arm (docs/metal-port/PLAN.md H3): not compiled on macOS (`cuda` feature, lib.rs).
                     .unwrap_or_else(sp1_gpu_sys::is_hip_backend);
 
                 let _t_cfft_lro = std::time::Instant::now();

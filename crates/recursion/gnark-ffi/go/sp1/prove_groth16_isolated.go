@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -37,18 +39,12 @@ func ProveGroth16WithR1cs(dataDir string, r1csPath string, witnessPath string) (
 	}
 	fmt.Printf("Reading R1CS (%s) took %s\n", r1csPath, time.Since(start))
 
-	start = time.Now()
-	pk := groth16.NewProvingKey(ecc.BN254)
-	pkFile, err := os.Open(dataDir + "/" + groth16PkPath)
-	if err != nil {
-		panic(fmt.Sprintf("failed to open proving key: %v", err))
+	// The proving key, read here as before, except where the Metal GPU helper reads it after the
+	// solve (provesWithKeyReadLate, prove_groth16_isolated_gpu.go; false off darwin).
+	pk := &provingKeyFile{path: dataDir + "/" + groth16PkPath}
+	if !provesWithKeyReadLate() {
+		pk.get()
 	}
-	if err := pk.ReadDump(bufio.NewReaderSize(pkFile, 1024*1024)); err != nil {
-		pkFile.Close()
-		panic(fmt.Sprintf("failed to read proving key: %v", err))
-	}
-	pkFile.Close()
-	fmt.Printf("Reading proving key took %s\n", time.Since(start))
 
 	data, err := os.ReadFile(witnessPath)
 	if err != nil {
@@ -67,13 +63,60 @@ func ProveGroth16WithR1cs(dataDir string, r1csPath string, witnessPath string) (
 	fmt.Printf("Generating witness took %s\n", time.Since(start))
 
 	start = time.Now()
-	proof, err := groth16.Prove(r1cs, pk, witness)
-	if err != nil {
-		panic(err)
+	// On macOS, the GPU prover where this helper registered GPU hooks; nil everywhere else. It may
+	// take the R1CS (r1cs is then nil) and drop it after the solve.
+	proof := proveWithR1csOnGpu(dataDir, &r1cs, r1csPath, pk, witness)
+	if proof == nil {
+		if r1cs == nil {
+			// The GPU prover dropped it after its solve, then failed or did not verify.
+			tR1cs := time.Now()
+			if r1cs, err = readR1cs(r1csPath); err != nil {
+				panic(err)
+			}
+			fmt.Printf("Reading R1CS (%s) again for gnark's CPU prover took %s\n", r1csPath, time.Since(tR1cs))
+		}
+		proof, err = groth16.Prove(r1cs, pk.get(), witness)
+		if err != nil {
+			panic(err)
+		}
 	}
 	fmt.Printf("Generating proof took %s\n", time.Since(start))
 
 	return NewSP1Groth16Proof(&proof, witnessInput), nil
+}
+
+// provingKeyFile is the proving key in path, read (ReadDump) on its first use and kept.
+type provingKeyFile struct {
+	path string
+	// reader, where set, is what ReadDump reads the file through in place of reading it in order
+	// (the Metal GPU helper's parallel reader, prove_groth16_isolated_gpu.go; W6 G16).
+	reader func(*os.File) io.Reader
+	once   sync.Once
+	pk     groth16.ProvingKey
+}
+
+// get is the proving key, read now if it was not; it panics if the key cannot be read.
+func (f *provingKeyFile) get() groth16.ProvingKey {
+	f.once.Do(func() {
+		start := time.Now()
+		pk := groth16.NewProvingKey(ecc.BN254)
+		pkFile, err := os.Open(f.path)
+		if err != nil {
+			panic(fmt.Sprintf("failed to open proving key: %v", err))
+		}
+		var r io.Reader = pkFile
+		if f.reader != nil {
+			r = f.reader(pkFile)
+		}
+		if err := pk.ReadDump(bufio.NewReaderSize(r, 1024*1024)); err != nil {
+			pkFile.Close()
+			panic(fmt.Sprintf("failed to read proving key: %v", err))
+		}
+		pkFile.Close()
+		fmt.Printf("Reading proving key took %s\n", time.Since(start))
+		f.pk = pk
+	})
+	return f.pk
 }
 
 // readR1cs reads the constraint system at path, returning a panic in gnark's reader as an error

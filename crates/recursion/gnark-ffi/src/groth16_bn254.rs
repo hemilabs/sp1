@@ -152,6 +152,89 @@ fn cpu_helper_heap_limit(available: Option<u64>) -> Option<u64> {
     Some(available.saturating_sub(CPU_HELPER_NON_HEAP_BYTES).max(CPU_HELPER_MIN_HEAP_LIMIT))
 }
 
+/// The Go heap limit of the Metal GPU helper (sp1-gpu docs/metal-port/PLAN.md W5 B5) that has
+/// `available` bytes to use: [`CPU_HELPER_MIN_HEAP_LIMIT`] (12 GiB), or none where at least
+/// [`METAL_GPU_HELPER_UNCAPPED_AVAILABLE`] is available. Its Metal buffers (up to ~4.6 GB
+/// GPU-resident) come on top of the heap: with gnark-ffi's CPU rule (14 GiB at the 2^28 tier on a
+/// 36 GB Mac) the helper's lifetime peak `phys_footprint` was 17.35-17.41 GiB, with 12 GiB
+/// 15.25-15.85 GiB (fix round 2, [`METAL_GPU_HELPER_NON_HEAP_BYTES`]), at +1.6 s per proof
+/// (gnark's solve; notes/B5.md). `GOMEMLIMIT` set by the
+/// user still wins.
+#[cfg(all(feature = "native", target_os = "macos"))]
+fn metal_gpu_helper_heap_limit(available: Option<u64>) -> Option<u64> {
+    let roomy = available.is_some_and(|available| available >= METAL_GPU_HELPER_UNCAPPED_AVAILABLE);
+    (!roomy).then_some(CPU_HELPER_MIN_HEAP_LIMIT)
+}
+
+/// The available memory from which the Metal GPU helper's Go heap is not limited: its uncapped
+/// lifetime peak (17.41 GiB measured) plus margin, so the 64 GB+ Macs, not the 24 GB or 36 GB
+/// tiers (whose measured availability at the wrap is 4-16 GiB).
+#[cfg(all(feature = "native", target_os = "macos"))]
+const METAL_GPU_HELPER_UNCAPPED_AVAILABLE: u64 = 24 << 30;
+
+/// What the Metal GPU helper uses beyond its Go heap limit: its Metal buffers (peak GPU-resident
+/// 4.29 GiB) and runtime. At a 12 GiB heap its lifetime peak `phys_footprint` was 15.25-15.85 GiB
+/// in 53 proofs with the freed Go heap returned before the MSMs (the default), and up to 16.56 GiB
+/// without (`SP1_METAL_GROTH16_FREE_OS_MEMORY=0`); notes/B5.md, fix round 2.
+#[cfg(all(feature = "native", target_os = "macos"))]
+const METAL_GPU_HELPER_NON_HEAP_BYTES: u64 = 9 << 29;
+
+/// Sets the Metal GPU helper's Go heap limit ([`metal_gpu_helper_heap_limit`]) on its command,
+/// given `available` bytes, and logs it.
+#[cfg(all(feature = "native", target_os = "macos"))]
+fn limit_metal_gpu_helper_heap(cmd: &mut std::process::Command, available: Option<u64>) {
+    let limit = metal_gpu_helper_heap_limit(available);
+    let available = available.unwrap_or(0);
+    let Some(limit) = limit else {
+        tracing::info!(
+            "{} GiB of memory is available: the Groth16 GPU (Metal) helper's Go heap is not \
+             limited",
+            available >> 30
+        );
+        return;
+    };
+    let needs = limit + METAL_GPU_HELPER_NON_HEAP_BYTES;
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    if available < needs {
+        tracing::warn!(
+            "only {} GiB of memory is reported available, and the Groth16 GPU (Metal) helper needs \
+             ~{:.1} GiB (a {} GiB Go heap and its Metal buffers)",
+            available >> 30,
+            gib(needs),
+            limit >> 30
+        );
+    }
+    tracing::info!(
+        "{} GiB of memory is available: limiting the Groth16 GPU (Metal) helper's Go heap to {} \
+         GiB (its Metal buffers come on top, ~{:.1} GiB in all)",
+        available >> 30,
+        limit >> 30,
+        gib(needs)
+    );
+    cmd.env("GOMEMLIMIT", format!("{}MiB", limit >> 20));
+}
+
+#[cfg(all(test, feature = "native", target_os = "macos"))]
+mod metal_gpu_helper_heap_tests {
+    use super::*;
+
+    #[test]
+    fn the_metal_gpu_helper_heap_is_12_gib_unless_memory_is_plentiful() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(metal_gpu_helper_heap_limit(None), Some(12 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(GIB)), Some(12 * GIB));
+        // The CPU rule would give 14 GiB here (the 2^28 tier of a 36 GB Mac).
+        assert_eq!(cpu_helper_heap_limit(Some(16 * GIB)), Some(14 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(16 * GIB)), Some(12 * GIB));
+        // The CPU rule leaves the heap alone from 18 GiB; the Metal helper's buffers need more.
+        assert_eq!(cpu_helper_heap_limit(Some(20 * GIB)), None);
+        assert_eq!(metal_gpu_helper_heap_limit(Some(20 * GIB)), Some(12 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(24 * GIB - 1)), Some(12 * GIB));
+        assert_eq!(metal_gpu_helper_heap_limit(Some(24 * GIB)), None);
+        assert_eq!(metal_gpu_helper_heap_limit(Some(64 * GIB)), None);
+    }
+}
+
 /// [`crate::host_memory::available`], which tests can replace.
 #[cfg(feature = "native")]
 fn memory_available() -> Option<u64> {
@@ -324,6 +407,18 @@ fn in_process_prep_circuit_dir(build_dir: &Path) -> Option<std::path::PathBuf> {
             tracing::warn!("{e:#}; falling back to gnark.Solve");
             None
         }
+    }
+}
+
+impl Groth16Bn254Prover {
+    /// The GPU R1CS solver's circuit data for `build_dir` in the shared cache
+    /// (`r1cs_solve_plan prep-circuit-prod`'s output) if it is complete already; never builds it.
+    /// For the Metal GPU helper (`cpu_helper`), which must not build it (~16 GB at its peak).
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    pub(crate) fn built_prep_circuit_dir(build_dir: &Path) -> Option<std::path::PathBuf> {
+        let vkey_hash_hex = hex::encode(Self::get_vkey_hash(build_dir));
+        let dir = prep_circuit_cache_dir(&vkey_hash_hex)?;
+        crate::gpu_cache::is_complete(&dir, PREP_CIRCUIT_SENTINEL).then_some(dir)
     }
 }
 
@@ -634,6 +729,11 @@ impl Groth16Bn254Prover {
         // host memory (and the card) beside it.
         crate::prestart::discard_before_new_helper();
         let _slot = crate::groth16_queue::acquire("Groth16 (CPU)");
+        // On a Mac the Metal prover's cached GPU memory is host memory that gnark's peak would
+        // otherwise sit beside, in the helper or here (docs/metal-port/PLAN.md V6). Under the slot,
+        // so that it is measured below (`GOMEMLIMIT`) with no other final wrap at its peak.
+        #[cfg(target_os = "macos")]
+        crate::device_caches::release_before_groth16_if_asked();
 
         let in_process = cfg!(feature = "groth16-cuda")
             || crate::ffi::groth16_gpu_hooks_registered()
@@ -690,9 +790,42 @@ impl Groth16Bn254Prover {
         let scratch =
             crate::gpu_cache::proof_tempdir(Some(&std::env::temp_dir()), "sp1_groth16_cpu_")?;
         let out_path = scratch.path().join("proof.json");
-        let what = format!("Groth16 CPU helper {}", helper.program.display());
+        // Metal: whether the helper arms the GPU prover its binary registered (`cpu_helper`), and
+        // with which working-set budget (sp1-gpu docs/metal-port/PLAN.md W5 B5).
+        #[cfg(target_os = "macos")]
+        let metal_gpu = match crate::metal_helper::helper_prover() {
+            crate::metal_helper::HelperProver::Cpu => None,
+            crate::metal_helper::HelperProver::CpuBecause(why) => {
+                tracing::info!(
+                    "Groth16: the helper proves with gnark's CPU prover this time ({why}), not the \
+                     Metal GPU prover"
+                );
+                None
+            }
+            crate::metal_helper::HelperProver::Gpu(budget) => Some(budget),
+        };
+        #[cfg(target_os = "macos")]
+        let kind = if metal_gpu.is_some() { "GPU (Metal)" } else { "CPU" };
+        #[cfg(not(target_os = "macos"))]
+        let kind = "CPU";
+        let what = format!("Groth16 {kind} helper {}", helper.program.display());
         for attempt in 1..=2 {
             let mut cmd = helper.command();
+            #[cfg(target_os = "macos")]
+            match metal_gpu {
+                Some(budget) => {
+                    cmd.env(crate::metal_helper::HELPER_GPU_ENV, "1");
+                    // What this server leaves of its budget when the helper starts (read once
+                    // per proof: what the server allocates while its helper proves is not
+                    // taken from the helper's).
+                    if let Some(budget) = budget {
+                        cmd.env("SP1_METAL_MAX_WORKING_SET_BYTES", budget.to_string());
+                    }
+                }
+                None => {
+                    cmd.env_remove(crate::metal_helper::HELPER_GPU_ENV);
+                }
+            }
             cmd.arg("--build-dir")
                 .arg(build_dir)
                 .arg("--witness-json")
@@ -701,22 +834,34 @@ impl Groth16Bn254Prover {
                 .arg(&out_path);
             if std::env::var_os("GOMEMLIMIT").is_none() {
                 let available = memory_available();
-                if let Some(limit) = cpu_helper_heap_limit(available) {
-                    let available = available.unwrap_or(0);
-                    if available < limit + CPU_HELPER_NON_HEAP_BYTES {
-                        tracing::warn!(
-                            "only {} GiB of memory is available, and the Groth16 CPU helper needs \
-                             ~13 GiB however its heap is limited; it will likely be OOM-killed",
-                            available >> 30
+                #[cfg(target_os = "macos")]
+                let metal = metal_gpu.is_some();
+                #[cfg(target_os = "macos")]
+                if metal {
+                    limit_metal_gpu_helper_heap(&mut cmd, available);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let metal = false;
+                if !metal {
+                    if let Some(limit) = cpu_helper_heap_limit(available) {
+                        let available = available.unwrap_or(0);
+                        if available < limit + CPU_HELPER_NON_HEAP_BYTES {
+                            tracing::warn!(
+                                "only {} GiB of memory is available, and the Groth16 CPU \
+                                     helper needs ~13 GiB however its heap is limited; it will \
+                                     likely be OOM-killed",
+                                available >> 30
+                            );
+                        }
+                        tracing::info!(
+                            "{} GiB of memory is available and the Groth16 CPU helper peaks \
+                                 at ~16 GiB: limiting its Go heap to {} GiB, which makes it up to \
+                                 ~20% slower",
+                            available >> 30,
+                            limit >> 30
                         );
+                        cmd.env("GOMEMLIMIT", format!("{}MiB", limit >> 20));
                     }
-                    tracing::info!(
-                        "{} GiB of memory is available and the Groth16 CPU helper peaks at ~16 \
-                         GiB: limiting its Go heap to {} GiB, which makes it up to ~20% slower",
-                        available >> 30,
-                        limit >> 30
-                    );
-                    cmd.env("GOMEMLIMIT", format!("{}MiB", limit >> 20));
                 }
             }
             tracing::info!("Proving Groth16 with the {what}");
@@ -1629,5 +1774,104 @@ done
 impl Default for Groth16Bn254Prover {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The Metal prover's release before gnark (docs/metal-port/PLAN.md V6), against a fake CPU
+/// helper that proves only if the release ran before it started.
+#[cfg(all(test, feature = "native", target_os = "macos"))]
+mod macos_release_tests {
+    use super::*;
+    use crate::device_caches::{set_release_before_groth16, RELEASE_BEFORE_GROTH16_ENV};
+
+    /// Where the registered releaser leaves its mark, while a test runs.
+    static MARK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+    fn releaser() {
+        if let Some(mark) = MARK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            std::fs::write(mark, b"released").unwrap();
+        }
+    }
+
+    /// Proves with a fake helper that fails (exit 70) unless the mark exists when it starts.
+    /// Returns the result and how many times a helper ran.
+    fn prove_with_fake_helper(
+        release: bool,
+        env: Option<&str>,
+    ) -> (Result<Groth16Bn254Proof>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let build_dir = root.join("v6.1.0");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("groth16_vk.bin"), b"pretend vk").unwrap();
+        let witness = root.join("witness.json");
+        std::fs::write(&witness, b"{}").unwrap();
+        let mark = root.join("mark");
+        let runs = root.join("runs");
+        let helper = root.join("helper");
+        let script = format!(
+            r#"#!/bin/sh
+echo run >> '{runs}'
+while [ $# -gt 0 ]; do
+  case "$1" in --out) out=$2 ;; esac
+  shift
+done
+[ -f '{mark}' ] || {{ echo "started before the release" >&2; exit 70; }}
+printf '{{"public_inputs":["1","2","3","4","5"],"encoded_proof":"e","raw_proof":"r","groth16_vkey_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}' > "$out"
+"#,
+            runs = runs.display(),
+            mark = mark.display(),
+        );
+        // Written by a child process, as `isolated_tests` does ("text file busy" otherwise).
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&helper)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+
+        let _helper = crate::test_env::set_var("SP1_GROTH16_CPU_HELPER", helper.to_str().unwrap());
+        // A private queue, never the host's (/private/tmp on a Mac).
+        let _queue =
+            crate::test_env::set_var("SP1_GROTH16_QUEUE_DIR", root.join("queue").to_str().unwrap());
+        let _slots = crate::test_env::set_var("SP1_GROTH16_SLOTS", "1");
+        let _limit = crate::test_env::set_var("GOMEMLIMIT", "16GiB");
+        let _env = env.map(|value| crate::test_env::set_var(RELEASE_BEFORE_GROTH16_ENV, value));
+        std::env::remove_var("SP1_GROTH16_IN_PROCESS");
+        if env.is_none() {
+            std::env::remove_var(RELEASE_BEFORE_GROTH16_ENV);
+        }
+        *MARK.lock().unwrap() = Some(mark);
+        crate::device_caches::set_releaser(releaser);
+        set_release_before_groth16(release);
+        let proved = Groth16Bn254Prover::prove_isolated_json(&witness, &build_dir);
+        set_release_before_groth16(false);
+        *MARK.lock().unwrap() = None;
+        let runs = std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
+        (proved, runs)
+    }
+
+    #[test]
+    fn the_metal_pools_are_released_before_the_cpu_helper_starts() {
+        let _env = crate::test_env::lock();
+        let (proved, runs) = prove_with_fake_helper(true, None);
+        assert!(proved.is_ok(), "{:#}", proved.unwrap_err());
+        assert_eq!(runs, 1);
+        let (proved, _) = prove_with_fake_helper(true, Some("1"));
+        assert!(proved.is_ok(), "{:#}", proved.unwrap_err());
+    }
+
+    /// Positive controls: the fake helper does fail when nothing is released first.
+    #[test]
+    fn without_the_request_or_with_the_kill_switch_nothing_is_released() {
+        let _env = crate::test_env::lock();
+        for (release, env) in [(false, None), (true, Some("0")), (true, Some("false"))] {
+            let (proved, runs) = prove_with_fake_helper(release, env);
+            let e = format!("{:#}", proved.expect_err("the helper started before any release"));
+            assert!(e.contains("started before the release"), "{release} {env:?}: {e}");
+            assert_eq!(runs, 1, "{release} {env:?}: a final failure is not retried");
+        }
     }
 }

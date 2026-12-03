@@ -286,3 +286,18 @@ extern "C" {
     // Look ahead kernels - FIX_TILE=128
     pub fn round_kernel_1_128_4_8_false() -> KernelPtr;
 }
+
+// T3 (docs/metal-port/PLAN.md section 6): the zerocheck struct-layout probes of
+// `lib/zerocheck/layout_check.cu`. Declared on Metal only, where `metal::layout_probes` defines
+// them (as not ported until I3a/I3b); the only caller, `zerocheck/tests/ffi_layout.rs`, declares
+// them itself, so CUDA, HIP and SYCL builds are unchanged.
+#[cfg(metal_backend)]
+extern "C" {
+    pub fn zerocheck_layout_dag_instr() -> *const u32;
+    pub fn zerocheck_layout_leaf_ref() -> *const u32;
+    pub fn zerocheck_layout_chunk_static() -> *const u32;
+    pub fn zerocheck_layout_chip_layout() -> *const u32;
+    pub fn zerocheck_layout_block_dispatch() -> *const u32;
+    pub fn zerocheck_layout_column_term_entry() -> *const u32;
+    pub fn zerocheck_layout_virtual_geq_state() -> *const u32;
+}

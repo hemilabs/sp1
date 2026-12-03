@@ -453,6 +453,7 @@ impl Groth16Prover {
             // the persistent G2 path; CUDA-built crates skip it because of
             // sppark's gpu_t singleton conflict). Env var SP1_GPU_BACKEND
             // overrides for testing.
+            // Metal arm (docs/metal-port/PLAN.md H3): not compiled on macOS (`cuda` feature, lib.rs).
             let backend_is_hip = std::env::var("SP1_GPU_BACKEND")
                 .ok()
                 .map(|v| {
@@ -978,6 +979,7 @@ impl Groth16Prover {
         // thread::scope (for sppark multi-stream pipelines); "hip"/"rocm"/"amd"
         // forces sequential.
         #[cfg(feature = "cuda")]
+        // Metal arm (docs/metal-port/PLAN.md H3): not compiled on macOS (`cuda` feature, lib.rs).
         let use_sequential_g2 = std::env::var("SP1_GPU_BACKEND")
             .ok()
             .map(|v| {

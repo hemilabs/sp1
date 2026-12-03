@@ -8,8 +8,7 @@ use slop_algebra::TwoAdicField;
 use slop_alloc::CpuBackend;
 use slop_basefold::{BasefoldProof, BasefoldVerifier, RsCodeWord, BATCH_GRINDING_BITS};
 use slop_challenger::{
-    CanObserve, CanSampleBits, FieldChallenger, GrindingChallenger, IopCtx,
-    VariableLengthChallenger,
+    CanObserve, CanSampleBits, FieldChallenger, IopCtx, VariableLengthChallenger,
 };
 use slop_commit::{Message, Rounds};
 use slop_dft::p3::Radix2DitParallel;
@@ -122,7 +121,7 @@ impl<GC: IopCtx<F: TwoAdicField, EF: TwoAdicField>, P: ComputeTcsOpenings<GC, Cp
         let evaluation_claims = evaluation_claims.into_iter().flatten().collect::<Vec<_>>();
 
         // Grind for batch randomness.
-        let batch_grinding_witness = challenger.grind(BATCH_GRINDING_BITS);
+        let batch_grinding_witness = slop_challenger::grind_pow(challenger, BATCH_GRINDING_BITS);
 
         // Sample batching coefficients via partial Lagrange basis.
         let total_len = mles.iter().map(|mle| mle.num_polynomials()).sum::<usize>();
@@ -192,7 +191,7 @@ impl<GC: IopCtx<F: TwoAdicField, EF: TwoAdicField>, P: ComputeTcsOpenings<GC, Cp
 
         let fri_config = self.encoder.config();
         let pow_bits = fri_config.proof_of_work_bits;
-        let pow_witness = challenger.grind(pow_bits);
+        let pow_witness = slop_challenger::grind_pow(challenger, pow_bits);
         // FRI Query Phase.
         let query_indices: Vec<usize> = (0..fri_config.num_queries)
             .map(|_| challenger.sample_bits(log_len as usize + fri_config.log_blowup()))
