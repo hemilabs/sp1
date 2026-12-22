@@ -179,7 +179,13 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
             ctx.set_public_value_digest_word(arg1, digest_word);
             Ok(None)
         }
-        SyscallCode::VERIFY_SP1_PROOF | SyscallCode::COMMIT_DEFERRED_PROOFS => Ok(None),
+        // zk-miner: the deferred-proofs digest is kept (all zero unless the guest verified another
+        // SP1 proof); a word that does not fit 32 bits is kept as non-zero.
+        SyscallCode::COMMIT_DEFERRED_PROOFS => {
+            ctx.set_deferred_proofs_digest_word(arg1, u32::try_from(arg2).unwrap_or(u32::MAX));
+            Ok(None)
+        }
+        SyscallCode::VERIFY_SP1_PROOF => Ok(None),
     }
     .map(|opt: Option<u64>| opt.unwrap_or(code as u64))
 }

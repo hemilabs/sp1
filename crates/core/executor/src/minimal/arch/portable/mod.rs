@@ -5,7 +5,7 @@
 use sp1_jit::{
     debug::{self, DebugState},
     trace_capacity, Interrupt, MemValue, PageProtValue, RiscRegister, SyscallContext,
-    TraceChunkRaw, PUBLIC_VALUE_DIGEST_WORDS,
+    TraceChunkRaw, DEFERRED_PROOFS_DIGEST_WORDS, PUBLIC_VALUE_DIGEST_WORDS,
 };
 use sp1_primitives::consts::{
     LOG_PAGE_SIZE, PROT_EXEC, PROT_FAILURE_EXEC, PROT_FAILURE_READ, PROT_FAILURE_WRITE, PROT_READ,
@@ -74,8 +74,20 @@ pub struct MinimalExecutor<M: ExecutionMode> {
     max_chunk_cycles: Option<u64>,
     /// `global_clk` at the start of the current trace chunk; the cycle-cut compares against it.
     chunk_start_global_clk: u64,
+    /// zk-miner: the instruction cap ([`Self::set_max_cycles`]): execution stops with
+    /// [`ExecutionError::ExceededCycleLimit`] once `instructions_run` reaches it, checked every
+    /// instruction (the report accumulator's check runs only when a trace chunk closes, which a
+    /// guest that barely touches memory can put off indefinitely).
+    max_cycles: Option<u64>,
+    /// zk-miner: every instruction executed, those in unconstrained blocks included (`global_clk`
+    /// does not count those, and an endless unconstrained loop must still hit the cap).
+    instructions_run: u64,
     public_values_stream: Vec<u8>,
     public_value_digest: [u32; PUBLIC_VALUE_DIGEST_WORDS],
+    /// zk-miner: the deferred-proofs digest the guest committed (`COMMIT_DEFERRED_PROOFS`, at halt):
+    /// all zero unless it verified another SP1 proof (`verify_sp1_proof`), whose proofs the prover
+    /// must then supply.
+    deferred_proofs_digest: [u32; DEFERRED_PROOFS_DIGEST_WORDS],
     hints: Vec<(u64, Vec<u8>)>,
     maybe_unconstrained: Option<UnconstrainedCtx>,
     debug_sender: Option<mpsc::SyncSender<Option<debug::State>>>,
@@ -321,6 +333,15 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
         self.exit_code = exit_code;
     }
 
+    fn set_deferred_proofs_digest_word(&mut self, word_idx: u64, digest_word: u32) {
+        // An index past the digest is the guest's own (a raw ecall): ignored, never a panic.
+        if let Some(word) =
+            usize::try_from(word_idx).ok().and_then(|i| self.deferred_proofs_digest.get_mut(i))
+        {
+            *word = digest_word;
+        }
+    }
+
     fn set_public_value_digest_word(&mut self, word_idx: u64, digest_word: u32) {
         let idx = word_idx as usize;
         debug_assert!(
@@ -489,8 +510,11 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
             max_trace_size,
             max_chunk_cycles: None,
             chunk_start_global_clk: 0,
+            max_cycles: None,
+            instructions_run: 0,
             public_values_stream: Vec::new(),
             public_value_digest: [0; PUBLIC_VALUE_DIGEST_WORDS],
+            deferred_proofs_digest: [0; DEFERRED_PROOFS_DIGEST_WORDS],
             hints: Vec::new(),
             maybe_unconstrained: None,
             debug_sender: None,
@@ -644,6 +668,30 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         self.public_value_digest
     }
 
+    /// zk-miner: the deferred-proofs digest words the guest committed via `COMMIT_DEFERRED_PROOFS`
+    /// (all zero when it verified no SP1 proof).
+    #[must_use]
+    pub fn deferred_proofs_digest(&self) -> [u32; DEFERRED_PROOFS_DIGEST_WORDS] {
+        self.deferred_proofs_digest
+    }
+
+    /// zk-miner: stop execution with [`ExecutionError::ExceededCycleLimit`] once this many
+    /// instructions (unconstrained ones included) have run. `None` (the default): no cap.
+    pub fn set_max_cycles(&mut self, max_cycles: Option<u64>) {
+        self.max_cycles = max_cycles;
+    }
+
+    /// Every instruction executed so far, those in unconstrained blocks included.
+    #[must_use]
+    pub fn instructions_run(&self) -> u64 {
+        self.instructions_run
+    }
+
+    #[inline]
+    fn cycle_limit_reached(&self) -> Option<u64> {
+        self.max_cycles.filter(|&m| self.instructions_run >= m)
+    }
+
     /// Get the hints of the executor
     #[must_use]
     pub fn hints(&self) -> &Vec<(u64, Vec<u8>)> {
@@ -731,6 +779,7 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         self.registers[0] = 0;
         self.pc = self.next_pc;
         self.clk = self.next_clk;
+        self.instructions_run = self.instructions_run.wrapping_add(1);
         if self.maybe_unconstrained.is_none() {
             self.global_clk = self.global_clk.wrapping_add(1);
         }
@@ -1057,6 +1106,13 @@ macro_rules! impl_execute_chunk {
                 if self.memory.has_last_error() {
                     return Err(self.memory.last_error());
                 }
+                // zk-miner: the instruction cap, checked each instruction (O(1)).
+                if let Some(cap) = self.cycle_limit_reached() {
+                    return Err(ExecutionError::ExceededCycleLimit(cap));
+                }
+            }
+            if let Some(cap) = self.cycle_limit_reached().filter(|_| !self.is_done()) {
+                return Err(ExecutionError::ExceededCycleLimit(cap));
             }
 
             #[cfg(feature = "profiling")]
@@ -1113,8 +1169,9 @@ impl MinimalExecutor<crate::SupervisorMode> {
         self.post_instruction_update();
         // zk-miner: close the chunk on is_done / trace-size / cycle-cut (parity with native). On any
         // chunk boundary, re-anchor the per-chunk cycle counter so the next chunk measures from here.
-        let stop =
-            self.is_done() || self.check_trace_buffer_exceeded() || self.check_chunk_cycles_exceeded();
+        let stop = self.is_done()
+            || self.check_trace_buffer_exceeded()
+            || self.check_chunk_cycles_exceeded();
         if stop {
             self.chunk_start_global_clk = self.global_clk;
         }
@@ -1245,8 +1302,9 @@ impl MinimalExecutor<crate::UserMode> {
         self.post_instruction_update();
         // zk-miner: close the chunk on is_done / trace-size / cycle-cut (parity with native). On any
         // chunk boundary, re-anchor the per-chunk cycle counter so the next chunk measures from here.
-        let stop =
-            self.is_done() || self.check_trace_buffer_exceeded() || self.check_chunk_cycles_exceeded();
+        let stop = self.is_done()
+            || self.check_trace_buffer_exceeded()
+            || self.check_chunk_cycles_exceeded();
         if stop {
             self.chunk_start_global_clk = self.global_clk;
         }

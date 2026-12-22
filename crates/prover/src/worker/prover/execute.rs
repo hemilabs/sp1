@@ -168,6 +168,7 @@ pub async fn execute_with_options_and_machine(
         PublicValues {
             public_values: SP1PublicValues,
             public_value_digest: [u32; PV_DIGEST_NUM_WORDS],
+            deferred_proofs_digest: Option<[u32; 8]>,
             #[cfg(feature = "profiling")]
             cycle_tracker: hashbrown::HashMap<String, u64>,
             #[cfg(feature = "profiling")]
@@ -211,6 +212,10 @@ pub async fn execute_with_options_and_machine(
         trace_chunk_slots,
     );
     minimal_executor.set_output_consumers(output_consumers);
+    // zk-miner: the cap is also enforced inside the executor, each instruction: the accumulator's
+    // check below runs only when a gas chunk closes, which a guest that barely touches memory can
+    // put off for ever.
+    minimal_executor.set_max_cycles(max_cycles);
 
     // Feed stdin buffers to the executor
     for buf in buffer {
@@ -287,6 +292,7 @@ pub async fn execute_with_options_and_machine(
         let invocation_tracker = minimal_executor.take_invocation_tracker();
 
         let public_value_digest = minimal_executor.public_value_digest();
+        let deferred_proofs_digest = minimal_executor.deferred_proofs_digest();
         let public_value_stream = minimal_executor.into_public_values_stream();
         let public_values = SP1PublicValues::from(&public_value_stream);
 
@@ -294,6 +300,7 @@ pub async fn execute_with_options_and_machine(
         Ok::<_, anyhow::Error>(ExecutorOutput::PublicValues {
             public_values,
             public_value_digest,
+            deferred_proofs_digest,
             #[cfg(feature = "profiling")]
             cycle_tracker,
             #[cfg(feature = "profiling")]
@@ -305,6 +312,7 @@ pub async fn execute_with_options_and_machine(
     let mut final_report = ExecutionReport::default();
     let mut public_values = SP1PublicValues::default();
     let mut minimal_executor_digest: Option<[u32; PV_DIGEST_NUM_WORDS]> = None;
+    let mut deferred_digest: Option<[u32; 8]> = None;
     #[cfg(feature = "profiling")]
     let mut cycle_tracker_data: Option<(
         hashbrown::HashMap<String, u64>,
@@ -317,6 +325,7 @@ pub async fn execute_with_options_and_machine(
                 ExecutorOutput::PublicValues {
                     public_values: pv,
                     public_value_digest: pvd,
+                    deferred_proofs_digest: dpd,
                     #[cfg(feature = "profiling")]
                     cycle_tracker,
                     #[cfg(feature = "profiling")]
@@ -324,6 +333,7 @@ pub async fn execute_with_options_and_machine(
                 } => {
                     public_values = pv;
                     minimal_executor_digest = Some(pvd);
+                    deferred_digest = dpd;
                     #[cfg(feature = "profiling")]
                     {
                         cycle_tracker_data = Some((cycle_tracker, invocation_tracker));
@@ -350,6 +360,8 @@ pub async fn execute_with_options_and_machine(
         final_report.cycle_tracker = cycle_tracker;
         final_report.invocation_tracker = invocation_tracker;
     }
+
+    final_report.deferred_proofs_digest = deferred_digest;
 
     // Extract the public value digest. Prefer the value tracked by the gas-estimating VM (set when
     // `calculate_gas` is enabled), and fall back to the digest captured by the minimal executor
