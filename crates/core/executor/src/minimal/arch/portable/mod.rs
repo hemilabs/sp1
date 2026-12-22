@@ -83,6 +83,10 @@ pub struct MinimalExecutor<M: ExecutionMode> {
     /// does not count those, and an endless unconstrained loop must still hit the cap).
     instructions_run: u64,
     public_values_stream: Vec<u8>,
+    /// zk-miner: host bytes the guest's `write`s to the public-values and hint streams were admitted
+    /// for (`admit_host_bytes`), counted with its pages against the memory limit. Hints read back are
+    /// not taken off: it only errs toward the limit.
+    stream_bytes: u64,
     public_value_digest: [u32; PUBLIC_VALUE_DIGEST_WORDS],
     /// zk-miner: the deferred-proofs digest the guest committed (`COMMIT_DEFERRED_PROOFS`, at halt):
     /// all zero unless it verified another SP1 proof (`verify_sp1_proof`), whose proofs the prover
@@ -277,6 +281,18 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
 
     fn public_values_stream(&mut self) -> &mut Vec<u8> {
         &mut self.public_values_stream
+    }
+
+    fn admit_host_bytes(&mut self, bytes: u64, keep: bool) -> bool {
+        let held = self.stream_bytes.saturating_add(bytes);
+        if !self.memory.host_bytes_fit(held) {
+            self.memory.trip_too_much_memory();
+            return false;
+        }
+        if keep {
+            self.stream_bytes = held;
+        }
+        true
     }
 
     fn enter_unconstrained(&mut self) -> io::Result<()> {
@@ -513,6 +529,7 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
             max_cycles: None,
             instructions_run: 0,
             public_values_stream: Vec::new(),
+            stream_bytes: 0,
             public_value_digest: [0; PUBLIC_VALUE_DIGEST_WORDS],
             deferred_proofs_digest: [0; DEFERRED_PROOFS_DIGEST_WORDS],
             hints: Vec::new(),
@@ -749,6 +766,12 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
     pub fn unsafe_memory(&self) -> UnsafeMemory {
         let ptr = (&raw const *self.memory).cast::<LimitedMemory<MemValue>>().cast_mut();
         UnsafeMemory { memory: NonNull::new(ptr).unwrap() }
+    }
+
+    /// zk-miner, tests: whether a memory error (`TooMuchMemory`) is recorded.
+    #[cfg(test)]
+    pub(crate) fn memory_error_for_test(&self) -> bool {
+        self.memory.has_last_error()
     }
 
     /// Reset the executor, to start from the beginning of the program.
@@ -1076,7 +1099,7 @@ macro_rules! impl_execute_chunk {
         pub fn try_execute_chunk(&mut self) -> Result<Option<TraceChunkRaw>, ExecutionError> {
             // zk-miner: in-band host-RSS limit — trip TooMuchMemory on the page bytes allocated by
             // the previous chunk's final instruction (see LimitedMemory::enforce_page_limit).
-            self.memory.enforce_page_limit();
+            self.memory.enforce_page_limit(self.stream_bytes);
             if self.memory.has_last_error() {
                 return Err(self.memory.last_error());
             }
@@ -1102,7 +1125,7 @@ macro_rules! impl_execute_chunk {
             while !self.execute_instruction() {
                 // zk-miner: in-band host-RSS limit, checked each instruction (O(1)); a ballooning
                 // guest declines as a clean TooMuchMemory with the worker alive, not via a crash.
-                self.memory.enforce_page_limit();
+                self.memory.enforce_page_limit(self.stream_bytes);
                 if self.memory.has_last_error() {
                     return Err(self.memory.last_error());
                 }

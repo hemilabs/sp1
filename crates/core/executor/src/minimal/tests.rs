@@ -421,3 +421,58 @@ mod zkminer_caps {
         assert_eq!(none.deferred_proofs_digest(), [0; 8]);
     }
 }
+
+/// zk-miner: a guest `write` to the public-values or hint stream builds host memory of whatever
+/// length it names, for a fixed cycle cost and from unmapped guest memory; it is admitted against
+/// the memory limit first, kept for the streams, and over it records `TooMuchMemory` and is skipped
+/// before anything is allocated. Without a limit nothing changes.
+#[cfg(not(sp1_use_native_executor))]
+#[test]
+fn guest_writes_count_against_the_memory_limit() {
+    use crate::{Instruction, Opcode};
+    use sp1_jit::{RiscRegister, SyscallContext};
+    use sp1_primitives::consts::fd::{FD_HINT, FD_PUBLIC_VALUES};
+
+    const LIMIT: u64 = 1 << 20;
+    let program = Arc::new(Program::new(
+        vec![Instruction::new(Opcode::ADD, 29, 0, 5, false, true)],
+        0x1000,
+        0x1000,
+    ));
+    let new = |limit| {
+        MinimalExecutor::<SupervisorMode>::new_with_limit(program.clone(), false, None, limit)
+    };
+    let mut executor = new(Some(LIMIT));
+    // A small write to each stream is admitted and kept.
+    for fd in [FD_PUBLIC_VALUES, FD_HINT] {
+        executor.rw(RiscRegister::X12, 64);
+        unsafe { super::write::write(&mut executor, u64::from(fd), 0x10_0000) };
+        assert!(!executor.memory_error_for_test(), "fd {fd}");
+    }
+    assert_eq!(executor.public_values_stream().len(), 64);
+    // 16 GiB named in one call: refused before anything is built.
+    executor.rw(RiscRegister::X12, 1 << 34);
+    unsafe { super::write::write(&mut executor, u64::from(FD_PUBLIC_VALUES), 0x10_0000) };
+    assert!(executor.memory_error_for_test());
+    assert_eq!(executor.public_values_stream().len(), 64);
+
+    // Many writes that each fit but together pass the limit are refused once the streams hold it.
+    let mut executor = new(Some(LIMIT));
+    let mut refused_at = None;
+    for i in 0..64 {
+        executor.rw(RiscRegister::X12, LIMIT / 16);
+        unsafe { super::write::write(&mut executor, u64::from(FD_HINT), 0x10_0000) };
+        if executor.memory_error_for_test() {
+            refused_at = Some(i);
+            break;
+        }
+    }
+    assert!(refused_at.is_some_and(|i| i <= 16), "{refused_at:?}");
+
+    // No limit: a write is never refused here.
+    let mut executor = new(None);
+    executor.rw(RiscRegister::X12, 1 << 20);
+    unsafe { super::write::write(&mut executor, u64::from(FD_PUBLIC_VALUES), 0x10_0000) };
+    assert!(!executor.memory_error_for_test());
+    assert_eq!(executor.public_values_stream().len(), 1 << 20);
+}
