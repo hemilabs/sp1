@@ -321,3 +321,103 @@ mod differential_tests {
         });
     }
 }
+
+/// zk-miner: the instruction cap and the deferred-proofs digest, on hand-assembled programs (no
+/// guest ELF, so these run where SP1's toolchain does not).
+#[cfg(sp1_use_portable_executor)]
+mod zkminer_caps {
+    use std::sync::Arc;
+
+    use crate::{
+        utils::add_halt, ExecutionError, Instruction, MinimalExecutor, Opcode, Program, Register,
+        SupervisorMode, SyscallCode,
+    };
+
+    /// `x29 += 1` then a jump back to it, for ever: no memory is touched, so no trace chunk ever
+    /// fills.
+    fn register_loop() -> Program {
+        let instructions = vec![
+            Instruction::new(Opcode::ADD, 29, 29, 1, false, true),
+            Instruction::new(Opcode::JAL, 0, (-4i64) as u64, 0, true, true),
+        ];
+        Program::new(instructions, 0, 0)
+    }
+
+    /// Commits `word` as deferred-proofs digest word 0, then halts.
+    fn commits_deferred_digest(word: u64) -> Program {
+        let mut instructions = vec![
+            Instruction::new(
+                Opcode::ADD,
+                Register::X5 as u8,
+                0,
+                SyscallCode::COMMIT_DEFERRED_PROOFS as u64,
+                false,
+                true,
+            ),
+            Instruction::new(Opcode::ADD, Register::X10 as u8, 0, 0, false, true),
+            Instruction::new(Opcode::ADD, Register::X11 as u8, 0, word, false, true),
+            Instruction::new(
+                Opcode::ECALL,
+                Register::X5 as u8,
+                Register::X10 as u64,
+                Register::X11 as u64,
+                false,
+                false,
+            ),
+        ];
+        add_halt(&mut instructions);
+        Program::new(instructions, 0, 0)
+    }
+
+    #[test]
+    fn a_register_loop_stops_at_the_cap_with_no_trace() {
+        let mut executor =
+            MinimalExecutor::<SupervisorMode>::new(Arc::new(register_loop()), false, None);
+        executor.set_max_cycles(Some(10_000));
+        match executor.try_execute_chunk() {
+            Err(ExecutionError::ExceededCycleLimit(cap)) => assert_eq!(cap, 10_000),
+            Err(e) => panic!("expected the cap, got {e:?}"),
+            Ok(chunk) => panic!("expected the cap, got a chunk: {}", chunk.is_some()),
+        }
+        assert_eq!(executor.instructions_run(), 10_000);
+    }
+
+    #[test]
+    fn a_register_loop_stops_at_the_cap_while_tracing() {
+        // A trace buffer far larger than the loop could fill: only the cap stops it.
+        let mut executor =
+            MinimalExecutor::<SupervisorMode>::new(Arc::new(register_loop()), false, Some(1 << 27));
+        executor.set_max_cycles(Some(50_000));
+        assert!(matches!(executor.try_execute_chunk(), Err(ExecutionError::ExceededCycleLimit(_))));
+    }
+
+    #[test]
+    fn a_program_under_the_cap_halts() {
+        let mut executor = MinimalExecutor::<SupervisorMode>::new(
+            Arc::new(commits_deferred_digest(0)),
+            false,
+            None,
+        );
+        executor.set_max_cycles(Some(1_000));
+        while executor.try_execute_chunk().unwrap().is_some() {}
+        assert!(executor.is_done());
+    }
+
+    #[test]
+    fn the_committed_deferred_proofs_digest_is_kept() {
+        let mut executor = MinimalExecutor::<SupervisorMode>::new(
+            Arc::new(commits_deferred_digest(5)),
+            false,
+            None,
+        );
+        while executor.try_execute_chunk().unwrap().is_some() {}
+        assert_eq!(executor.deferred_proofs_digest(), [5, 0, 0, 0, 0, 0, 0, 0]);
+        let mut none = MinimalExecutor::<SupervisorMode>::new(
+            Arc::new(commits_deferred_digest(0)),
+            false,
+            None,
+        );
+        while none.try_execute_chunk().unwrap().is_some() {}
+        assert_eq!(none.deferred_proofs_digest(), [0; 8]);
+    }
+}

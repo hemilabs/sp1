@@ -37,6 +37,11 @@ pub struct ExecutionReport {
     pub exit_code: u64,
     /// The unnormalized gas, if it was calculated. Should not be accessed directly. Use `gas()` instead.
     pub(crate) gas: Option<u64>,
+    /// zk-miner: the deferred-proofs digest the guest committed, as `COMMIT_DEFERRED_PROOFS` words
+    /// (all zero unless it verified another SP1 proof, whose proofs the prover must then supply).
+    /// `None` when the executor did not keep it (the native executor, or a report of one chunk).
+    #[serde(default)]
+    pub deferred_proofs_digest: Option<[u32; 8]>,
 }
 
 impl ExecutionReport {
@@ -114,6 +119,9 @@ impl AddAssign for ExecutionReport {
 
         // The exit code value must either be `0` or the final exit code, so taking an `OR` works.
         self.exit_code |= rhs.exit_code;
+        if rhs.deferred_proofs_digest.is_some() {
+            self.deferred_proofs_digest = rhs.deferred_proofs_digest;
+        }
     }
 }
 

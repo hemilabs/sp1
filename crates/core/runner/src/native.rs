@@ -103,6 +103,18 @@ impl MinimalExecutorRunner {
         self.input.max_chunk_cycles = cycles.filter(|&cycles| cycles > 0);
     }
 
+    /// zk-miner: the instruction cap is enforced in the portable executor only; the native one
+    /// keeps the report accumulator's per-chunk check. A no-op here.
+    pub fn set_max_cycles(&mut self, max_cycles: Option<u64>) {
+        let _ = max_cycles;
+    }
+
+    /// zk-miner: the native executor does not keep the deferred-proofs digest: `None` (unknown).
+    #[must_use]
+    pub fn deferred_proofs_digest(&self) -> Option<[u32; sp1_jit::DEFERRED_PROOFS_DIGEST_WORDS]> {
+        None
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;

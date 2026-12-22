@@ -102,6 +102,27 @@ impl MinimalExecutorEnum {
         }
     }
 
+    /// zk-miner: forward the instruction cap to the inner portable executor (see
+    /// `MinimalExecutor::set_max_cycles`). Portable-only.
+    #[cfg(sp1_use_portable_executor)]
+    pub fn set_max_cycles(&mut self, max_cycles: Option<u64>) {
+        match self {
+            Self::Supervisor(e) => e.set_max_cycles(max_cycles),
+            Self::User(e) => e.set_max_cycles(max_cycles),
+        }
+    }
+
+    /// zk-miner: the deferred-proofs digest the guest committed (see
+    /// `MinimalExecutor::deferred_proofs_digest`). Portable-only.
+    #[cfg(sp1_use_portable_executor)]
+    #[must_use]
+    pub fn deferred_proofs_digest(&self) -> [u32; sp1_jit::DEFERRED_PROOFS_DIGEST_WORDS] {
+        match self {
+            Self::Supervisor(e) => e.deferred_proofs_digest(),
+            Self::User(e) => e.deferred_proofs_digest(),
+        }
+    }
+
     /// Calls `execute_chunk` to respective `MinimalExecutor`.
     pub fn execute_chunk(&mut self) -> Option<TraceChunkRaw> {
         match self {

@@ -56,6 +56,19 @@ impl MinimalExecutorRunner {
         self.inner.set_max_chunk_cycles(cycles);
     }
 
+    /// zk-miner: stop with `ExceededCycleLimit` once this many instructions (unconstrained ones
+    /// included) have run, checked every instruction. `None`: no cap.
+    pub fn set_max_cycles(&mut self, max_cycles: Option<u64>) {
+        self.inner.set_max_cycles(max_cycles);
+    }
+
+    /// zk-miner: the deferred-proofs digest the guest committed, all zero unless it verified
+    /// another SP1 proof. `None` where the executor does not keep it (the native runner).
+    #[must_use]
+    pub fn deferred_proofs_digest(&self) -> Option<[u32; sp1_jit::DEFERRED_PROOFS_DIGEST_WORDS]> {
+        Some(self.inner.deferred_proofs_digest())
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;

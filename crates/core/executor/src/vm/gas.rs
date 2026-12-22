@@ -105,6 +105,7 @@ impl ReportGenerator {
             touched_memory_addresses: 0,
             gas: Some(gas),
             exit_code: self.exit_code,
+            deferred_proofs_digest: None,
         }
     }
 

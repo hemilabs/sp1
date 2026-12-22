@@ -15,6 +15,10 @@ type RawFd = i32;
 /// pulling `sp1-hypercube` into the JIT crate's dependency graph.
 pub const PUBLIC_VALUE_DIGEST_WORDS: usize = 8;
 
+/// zk-miner: number of u32 words in the deferred-proofs digest emitted by
+/// `COMMIT_DEFERRED_PROOFS` syscalls (one per field element of the digest).
+pub const DEFERRED_PROOFS_DIGEST_WORDS: usize = 8;
+
 pub trait SyscallContext {
     /// Read a value from a register.
     fn rr(&self, reg: RiscRegister) -> u64;
@@ -101,6 +105,13 @@ pub trait SyscallContext {
     ///
     /// `word_idx` must be `< PUBLIC_VALUE_DIGEST_WORDS`.
     fn set_public_value_digest_word(&mut self, word_idx: u64, digest_word: u32);
+    /// zk-miner: record one word of the deferred-proofs digest emitted by a
+    /// `COMMIT_DEFERRED_PROOFS` syscall. The default keeps nothing (the JIT context has no field
+    /// for it); the portable executor keeps it so a caller can tell a guest that verified another
+    /// SP1 proof.
+    fn set_deferred_proofs_digest_word(&mut self, word_idx: u64, digest_word: u32) {
+        let _ = (word_idx, digest_word);
+    }
     /// Returns if were in unconstrained mode.
     fn is_unconstrained(&self) -> bool;
     /// Get the global clock (total cycles executed).
