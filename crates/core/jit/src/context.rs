@@ -80,6 +80,17 @@ pub trait SyscallContext {
     fn input_buffer(&mut self) -> &mut VecDeque<Vec<u8>>;
     /// Get the public values stream.
     fn public_values_stream(&mut self) -> &mut Vec<u8>;
+    /// zk-miner: admit `bytes` of host memory that a guest `write` is about to build, against the
+    /// executor's memory limit; with `keep`, they stay held (the public-values and hint streams keep
+    /// them for the rest of the run). `false` when they do not fit: the context has recorded
+    /// `TooMuchMemory`, and the write is skipped. A `write` costs a fixed number of cycles whatever
+    /// its length, and reads unmapped guest memory as zeros without allocating it, so without this
+    /// one call could make the host allocate any size the guest names, unseen by the page limit.
+    /// The default admits everything (no limit).
+    fn admit_host_bytes(&mut self, bytes: u64, keep: bool) -> bool {
+        let _ = (bytes, keep);
+        true
+    }
     /// Enter the unconstrained context.
     fn enter_unconstrained(&mut self) -> io::Result<()>;
     /// Exit the unconstrained context.

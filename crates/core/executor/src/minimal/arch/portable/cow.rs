@@ -203,13 +203,28 @@ impl<T: Copy + Default> LimitedMemory<T> {
     /// surfaces it as an in-band decline with the worker ALIVE — the same clean `TooMuchMemory` the
     /// native executor's RSS monitor produced, instead of leaving the balloon for the worker's
     /// process-level self-guard to contain by aborting. Idempotent; honours the error short-circuit.
+    ///
+    /// `held`: host bytes the executor holds for the guest beside its pages (the public-values and
+    /// hint streams its `write`s filled; `admit_host_bytes`), which count against the same limit.
     #[inline]
-    pub fn enforce_page_limit(&self) {
-        if let Some(limit) = self.memory_limit_bytes {
-            if self.memory.allocated_bytes() > limit {
-                c(&self.last_error, Err(ExecutionError::TooMuchMemory()));
-            }
+    pub fn enforce_page_limit(&self, held: u64) {
+        if !self.host_bytes_fit(held) {
+            self.trip_too_much_memory();
         }
+    }
+
+    /// zk-miner: whether the allocated pages plus `held` more host bytes are within the memory
+    /// limit (always, without one).
+    #[inline]
+    pub fn host_bytes_fit(&self, held: u64) -> bool {
+        self.memory_limit_bytes
+            .is_none_or(|limit| self.memory.allocated_bytes().saturating_add(held) <= limit)
+    }
+
+    /// zk-miner: record `TooMuchMemory` (sticky, like every memory error here).
+    #[inline]
+    pub fn trip_too_much_memory(&self) {
+        c(&self.last_error, Err(ExecutionError::TooMuchMemory()));
     }
 
     /// Initialize the cow memory.

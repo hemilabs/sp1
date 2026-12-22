@@ -189,6 +189,13 @@ pub(crate) unsafe fn write(ctx: &mut impl SyscallContext, arg1: u64, arg2: u64) 
     let buf_ptr = arg2;
 
     let nbytes = ctx.rr(a2);
+    // zk-miner: the bytes below are host memory, `nbytes` of it, whatever the guest has mapped: admit
+    // them against the memory limit first (kept for the streams, which hold them for the run), or
+    // skip the write with `TooMuchMemory` recorded.
+    let keep = fd as u32 == FD_PUBLIC_VALUES || fd as u32 == FD_HINT;
+    if !ctx.admit_host_bytes(nbytes, keep) {
+        return None;
+    }
     // Round down to low word start.
     let start = buf_ptr & !7;
     // Get the intra-word offset of the start.
