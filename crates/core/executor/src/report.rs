@@ -127,9 +127,11 @@ impl AddAssign for ExecutionReport {
         if rhs.deferred_proofs_digest.is_some() {
             self.deferred_proofs_digest = rhs.deferred_proofs_digest;
         }
-        if rhs.unprovable_commit.is_some() {
-            self.unprovable_commit = rhs.unprovable_commit;
-        }
+        // Once a part noted one, the whole run has one.
+        self.unprovable_commit = match (self.unprovable_commit, rhs.unprovable_commit) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+        };
     }
 }
 
@@ -213,5 +215,23 @@ mod tests {
         let bin: ExecutionReport =
             bincode::deserialize(&bincode::serialize(&report).expect("ser")).expect("de");
         assert_eq!(report, bin);
+    }
+
+    /// zk-miner: a part that noted an unprovable commit marks the sum, whatever the order.
+    #[test]
+    fn an_unprovable_commit_survives_a_sum() {
+        let part = |note| ExecutionReport { unprovable_commit: note, ..Default::default() };
+        for (a, b, sum) in [
+            (None, None, None),
+            (Some(true), Some(false), Some(true)),
+            (Some(false), Some(true), Some(true)),
+            (None, Some(true), Some(true)),
+            (Some(true), None, Some(true)),
+            (Some(false), None, Some(false)),
+        ] {
+            let mut total = part(a);
+            total += part(b);
+            assert_eq!(total.unprovable_commit, sum, "{a:?} + {b:?}");
+        }
     }
 }
