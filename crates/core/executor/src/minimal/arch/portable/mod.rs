@@ -88,6 +88,14 @@ pub struct MinimalExecutor<M: ExecutionMode> {
     /// all zero unless it verified another SP1 proof (`verify_sp1_proof`), whose proofs the prover
     /// must then supply.
     deferred_proofs_digest: [u32; DEFERRED_PROOFS_DIGEST_WORDS],
+    /// zk-miner: the `COMMIT` and `COMMIT_DEFERRED_PROOFS` word indices written so far, one bit
+    /// each.
+    public_value_digest_written: u8,
+    deferred_proofs_digest_written: u8,
+    /// zk-miner: a commit no proof can carry: an index past the digest, or one written twice (the
+    /// AIR checks every commit row against the shard's final digest, and has one bit per index).
+    /// The guest's halt commits each index exactly once.
+    unprovable_commit: bool,
     hints: Vec<(u64, Vec<u8>)>,
     maybe_unconstrained: Option<UnconstrainedCtx>,
     debug_sender: Option<mpsc::SyncSender<Option<debug::State>>>,
@@ -334,21 +342,20 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     }
 
     fn set_deferred_proofs_digest_word(&mut self, word_idx: u64, digest_word: u32) {
-        // An index past the digest is the guest's own (a raw ecall): ignored, never a panic.
-        if let Some(word) =
-            usize::try_from(word_idx).ok().and_then(|i| self.deferred_proofs_digest.get_mut(i))
-        {
-            *word = digest_word;
+        // An index past the digest, or one already written, is the guest's own (a raw ecall): noted
+        // as unprovable, never a panic. The first write is kept.
+        match commit_slot(&mut self.deferred_proofs_digest_written, word_idx) {
+            Some(i) => self.deferred_proofs_digest[i] = digest_word,
+            None => self.unprovable_commit = true,
         }
     }
 
     fn set_public_value_digest_word(&mut self, word_idx: u64, digest_word: u32) {
-        let idx = word_idx as usize;
-        debug_assert!(
-            idx < PUBLIC_VALUE_DIGEST_WORDS,
-            "public value digest word index out of bounds: {idx}"
-        );
-        self.public_value_digest[idx] = digest_word;
+        // As above: a raw ecall past the digest panicked here (index out of bounds).
+        match commit_slot(&mut self.public_value_digest_written, word_idx) {
+            Some(i) => self.public_value_digest[i] = digest_word,
+            None => self.unprovable_commit = true,
+        }
     }
 
     fn is_unconstrained(&self) -> bool {
@@ -515,6 +522,9 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
             public_values_stream: Vec::new(),
             public_value_digest: [0; PUBLIC_VALUE_DIGEST_WORDS],
             deferred_proofs_digest: [0; DEFERRED_PROOFS_DIGEST_WORDS],
+            public_value_digest_written: 0,
+            deferred_proofs_digest_written: 0,
+            unprovable_commit: false,
             hints: Vec::new(),
             maybe_unconstrained: None,
             debug_sender: None,
@@ -673,6 +683,15 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
     #[must_use]
     pub fn deferred_proofs_digest(&self) -> [u32; DEFERRED_PROOFS_DIGEST_WORDS] {
         self.deferred_proofs_digest
+    }
+
+    /// zk-miner: whether the guest made a commit no proof can carry: a `COMMIT` or
+    /// `COMMIT_DEFERRED_PROOFS` past its digest's eight words, or to a word it had already
+    /// committed. Such a run executes to the end, but its proof fails (the AIR checks every commit
+    /// against the shard's final digest).
+    #[must_use]
+    pub fn unprovable_commit(&self) -> bool {
+        self.unprovable_commit
     }
 
     /// zk-miner: stop execution with [`ExecutionError::ExceededCycleLimit`] once this many
@@ -1477,4 +1496,16 @@ impl UnsafeMemory {
         let memory = self.memory.as_ref();
         memory.get_raw(addr).copied().unwrap_or_default()
     }
+}
+
+/// zk-miner: the digest word `word_idx` names, marking it written in `written`; `None` when it is
+/// past the digest's eight words or was written before.
+fn commit_slot(written: &mut u8, word_idx: u64) -> Option<usize> {
+    let i = usize::try_from(word_idx).ok().filter(|&i| i < 8)?;
+    let bit = 1u8 << i;
+    if *written & bit != 0 {
+        return None;
+    }
+    *written |= bit;
+    Some(i)
 }

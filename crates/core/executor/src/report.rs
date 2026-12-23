@@ -42,6 +42,11 @@ pub struct ExecutionReport {
     /// `None` when the executor did not keep it (the native executor, or a report of one chunk).
     #[serde(default)]
     pub deferred_proofs_digest: Option<[u32; 8]>,
+    /// zk-miner: whether the guest made a commit no proof can carry (a `COMMIT` or
+    /// `COMMIT_DEFERRED_PROOFS` past its digest, or to a word already committed): it executes, but
+    /// its proof fails. `None` when the executor did not track it, as for `deferred_proofs_digest`.
+    #[serde(default)]
+    pub unprovable_commit: Option<bool>,
 }
 
 impl ExecutionReport {
@@ -121,6 +126,9 @@ impl AddAssign for ExecutionReport {
         self.exit_code |= rhs.exit_code;
         if rhs.deferred_proofs_digest.is_some() {
             self.deferred_proofs_digest = rhs.deferred_proofs_digest;
+        }
+        if rhs.unprovable_commit.is_some() {
+            self.unprovable_commit = rhs.unprovable_commit;
         }
     }
 }

@@ -69,6 +69,14 @@ impl MinimalExecutorRunner {
         Some(self.inner.deferred_proofs_digest())
     }
 
+    /// zk-miner: whether the guest made a commit no proof can carry (a `COMMIT` or
+    /// `COMMIT_DEFERRED_PROOFS` past its digest, or to a word already committed). `None` where the
+    /// executor does not track it (the native runner).
+    #[must_use]
+    pub fn unprovable_commit(&self) -> Option<bool> {
+        Some(self.inner.unprovable_commit())
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;

@@ -123,6 +123,17 @@ impl MinimalExecutorEnum {
         }
     }
 
+    /// zk-miner: whether the guest made a commit no proof can carry (see
+    /// `MinimalExecutor::unprovable_commit`). Portable-only.
+    #[cfg(sp1_use_portable_executor)]
+    #[must_use]
+    pub fn unprovable_commit(&self) -> bool {
+        match self {
+            Self::Supervisor(e) => e.unprovable_commit(),
+            Self::User(e) => e.unprovable_commit(),
+        }
+    }
+
     /// Calls `execute_chunk` to respective `MinimalExecutor`.
     pub fn execute_chunk(&mut self) -> Option<TraceChunkRaw> {
         match self {

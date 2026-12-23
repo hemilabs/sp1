@@ -420,4 +420,55 @@ mod zkminer_caps {
         while none.try_execute_chunk().unwrap().is_some() {}
         assert_eq!(none.deferred_proofs_digest(), [0; 8]);
     }
+
+    /// A program that makes each `(index, word)` commit with `code`, then halts.
+    fn commits(code: SyscallCode, words: &[(u64, u64)]) -> Program {
+        let mut instructions = Vec::new();
+        for &(index, word) in words {
+            instructions.extend([
+                Instruction::new(Opcode::ADD, Register::X5 as u8, 0, code as u64, false, true),
+                Instruction::new(Opcode::ADD, Register::X10 as u8, 0, index, false, true),
+                Instruction::new(Opcode::ADD, Register::X11 as u8, 0, word, false, true),
+                Instruction::new(
+                    Opcode::ECALL,
+                    Register::X5 as u8,
+                    Register::X10 as u64,
+                    Register::X11 as u64,
+                    false,
+                    false,
+                ),
+            ]);
+        }
+        add_halt(&mut instructions);
+        Program::new(instructions, 0, 0)
+    }
+
+    fn run_to_halt(program: Program) -> MinimalExecutor<SupervisorMode> {
+        let mut executor = MinimalExecutor::<SupervisorMode>::new(Arc::new(program), false, None);
+        while executor.try_execute_chunk().unwrap().is_some() {}
+        assert!(executor.is_done());
+        executor
+    }
+
+    /// The halt's commits (each index once) are provable; an index past the digest, or one written
+    /// twice, runs to the end (never a panic) and is noted, for either digest.
+    #[test]
+    fn a_commit_no_proof_can_carry_is_noted() {
+        let all: Vec<(u64, u64)> = (0..8).map(|i| (i, 7)).collect();
+        for code in [SyscallCode::COMMIT, SyscallCode::COMMIT_DEFERRED_PROOFS] {
+            assert!(!run_to_halt(commits(code, &all)).unprovable_commit(), "{code:?}");
+            assert!(!run_to_halt(commits(code, &[])).unprovable_commit(), "{code:?}");
+            for bad in
+                [vec![(8, 0)], vec![(u64::MAX, 1)], vec![(3, 1), (3, 0)], vec![(0, 0), (0, 0)]]
+            {
+                let executor = run_to_halt(commits(code, &bad));
+                assert!(executor.unprovable_commit(), "{code:?} {bad:?}");
+            }
+        }
+        // A second write never replaces the first, so a non-zero word cannot be zeroed to slip past a
+        // check of the digest; the double write is refused on its own anyway.
+        let twice = run_to_halt(commits(SyscallCode::COMMIT_DEFERRED_PROOFS, &[(0, 5), (0, 0)]));
+        assert_eq!(twice.deferred_proofs_digest(), [5, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(twice.unprovable_commit());
+    }
 }

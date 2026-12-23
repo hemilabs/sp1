@@ -115,6 +115,12 @@ impl MinimalExecutorRunner {
         None
     }
 
+    /// zk-miner: the native executor does not track the commits: `None` (unknown).
+    #[must_use]
+    pub fn unprovable_commit(&self) -> Option<bool> {
+        None
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;
