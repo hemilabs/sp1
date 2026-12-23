@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE, Engine};
 use sp1_core_executor::{
     publish_output_line, ExecutionError, MinimalTranspiler, Opcode, OutputConsumers, Program,
-    UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
+    Provability, UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
 };
 use sp1_core_executor_runner_binary::{Input, Output};
 use sp1_jit::{
@@ -115,10 +115,10 @@ impl MinimalExecutorRunner {
         None
     }
 
-    /// zk-miner: the native executor does not track the commits: `None` (unknown).
+    /// zk-miner: the native executor does not check whether the run can be proven.
     #[must_use]
-    pub fn unprovable_commit(&self) -> Option<bool> {
-        None
+    pub fn provability(&self) -> Provability {
+        Provability::NotTracked
     }
 
     /// Redirect guest output to the configured channels.

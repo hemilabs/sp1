@@ -106,7 +106,7 @@ impl ReportGenerator {
             gas: Some(gas),
             exit_code: self.exit_code,
             deferred_proofs_digest: None,
-            unprovable_commit: None,
+            provability: crate::Provability::NotTracked,
         }
     }
 

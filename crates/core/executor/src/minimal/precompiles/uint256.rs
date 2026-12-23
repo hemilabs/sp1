@@ -4,6 +4,8 @@ use sp1_curves::edwards::WORDS_FIELD_ELEMENT;
 use sp1_jit::{Interrupt, SyscallContext};
 use sp1_primitives::consts::{bytes_to_words_le, words_to_bytes_le_vec, WORD_BYTE_SIZE};
 
+use crate::minimal::unprovable;
+
 pub(crate) unsafe fn uint256_mul(
     ctx: &mut impl SyscallContext,
     arg1: u64,
@@ -38,6 +40,13 @@ pub(crate) unsafe fn uint256_mul(
     let uint256_x = BigUint::from_bytes_le(&x);
     let uint256_y = BigUint::from_bytes_le(y);
     let uint256_modulus = BigUint::from_bytes_le(modulus);
+
+    // zk-miner: the AIR proves `x * y = result + carry * modulus` with a 256-bit carry, so a
+    // product whose quotient by a non-zero modulus does not fit 256 bits cannot be proven (inputs
+    // below the modulus always fit).
+    if !uint256_modulus.is_zero() && &uint256_x * &uint256_y >= &uint256_modulus << 256 {
+        ctx.note_unprovable(unprovable::UINT256_CARRY);
+    }
 
     // Perform the multiplication and take the result modulo the modulus.
     let result: BigUint = if uint256_modulus.is_zero() {

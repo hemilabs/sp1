@@ -29,6 +29,13 @@ pub unsafe fn hint_read(
         ctx.mw_hint(ptr + (i * 8) as u64, word);
     }
 
+    // zk-miner: a hint whose length is a multiple of eight still writes a zero word after it, which
+    // the proof's memory initialization leaves out (see `chunked_memory_init_events`).
+    if remainder.is_empty() {
+        ctx.mw_hint_trailing_zero(ptr + (chunk_count * 8) as u64);
+        return Ok(None);
+    }
+
     // Write the final word to the memory.
     let final_word = {
         let mut buf = [0u8; 8];

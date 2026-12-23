@@ -7,10 +7,14 @@ use typenum::Unsigned;
 /// The generic parameter `N` is the number of u32 words in the point representation. For example,
 /// for the secp256k1 curve, `N` would be 16 (64 bytes) because the x and y coordinates are 32 bytes
 /// each.
+///
+/// zk-miner: `unprovable` names why the AIR cannot prove the addition of these two points, if it
+/// cannot; it is noted before the addition runs.
 pub(crate) unsafe fn ec_add<E: EllipticCurve>(
     ctx: &mut impl SyscallContext,
     arg1: u64,
     arg2: u64,
+    unprovable: impl FnOnce(&AffinePoint<E>, &AffinePoint<E>) -> Option<&'static str>,
 ) -> Result<(), Interrupt> {
     let p_ptr = arg1;
     if !p_ptr.is_multiple_of(8) {
@@ -30,6 +34,9 @@ pub(crate) unsafe fn ec_add<E: EllipticCurve>(
     ctx.set_clk(clk);
     let p_affine = AffinePoint::<E>::from_words_le(ctx.mr_slice_unsafe(p_ptr, num_words));
     let q_affine = AffinePoint::<E>::from_words_le(ctx.mr_slice_without_prot(q_ptr, num_words));
+    if let Some(reason) = unprovable(&p_affine, &q_affine) {
+        ctx.note_unprovable(reason);
+    }
     let result_affine = p_affine + q_affine;
 
     let result_words = result_affine.to_words_le();
@@ -45,10 +52,14 @@ pub(crate) unsafe fn ec_add<E: EllipticCurve>(
 ///
 /// It takes a pointer to a memory location, reads the point from memory, doubles it, and writes the
 /// result back to the memory location.
+///
+/// zk-miner: `unprovable` names why the AIR cannot prove doubling this point, as for [`ec_add`].
+/// The second argument is unused here; `ecall_handler` notes one that is not zero.
 pub(crate) unsafe fn ec_double<E: EllipticCurve>(
     ctx: &mut impl SyscallContext,
     arg1: u64,
     _: u64,
+    unprovable: impl FnOnce(&AffinePoint<E>) -> Option<&'static str>,
 ) -> Result<(), Interrupt> {
     let p_ptr = arg1;
     if !p_ptr.is_multiple_of(8) {
@@ -62,6 +73,9 @@ pub(crate) unsafe fn ec_double<E: EllipticCurve>(
     let p = ctx.mr_slice_unsafe(p_ptr, num_words);
 
     let p_affine = AffinePoint::<E>::from_words_le(p);
+    if let Some(reason) = unprovable(&p_affine) {
+        ctx.note_unprovable(reason);
+    }
 
     let result_affine = E::ec_double(&p_affine);
 

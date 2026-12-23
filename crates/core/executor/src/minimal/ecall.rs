@@ -19,19 +19,25 @@ use super::{
             weierstrass_double_assign_syscall,
         },
     },
+    unprovable,
     write::write,
 };
 
+use slop_algebra::PrimeField32;
 use sp1_curves::{
     edwards::ed25519::Ed25519,
+    params::NumWords,
     weierstrass::{
         bls12_381::{Bls12381, Bls12381BaseField},
         bn254::{Bn254, Bn254BaseField},
         secp256k1::Secp256k1,
         secp256r1::Secp256r1,
     },
+    EllipticCurve,
 };
 use sp1_jit::{Interrupt, RiscRegister, SyscallContext};
+use sp1_primitives::SP1Field;
+use typenum::Unsigned;
 
 // Used by the x86_64 JIT executor, wherever `arch` builds it: only on Linux, and with profiling
 // enabled only for tests.
@@ -80,6 +86,14 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
         && (code != SyscallCode::WRITE && code != SyscallCode::EXIT_UNCONSTRAINED)
     {
         panic!("Unconstrained mode is not allowed for this syscall: {code:?}");
+    }
+
+    // zk-miner: note an ecall whose registers the AIR rejects; it still runs as before. Unconstrained
+    // blocks are not proven.
+    if !ctx.is_unconstrained() {
+        if let Some(reason) = unprovable_ecall(ctx, code, arg1, arg2) {
+            ctx.note_unprovable(reason);
+        }
     }
 
     match code {
@@ -188,4 +202,97 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
         SyscallCode::VERIFY_SP1_PROOF => Ok(None),
     }
     .map(|opt: Option<u64>| opt.unwrap_or(code as u64))
+}
+
+/// zk-miner: why the AIR rejects this ecall's registers, if it does. The syscall instruction chip
+/// requires `t0` unchanged (the executor writes the code back) and, for a syscall sent to its
+/// precompile's table, both arguments below `2^48`; each precompile chip checks its pointers with
+/// `SyscallAddrOperation` (aligned, at least `2^16`, the slice ending below `2^48`) and receives
+/// fixed values for the arguments that are not pointers. `HALT`'s exit code and a
+/// `COMMIT_DEFERRED_PROOFS` word are range checked as `KoalaBear` elements. The precompiles check the
+/// values they read themselves.
+fn unprovable_ecall(
+    ctx: &impl SyscallContext,
+    code: SyscallCode,
+    arg1: u64,
+    arg2: u64,
+) -> Option<&'static str> {
+    use SyscallCode as C;
+
+    if ctx.rr(RiscRegister::X5) >> 32 != 0 && !matches!(code, C::ENTER_UNCONSTRAINED | C::HINT_LEN)
+    {
+        return Some(unprovable::SYSCALL_CODE);
+    }
+    if code.should_send() == 1 && (arg1 >> 48 != 0 || arg2 >> 48 != 0) {
+        return Some(unprovable::SYSCALL_ARGUMENT);
+    }
+
+    let ptr = |ptr: u64, len: u64| {
+        let ok = ptr >= 1 << 16
+            && ptr.is_multiple_of(8)
+            && ptr.checked_add(len).is_some_and(|end| end < 1 << 48);
+        (!ok).then_some(unprovable::SYSCALL_POINTER)
+    };
+    let zero = |arg: u64| (arg != 0).then_some(unprovable::SYSCALL_ARGUMENT_NOT_ZERO);
+    let add = |len: u64| ptr(arg1, len).or(ptr(arg2, len));
+    let double = |len: u64| ptr(arg1, len).or(zero(arg2));
+
+    match code {
+        C::SHA_EXTEND => double(512),
+        C::SHA_COMPRESS => ptr(arg1, 512).or(ptr(arg2, 64)),
+        C::KECCAK_PERMUTE => double(200),
+        C::POSEIDON2 => double(64),
+        C::ED_ADD => add(point_bytes::<Ed25519>()),
+        C::ED_DECOMPRESS => ptr(arg1, 64),
+        C::SECP256K1_ADD => add(point_bytes::<Secp256k1>()),
+        C::SECP256R1_ADD => add(point_bytes::<Secp256r1>()),
+        C::BN254_ADD => add(point_bytes::<Bn254>()),
+        C::BLS12381_ADD => add(point_bytes::<Bls12381>()),
+        C::SECP256K1_DOUBLE => double(point_bytes::<Secp256k1>()),
+        C::SECP256R1_DOUBLE => double(point_bytes::<Secp256r1>()),
+        C::BN254_DOUBLE => double(point_bytes::<Bn254>()),
+        C::BLS12381_DOUBLE => double(point_bytes::<Bls12381>()),
+        C::BLS12381_FP_ADD | C::BLS12381_FP_SUB | C::BLS12381_FP_MUL => {
+            add(field_bytes::<Bls12381BaseField>())
+        }
+        C::BN254_FP_ADD | C::BN254_FP_SUB | C::BN254_FP_MUL => add(field_bytes::<Bn254BaseField>()),
+        C::BLS12381_FP2_ADD | C::BLS12381_FP2_SUB | C::BLS12381_FP2_MUL => {
+            add(2 * field_bytes::<Bls12381BaseField>())
+        }
+        C::BN254_FP2_ADD | C::BN254_FP2_SUB | C::BN254_FP2_MUL => {
+            add(2 * field_bytes::<Bn254BaseField>())
+        }
+        C::UINT256_MUL => ptr(arg1, 32).or(ptr(arg2, 64)),
+        C::UINT256_ADD_CARRY | C::UINT256_MUL_CARRY => [
+            arg1,
+            arg2,
+            ctx.rr(RiscRegister::X12),
+            ctx.rr(RiscRegister::X13),
+            ctx.rr(RiscRegister::X14),
+        ]
+        .into_iter()
+        .find_map(|p| ptr(p, 32)),
+        C::HALT => (arg1 >= u64::from(SP1Field::ORDER_U32)).then_some(unprovable::EXIT_CODE),
+        C::COMMIT_DEFERRED_PROOFS => {
+            (arg2 >= u64::from(SP1Field::ORDER_U32)).then_some(unprovable::COMMIT_DEFERRED_WORD)
+        }
+        // The SIG_RETURN chip asserts it has no real row without `mprotect`, and asserts the
+        // program enables untrusted programs.
+        C::SIG_RETURN
+            if !(cfg!(feature = "mprotect") && ctx.elf_info().untrusted_memory.is_some()) =>
+        {
+            Some(unprovable::SIG_RETURN)
+        }
+        _ => None,
+    }
+}
+
+/// The bytes of a point of `E`'s affine coordinates.
+fn point_bytes<E: EllipticCurve>() -> u64 {
+    8 * <E::BaseField as NumWords>::WordsCurvePoint::U64
+}
+
+/// The bytes of an element of the field `P`.
+fn field_bytes<P: NumWords>() -> u64 {
+    8 * P::WordsFieldElement::U64
 }

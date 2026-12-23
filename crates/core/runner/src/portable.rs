@@ -2,7 +2,7 @@
 use hashbrown::HashMap;
 use sp1_core_executor::{
     with_output_consumers, ExecutionError, MinimalExecutorEnum, OutputConsumers, Program,
-    UnsafeMemory, DEFAULT_MEMORY_LIMIT,
+    Provability, UnsafeMemory, DEFAULT_MEMORY_LIMIT,
 };
 use sp1_jit::{MemValue, TraceChunkRaw};
 use std::sync::Arc;
@@ -69,12 +69,15 @@ impl MinimalExecutorRunner {
         Some(self.inner.deferred_proofs_digest())
     }
 
-    /// zk-miner: whether the guest made a commit no proof can carry (a `COMMIT` or
-    /// `COMMIT_DEFERRED_PROOFS` past its digest, or to a word already committed). `None` where the
-    /// executor does not track it (the native runner).
+    /// zk-miner: whether the run so far can be proven: the first reason the portable executor
+    /// noted it cannot (see `MinimalExecutor::unprovable`), or provable. The native runner does
+    /// not check.
     #[must_use]
-    pub fn unprovable_commit(&self) -> Option<bool> {
-        Some(self.inner.unprovable_commit())
+    pub fn provability(&self) -> Provability {
+        match self.inner.unprovable() {
+            Some(reason) => Provability::Unprovable(reason.to_string()),
+            None => Provability::Provable,
+        }
     }
 
     /// Redirect guest output to the configured channels.

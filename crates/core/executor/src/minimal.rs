@@ -12,6 +12,7 @@ mod ecall;
 mod hint;
 mod postprocess;
 mod precompiles;
+pub mod unprovable;
 mod write;
 
 #[doc(hidden)]
@@ -123,14 +124,14 @@ impl MinimalExecutorEnum {
         }
     }
 
-    /// zk-miner: whether the guest made a commit no proof can carry (see
-    /// `MinimalExecutor::unprovable_commit`). Portable-only.
+    /// zk-miner: the first reason the run cannot be proven, `None` if none was noted (see
+    /// `MinimalExecutor::unprovable`). Portable-only.
     #[cfg(sp1_use_portable_executor)]
     #[must_use]
-    pub fn unprovable_commit(&self) -> bool {
+    pub fn unprovable(&self) -> Option<&'static str> {
         match self {
-            Self::Supervisor(e) => e.unprovable_commit(),
-            Self::User(e) => e.unprovable_commit(),
+            Self::Supervisor(e) => e.unprovable(),
+            Self::User(e) => e.unprovable(),
         }
     }
 

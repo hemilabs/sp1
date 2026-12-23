@@ -1,8 +1,8 @@
 use futures::{stream::FuturesUnordered, StreamExt};
 use slop_futures::pipeline::{AsyncEngine, AsyncWorker, Pipeline, SubmitHandle};
 use sp1_core_executor::{
-    ExecutionError, ExecutionReport, GasEstimatingVMEnum, Program, SP1Context, SP1CoreOpts,
-    SP1RecursionProof,
+    ExecutionError, ExecutionReport, GasEstimatingVMEnum, Program, Provability, SP1Context,
+    SP1CoreOpts, SP1RecursionProof,
 };
 use sp1_core_executor_runner::MinimalExecutorRunner;
 use sp1_core_machine::io::SP1Stdin;
@@ -169,7 +169,7 @@ pub async fn execute_with_options_and_machine(
             public_values: SP1PublicValues,
             public_value_digest: [u32; PV_DIGEST_NUM_WORDS],
             deferred_proofs_digest: Option<[u32; 8]>,
-            unprovable_commit: Option<bool>,
+            provability: Provability,
             #[cfg(feature = "profiling")]
             cycle_tracker: hashbrown::HashMap<String, u64>,
             #[cfg(feature = "profiling")]
@@ -294,7 +294,7 @@ pub async fn execute_with_options_and_machine(
 
         let public_value_digest = minimal_executor.public_value_digest();
         let deferred_proofs_digest = minimal_executor.deferred_proofs_digest();
-        let unprovable_commit = minimal_executor.unprovable_commit();
+        let provability = minimal_executor.provability();
         let public_value_stream = minimal_executor.into_public_values_stream();
         let public_values = SP1PublicValues::from(&public_value_stream);
 
@@ -303,7 +303,7 @@ pub async fn execute_with_options_and_machine(
             public_values,
             public_value_digest,
             deferred_proofs_digest,
-            unprovable_commit,
+            provability,
             #[cfg(feature = "profiling")]
             cycle_tracker,
             #[cfg(feature = "profiling")]
@@ -316,7 +316,7 @@ pub async fn execute_with_options_and_machine(
     let mut public_values = SP1PublicValues::default();
     let mut minimal_executor_digest: Option<[u32; PV_DIGEST_NUM_WORDS]> = None;
     let mut deferred_digest: Option<[u32; 8]> = None;
-    let mut commit_unprovable: Option<bool> = None;
+    let mut provability = Provability::NotTracked;
     #[cfg(feature = "profiling")]
     let mut cycle_tracker_data: Option<(
         hashbrown::HashMap<String, u64>,
@@ -330,7 +330,7 @@ pub async fn execute_with_options_and_machine(
                     public_values: pv,
                     public_value_digest: pvd,
                     deferred_proofs_digest: dpd,
-                    unprovable_commit: uc,
+                    provability: p,
                     #[cfg(feature = "profiling")]
                     cycle_tracker,
                     #[cfg(feature = "profiling")]
@@ -339,7 +339,7 @@ pub async fn execute_with_options_and_machine(
                     public_values = pv;
                     minimal_executor_digest = Some(pvd);
                     deferred_digest = dpd;
-                    commit_unprovable = uc;
+                    provability = p;
                     #[cfg(feature = "profiling")]
                     {
                         cycle_tracker_data = Some((cycle_tracker, invocation_tracker));
@@ -368,7 +368,7 @@ pub async fn execute_with_options_and_machine(
     }
 
     final_report.deferred_proofs_digest = deferred_digest;
-    final_report.unprovable_commit = commit_unprovable;
+    final_report.provability = provability;
 
     // Extract the public value digest. Prefer the value tracked by the gas-estimating VM (set when
     // `calculate_gas` is enabled), and fall back to the digest captured by the minimal executor

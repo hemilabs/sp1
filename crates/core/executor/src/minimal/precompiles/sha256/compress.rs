@@ -1,5 +1,7 @@
 use sp1_jit::{Interrupt, SyscallContext};
 
+use crate::minimal::unprovable;
+
 pub const SHA_COMPRESS_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -36,7 +38,13 @@ pub(crate) unsafe fn sha256_compress(
 
     ctx.set_clk(clk);
     // Execute the "initialize" phase where we read in the h values.
-    let hx: Vec<_> = ctx.mr_slice_without_prot(h_ptr, 8).into_iter().map(|h| *h as u32).collect();
+    let h: Vec<u64> = ctx.mr_slice_without_prot(h_ptr, 8).into_iter().copied().collect();
+    // zk-miner: the AIR requires the top 32 bits of every word it reads (h and w) to be zero; the
+    // executor drops them.
+    if h.iter().any(|h| h >> 32 != 0) {
+        ctx.note_unprovable(unprovable::SHA_WORD);
+    }
+    let hx: Vec<_> = h.into_iter().map(|h| h as u32).collect();
 
     ctx.bump_memory_clk();
 
@@ -54,7 +62,11 @@ pub(crate) unsafe fn sha256_compress(
     for i in 0..64 {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ (!e & g);
-        let w_i = ctx.mr_without_prot(w_ptr + i as u64 * 8) as u32;
+        let w_i = ctx.mr_without_prot(w_ptr + i as u64 * 8);
+        if w_i >> 32 != 0 {
+            ctx.note_unprovable(unprovable::SHA_WORD);
+        }
+        let w_i = w_i as u32;
         original_w.push(w_i);
         let temp1 =
             h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA_COMPRESS_K[i]).wrapping_add(w_i);
