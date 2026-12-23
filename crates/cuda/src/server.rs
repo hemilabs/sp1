@@ -161,7 +161,11 @@ mod native {
         let mut cmd = Command::new(path);
         cmd.env("CUDA_VISIBLE_DEVICES", cuda_id.to_string());
 
+        // zk-miner: no stdin. The server reads none, and an inherited one is the caller's own (for
+        // zk-miner's SP1 worker, the read end of the miner's command pipe), which another process
+        // that can open the server could then duplicate out of it.
         cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
