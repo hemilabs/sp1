@@ -6,6 +6,11 @@
 //!
 //! Pipe names are machine-wide on Windows, and any process may create one first: a client checks
 //! that the pipe it opened is served by the server it started ([`server_process_id`]).
+//!
+//! On Unix the socket's directory may be one every user of the machine can write (`/tmp`, the
+//! default), where another user can create the path before the server does, or connect to it. So
+//! each end talks only to a peer that runs as its own user, the server refuses to replace another
+//! user's file at the path, and no other user is given access to the socket (`same_user`).
 
 use std::{io, path::Path};
 
@@ -28,9 +33,9 @@ pub async fn connect(path: &Path) -> io::Result<ClientStream> {
     #[cfg(unix)]
     {
         let stream = tokio::net::UnixStream::connect(path).await?;
-        // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): the socket is in the shared /tmp, so only
-        // a server run by this user is talked to (the request carries the program and its input).
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // The socket may be in the shared /tmp, so only a server run by this user is talked to
+        // (the request carries the program and its input). First on Metal (sp1-gpu
+        // docs/metal-port/PLAN.md SEC1), now on every Unix.
         same_user::check_peer(&stream, path, "server")?;
         Ok(stream)
     }
@@ -75,18 +80,22 @@ impl Listener {
     pub fn bind(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): a socket another user left (or planted)
-            // in the shared /tmp cannot be replaced; say so instead of failing to bind.
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            // A socket another user left (or planted) in the shared /tmp cannot be replaced; say
+            // so instead of failing to bind. (Metal's SEC1, sp1-gpu docs/metal-port/PLAN.md, like
+            // the rest of `same_user`; now on every Unix.)
             same_user::check_existing_path(path)?;
             if let Err(e) = std::fs::remove_file(path) {
                 if e.kind() != io::ErrorKind::NotFound {
                     tracing::warn!("Failed to remove orphaned socket: {}", e);
                 }
             }
+            // Only this user may connect, whatever the umask: on Linux the socket is made so
+            // (`same_user::bind_private`), elsewhere its mode is narrowed once it is bound.
+            #[cfg(target_os = "linux")]
+            let inner = same_user::bind_private(path)?;
+            #[cfg(not(target_os = "linux"))]
             let inner = tokio::net::UnixListener::bind(path)?;
-            // Metal (SEC1): only this user may connect, whatever the umask.
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(not(target_os = "linux"))]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -104,13 +113,9 @@ impl Listener {
 
     /// Waits for the next client.
     pub async fn accept(&mut self) -> io::Result<ServerStream> {
-        #[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
-        {
-            Ok(self.inner.accept().await?.0)
-        }
-        // Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): a client of another user is refused, even
-        // one that connected before the socket's mode was narrowed.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        // A client of another user is refused, even one that connected before the socket's mode
+        // was narrowed (Metal's SEC1, sp1-gpu docs/metal-port/PLAN.md; now on every Unix).
+        #[cfg(unix)]
         {
             loop {
                 let stream = self.inner.accept().await?.0;
@@ -142,12 +147,13 @@ impl Listener {
     }
 }
 
-/// Metal (sp1-gpu docs/metal-port/PLAN.md SEC1): both ends of the socket in `/tmp` must belong to
-/// the same user. `/tmp` is shared by every user of the Mac and sticky, so another user can create
-/// the socket path before the server does (the server then cannot replace it, and the client
-/// would otherwise talk to that user's listener), or connect to a socket whose mode the umask left
-/// open.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// Both ends of the socket must belong to the same user (first on Metal, sp1-gpu
+/// docs/metal-port/PLAN.md SEC1; the same holds on every Unix). `/tmp`, where the socket is unless
+/// [`crate::client::SOCKET_DIR_ENV`] names another directory, is shared by every user of the
+/// machine and sticky, so another user can create the socket path before the server does (the
+/// server then cannot replace it, and the client would otherwise talk to that user's listener),
+/// or connect to a socket whose mode the umask left open.
+#[cfg(unix)]
 pub(crate) mod same_user {
     use std::io;
     use std::path::Path;
@@ -176,7 +182,7 @@ pub(crate) mod same_user {
         ))
     }
 
-    /// The connected peer of `stream` must run as this user (`getpeereid`).
+    /// The connected peer of `stream` must run as this user (`getpeereid`; `SO_PEERCRED` on Linux).
     pub(crate) fn check_peer(
         stream: &tokio::net::UnixStream,
         path: &Path,
@@ -195,10 +201,41 @@ pub(crate) mod same_user {
         }
     }
 
+    /// Binds a listener at `path` that no other user can connect to from the moment it exists: the
+    /// socket file is made under a mask that gives its group and others no access (connecting
+    /// needs write permission on the socket), and its mode is checked afterwards.
+    ///
+    /// Not by narrowing the mode once the socket is bound, as on the other platforms: a server
+    /// whose seccomp filter refuses mode changes (zk-miner confines its server so) could then not
+    /// listen at all. The mask is the whole process's, so it is set for the `bind` call alone, and
+    /// to `0o077` rather than `0o177`: a directory another thread makes in that moment stays
+    /// usable by its owner.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_private(path: &Path) -> io::Result<tokio::net::UnixListener> {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `umask` has no preconditions and cannot fail.
+        let previous = unsafe { umask(0o077) };
+        let bound = tokio::net::UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { umask(previous) };
+        let listener = bound?;
+        // Checked, not assumed; a socket that came out open to others is narrowed, or not used.
+        if std::fs::symlink_metadata(path)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(listener)
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        /// `mode_t` is `unsigned int` on Linux.
+        fn umask(mask: u32) -> u32;
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         fn rt() -> tokio::runtime::Runtime {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
@@ -219,20 +256,37 @@ pub(crate) mod same_user {
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
             assert!(e.to_string().contains("uid 502") && e.to_string().contains("uid 501"), "{e}");
             // A file this user did not create (root's) at the socket path is refused before bind.
-            let e = check_existing_path(Path::new("/private/etc/hosts")).unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            // Run as root, the file is this user's own, and is not refused.
+            let roots = Path::new(if cfg!(target_os = "macos") {
+                "/private/etc/hosts"
+            } else {
+                "/etc/hosts"
+            });
+            let own = std::fs::symlink_metadata(roots).unwrap().uid() == euid();
+            match check_existing_path(roots) {
+                Err(e) if !own => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+                Ok(()) if own => {}
+                other => panic!("{}: {other:?}", roots.display()),
+            }
             assert!(check_existing_path(Path::new("/nonexistent/sec1.sock")).is_ok());
+            // A file of this user's own (a stale socket) is not refused.
+            let mine = sock("own");
+            std::fs::write(&mine, b"stale").unwrap();
+            assert!(check_existing_path(&mine).is_ok());
+            std::fs::remove_file(&mine).unwrap();
         }
 
         #[test]
         fn the_socket_is_private_and_both_ends_check_each_other() {
             let path = sock("pair");
-            // A stale socket file of this user is replaced; the new one is 0600 whatever the umask.
+            // A stale socket file of this user is replaced; the new one is closed to every other
+            // user whatever the umask: 0600 where its mode is narrowed after `bind`, 0700 on
+            // Linux, where it is made under a mask.
             std::fs::write(&path, b"stale").unwrap();
             rt().block_on(async {
                 let mut listener = crate::transport::Listener::bind(&path).unwrap();
                 let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "{mode:o}");
+                assert_eq!(mode, if cfg!(target_os = "linux") { 0o700 } else { 0o600 }, "{mode:o}");
                 let (client, server) =
                     tokio::join!(crate::transport::connect(&path), listener.accept());
                 client.unwrap();
