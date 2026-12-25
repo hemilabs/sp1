@@ -45,6 +45,10 @@ the pipe is then `\\.\pipe\<name>-<user>-<device>-<token>`. The token may hold A
 digits, `-`, `_` and `.`, and the whole name at most 256 characters: otherwise the client and the
 server stop with an error instead of using the default name. Unix does not read the variable.
 
+`sp1-gpu-server --capabilities` lists `socket-from-env` for a server that reads these two
+variables. A server older than them listens at the default place whatever they hold, where a
+client that set one does not look for it.
+
 ---
 
 Part of [SP1-GPU](https://github.com/succinctlabs/sp1/tree/dev/sp1-gpu), the GPU-accelerated prover for SP1.

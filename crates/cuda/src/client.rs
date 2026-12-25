@@ -271,6 +271,12 @@ pub const PIPE_TOKEN_ENV: &str = "SP1_GPU_SERVER_PIPE_TOKEN";
 /// (`CreateNamedPipe`).
 pub const WINDOWS_PIPE_NAME_MAX: usize = 256;
 
+/// The line `sp1-gpu-server --capabilities` lists for a server that listens where its environment
+/// says: in the directory [`SOCKET_DIR_ENV`] names on Unix, on the pipe [`PIPE_TOKEN_ENV`] names
+/// on Windows. A server older than these variables listens at the default place whatever they
+/// hold, where a client that set one does not look for it.
+pub const SOCKET_FROM_ENV_CAPABILITY: &str = "socket-from-env";
+
 /// The directory of the server's socket on Unix when [`SOCKET_DIR_ENV`] names none.
 const DEFAULT_SOCKET_DIR: &str = "/tmp";
 

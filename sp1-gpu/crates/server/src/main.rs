@@ -39,7 +39,16 @@ const CAPABILITIES: &[&str] = &["fd-shared-memory"];
 const METAL_CAPABILITIES: &[&str] =
     &["backend=metal", "executor=portable", "tier-settings=2^27,2^28,auto"];
 
-/// The lines `--capabilities` prints before `commit=`, for this build.
+/// What `--capabilities` reports on every build, after the build's own lines ([`capabilities`]):
+/// - `socket-from-env` ([`sp1_cuda::client::SOCKET_FROM_ENV_CAPABILITY`]): the server listens
+///   where its environment says, in the directory `SP1_GPU_SERVER_SOCKET_DIR` names on Unix and
+///   on the pipe whose name ends with `SP1_GPU_SERVER_PIPE_TOKEN` on Windows
+///   (`sp1_cuda::client::socket_path`). A client that sets one of them can tell this server from
+///   an older one, which would listen at the default place, where that client does not look.
+const COMMON_CAPABILITIES: &[&str] = &[sp1_cuda::client::SOCKET_FROM_ENV_CAPABILITY];
+
+/// The lines `--capabilities` prints first, for this build; [`COMMON_CAPABILITIES`] follow, then
+/// `commit=`.
 fn capabilities() -> &'static [&'static str] {
     // Metal arm (docs/metal-port/PLAN.md H3, V0): the Metal build lists METAL_CAPABILITIES; CUDA,
     // HIP and SYCL list CAPABILITIES as before.
@@ -154,7 +163,7 @@ async fn serve() {
         return;
     }
     if args.capabilities {
-        for capability in capabilities() {
+        for capability in capabilities().iter().chain(COMMON_CAPABILITIES) {
             println!("{capability}");
         }
         if let Some(commit) = option_env!("SP1_GPU_SERVER_COMMIT") {
@@ -237,6 +246,10 @@ mod tests {
         }
         // No line is a bare capability name a client might misread except the CUDA list.
         assert!(METAL_CAPABILITIES.iter().all(|c| c.contains('=')));
+        // Every build reads where to listen from its environment, and says so in a line of its
+        // own, which no build's list repeats.
+        assert_eq!(COMMON_CAPABILITIES, ["socket-from-env"]);
+        assert!(COMMON_CAPABILITIES.iter().all(|c| !caps.contains(c)));
     }
 
     /// PLAN V0 S3: on Metal `CUDA_VISIBLE_DEVICES` is optional and only names the socket.
