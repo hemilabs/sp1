@@ -141,7 +141,8 @@ impl CudaClientInner {
         }
 
         // Where the server will listen, before one is started: a directory that cannot be used
-        // (`SOCKET_DIR_ENV`) is an error, never a reason to use another.
+        // (`SOCKET_DIR_ENV`), or on Windows a token that cannot be part of a pipe's name
+        // (`PIPE_TOKEN_ENV`), is an error, never a reason to use another place.
         let socket_path = try_socket_path(cuda_id).map_err(|e| {
             CudaClientError::new_connect(e, "Could not tell where the `sp1-gpu-server` socket is")
         })?;
@@ -255,8 +256,20 @@ impl CudaClientInner {
 /// The environment variable that names the directory of the server's socket on Unix, for a
 /// caller that has a directory of its own to keep it in (one no other user can write, say): see
 /// [`socket_path`]. The server inherits it from the client that starts it, as it does
-/// `SP1_GPU_SERVER_NAME`. Windows, where the socket is a named pipe, does not read it.
+/// `SP1_GPU_SERVER_NAME`. Windows, where the socket is a named pipe, does not read it: see
+/// [`PIPE_TOKEN_ENV`].
 pub const SOCKET_DIR_ENV: &str = "SP1_GPU_SERVER_SOCKET_DIR";
+
+/// The environment variable that holds the last part of the name of the server's pipe on Windows,
+/// for a caller that wants a name no other process can know before the server listens on it (one
+/// drawn at random for each server it starts, say): see [`socket_path`] and
+/// [`windows_pipe_path`]. The server inherits it from the client that starts it, as it does
+/// `SP1_GPU_SERVER_NAME`. Unix, where [`SOCKET_DIR_ENV`] places the socket, does not read it.
+pub const PIPE_TOKEN_ENV: &str = "SP1_GPU_SERVER_PIPE_TOKEN";
+
+/// The longest name of a named pipe on Windows, in characters, `\\.\pipe\` included
+/// (`CreateNamedPipe`).
+pub const WINDOWS_PIPE_NAME_MAX: usize = 256;
 
 /// The directory of the server's socket on Unix when [`SOCKET_DIR_ENV`] names none.
 const DEFAULT_SOCKET_DIR: &str = "/tmp";
@@ -272,21 +285,24 @@ pub const UNIX_SOCKET_PATH_MAX: usize =
 /// (the server inherits the variable from the client that starts it): servers for different GPU
 /// vendors on one machine number their devices from 0 each, and must not share a socket. On
 /// Windows the pipe names the user too (`sp1-cuda-<user>-<id>`): pipe names are machine-wide, and
-/// two users' provers on one machine would otherwise want the same pipe.
+/// two users' provers on one machine would otherwise want the same pipe. With [`PIPE_TOKEN_ENV`]
+/// set, the token ends the name (see [`windows_pipe_path`]).
 ///
 /// On Unix the socket is in `/tmp`, or in the directory [`SOCKET_DIR_ENV`] names (see
 /// [`unix_socket_path`]).
 ///
 /// # Panics
 ///
-/// On Unix, when [`SOCKET_DIR_ENV`] names a directory that cannot be used: see
-/// [`try_socket_path`], which returns the reason instead.
+/// On Unix, when [`SOCKET_DIR_ENV`] names a directory that cannot be used, and on Windows, when
+/// [`PIPE_TOKEN_ENV`] holds what a pipe's name cannot: see [`try_socket_path`], which returns the
+/// reason instead.
 pub fn socket_path(cuda_id: u32) -> PathBuf {
     try_socket_path(cuda_id).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// [`socket_path`], or why [`SOCKET_DIR_ENV`] names no directory a socket can be in. Nothing
-/// falls back to `/tmp` then: whoever set the variable did not want the socket there.
+/// [`socket_path`], or why [`SOCKET_DIR_ENV`] names no directory a socket can be in (on Windows,
+/// why [`PIPE_TOKEN_ENV`] cannot end a pipe's name). Nothing falls back to `/tmp`, or to the
+/// default pipe name, then: whoever set the variable did not want the socket there.
 pub fn try_socket_path(cuda_id: u32) -> io::Result<PathBuf> {
     let server_name = std::env::var("SP1_GPU_SERVER_NAME").ok();
     #[cfg(unix)]
@@ -309,9 +325,22 @@ pub fn try_socket_path(cuda_id: u32) -> io::Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let base = socket_base(server_name.as_deref());
-        Ok(format!(r"\\.\pipe\{base}-{}-{cuda_id}", pipe_user(std::env::var("USERNAME").ok()))
-            .into())
+        let token = match std::env::var(PIPE_TOKEN_ENV) {
+            Ok(token) => Some(token),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{PIPE_TOKEN_ENV} is not Unicode: end the name of the server's pipe with \
+                         ASCII letters, digits, '-', '_' and '.' only"
+                    ),
+                ));
+            }
+        };
+        let username = std::env::var("USERNAME").ok();
+        windows_pipe_path(token.as_deref(), server_name.as_deref(), username, cuda_id)
+            .map(PathBuf::from)
     }
 }
 
@@ -360,14 +389,64 @@ pub fn unix_socket_path(
     Ok(path)
 }
 
+/// The name of the Windows pipe for device `cuda_id` of the server `SP1_GPU_SERVER_NAME`
+/// (`server_name`) names, run by `username` (`USERNAME`): `\\.\pipe\<name>-<user>-<cuda_id>`, and
+/// with a `token` ([`PIPE_TOKEN_ENV`]'s value) that is not empty,
+/// `\\.\pipe\<name>-<user>-<cuda_id>-<token>`.
+///
+/// Pipe names are machine-wide, any process may create one that does not exist yet, and a server
+/// must be the first to create its own. The name without a token is the same at every start, so
+/// whoever creates it first keeps the server from listening. A caller that draws a token at
+/// random for each server it starts gives the server a name nobody can know before it listens.
+///
+/// An error for a token with a character other than an ASCII letter, a digit, `-`, `_` or `.`,
+/// and for a name longer than [`WINDOWS_PIPE_NAME_MAX`] characters with it. The token is not
+/// repeated in the error: until the server listens, nobody else should learn it.
+pub fn windows_pipe_path(
+    token: Option<&str>,
+    server_name: Option<&str>,
+    username: Option<String>,
+    cuda_id: u32,
+) -> io::Result<String> {
+    let name = format!("{}-{}-{cuda_id}", socket_base(server_name), pipe_user(username));
+    let token = match token {
+        Some(token) if !token.is_empty() => token,
+        _ => return Ok(format!(r"\\.\pipe\{name}")),
+    };
+    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+    if let Some(c) = token.chars().find(|c| !pipe_name_char(*c)) {
+        return Err(invalid(format!(
+            "{PIPE_TOKEN_ENV} holds {c:?}, which does not go in the name of the server's pipe: \
+             use ASCII letters, digits, '-', '_' and '.' only, or unset it for the default name"
+        )));
+    }
+    let path = format!(r"\\.\pipe\{name}-{token}");
+    let len = path.chars().count();
+    if len > WINDOWS_PIPE_NAME_MAX {
+        return Err(invalid(format!(
+            "the name of the server's pipe would be {len} characters long, and a pipe name holds \
+             at most {WINDOWS_PIPE_NAME_MAX}: use a shorter token ({PIPE_TOKEN_ENV}, {} \
+             characters now) or a shorter server name (SP1_GPU_SERVER_NAME)",
+            token.len()
+        )));
+    }
+    Ok(path)
+}
+
+/// Whether `c` is kept as it is in the user's part of a pipe name, and accepted in its token:
+/// an ASCII letter, a digit, `-`, `_` or `.`. A pipe name may hold more (anything but a
+/// backslash), and nothing here needs it to.
+fn pipe_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
 /// The user part of a pipe name: the user's name, kept to characters a pipe name may hold (the
 /// client and the server it starts read the same `USERNAME`), or `user` without one.
-#[cfg(any(windows, test))]
 fn pipe_user(username: Option<String>) -> String {
     let name: String = username
         .unwrap_or_default()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .map(|c| if pipe_name_char(c) { c } else { '_' })
         .take(64)
         .collect();
     if name.is_empty() {
@@ -462,12 +541,114 @@ mod socket_path_tests {
 
 #[cfg(test)]
 mod pipe_name_tests {
+    use super::{try_socket_path, windows_pipe_path, PIPE_TOKEN_ENV, WINDOWS_PIPE_NAME_MAX};
+
     #[test]
     fn the_pipe_names_the_user_in_characters_a_pipe_name_may_hold() {
         assert_eq!(super::pipe_user(Some("prover".into())), "prover");
         assert_eq!(super::pipe_user(Some(r"a\b c".into())), "a_b_c");
         assert_eq!(super::pipe_user(None), "user");
         assert_eq!(super::pipe_user(Some(String::new())), "user");
+    }
+
+    fn user() -> Option<String> {
+        Some("prover".to_string())
+    }
+
+    /// With no token the pipe has the name it always had, the same at every start.
+    #[test]
+    fn the_default_name_is_the_servers_the_users_and_the_devices() {
+        let path = |token, name, id| windows_pipe_path(token, name, user(), id).unwrap();
+        assert_eq!(path(None, None, 0), r"\\.\pipe\sp1-cuda-prover-0");
+        assert_eq!(path(None, Some("sp1-gpu-server"), 1), r"\\.\pipe\sp1-cuda-prover-1");
+        assert_eq!(
+            path(None, Some("sp1-gpu-server-hip"), 2),
+            r"\\.\pipe\sp1-gpu-server-hip-prover-2"
+        );
+        // An empty variable is no token.
+        assert_eq!(path(Some(""), None, 3), r"\\.\pipe\sp1-cuda-prover-3");
+        assert_eq!(windows_pipe_path(None, None, None, 0).unwrap(), r"\\.\pipe\sp1-cuda-user-0");
+    }
+
+    /// A token ends the name, so two starts with two tokens listen on two names, and a name made
+    /// without the token, or with another, is not the server's.
+    #[test]
+    fn a_token_ends_the_name() {
+        let path = |token, name| windows_pipe_path(Some(token), name, user(), 4).unwrap();
+        assert_eq!(
+            path("3f9a0c5e77b1d2486a0e9c4d1b7f5a23", None),
+            r"\\.\pipe\sp1-cuda-prover-4-3f9a0c5e77b1d2486a0e9c4d1b7f5a23"
+        );
+        assert_eq!(
+            path("A-b_c.9", Some("sp1-gpu-server-sycl")),
+            r"\\.\pipe\sp1-gpu-server-sycl-prover-4-A-b_c.9"
+        );
+        assert_ne!(path("0000", None), path("0001", None));
+        assert_ne!(path("0000", None), windows_pipe_path(None, None, user(), 4).unwrap());
+    }
+
+    /// Only what is safe in a pipe's name whatever reads it: a backslash would name another pipe,
+    /// and nothing else is needed. The error names the variable and the character, not the token.
+    #[test]
+    fn a_token_with_another_character_is_refused() {
+        for (token, bad) in [
+            (r"abc\def", '\\'),
+            ("abc/def", '/'),
+            ("abc def", ' '),
+            ("abc\0def", '\0'),
+            ("abc:def", ':'),
+            ("abc*", '*'),
+            ("%TEMP%", '%'),
+            ("tok\u{e9}n", '\u{e9}'),
+            ("\u{ff21}bc", '\u{ff21}'),
+        ] {
+            let e = windows_pipe_path(Some(token), None, user(), 0).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{token:?}");
+            let e = e.to_string();
+            assert!(e.contains(PIPE_TOKEN_ENV) && e.contains(&format!("{bad:?}")), "{e}");
+            assert!(!e.contains(token), "the token is repeated: {e}");
+        }
+    }
+
+    /// The longest name that fits is used; one character more is an error that says so, and does
+    /// not repeat the token.
+    #[test]
+    fn a_name_a_pipe_cannot_have_is_refused() {
+        // `\\.\pipe\sp1-cuda-prover-0-` is 27 characters.
+        let fits = "t".repeat(WINDOWS_PIPE_NAME_MAX - 27);
+        let path = windows_pipe_path(Some(&fits), None, user(), 0).unwrap();
+        assert_eq!(path.chars().count(), WINDOWS_PIPE_NAME_MAX);
+        let over = format!("{fits}t");
+        let e = windows_pipe_path(Some(&over), None, user(), 0).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        let e = e.to_string();
+        assert!(e.contains(&format!("{} characters long", WINDOWS_PIPE_NAME_MAX + 1)), "{e}");
+        assert!(e.contains(&format!("at most {WINDOWS_PIPE_NAME_MAX}")), "{e}");
+        assert!(e.contains(PIPE_TOKEN_ENV) && !e.contains(&over), "{e}");
+        // A longer device number or server name counts too.
+        assert!(windows_pipe_path(Some(&fits), None, user(), 10).is_err());
+        assert!(windows_pipe_path(Some(&fits), Some("sp1-gpu-server-hip"), user(), 0).is_err());
+        // 128 random bits in hexadecimal fit beside the longest names there are.
+        let token = "f".repeat(32);
+        let name = Some("zkminer-confined-sp1-gpu-server-metal");
+        let user = Some("u".repeat(300));
+        assert!(windows_pipe_path(Some(&token), name, user, u32::MAX).is_ok());
+    }
+
+    /// The variable is read on Windows, where the token ends the name; a Unix socket has none.
+    /// The only test here that sets it, and to a token that can be used, so that a test reading
+    /// the path meanwhile still gets one.
+    #[test]
+    fn the_token_variable_is_read_on_windows() {
+        std::env::set_var(PIPE_TOKEN_ENV, "0123abcd.token");
+        let path = try_socket_path(3);
+        std::env::remove_var(PIPE_TOKEN_ENV);
+        if cfg!(windows) {
+            let path = path.unwrap();
+            assert!(path.to_string_lossy().ends_with("-3-0123abcd.token"), "{}", path.display());
+        } else if let Ok(path) = path {
+            assert!(!path.to_string_lossy().contains("0123abcd.token"), "{}", path.display());
+        }
     }
 }
 

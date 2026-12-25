@@ -25,8 +25,25 @@ To keep the socket out of their reach altogether, set `SP1_GPU_SERVER_SOCKET_DIR
 only you can write to (the server inherits it from the client that starts it, as it does
 `SP1_GPU_SERVER_NAME`). It must be an absolute path, and short enough for
 `<directory>/<name>-<device>.sock` to fit the address of a Unix socket (107 bytes on Linux, 103 on
-macOS): otherwise the client and the server stop with an error instead of using `/tmp`. Windows uses
-a named pipe and does not read the variable.
+macOS): otherwise the client and the server stop with an error instead of using `/tmp`. Windows
+does not read the variable.
+
+On Windows the socket is a named pipe, `\\.\pipe\sp1-cuda-<user>-<device>` (or
+`\\.\pipe\<name>-<user>-<device>`). Pipe names are shared by every process of the machine, and any
+process may create one that does not exist yet, so:
+
+- the pipe is created for the user the server runs as and the system only: another user can neither
+  open it nor add an instance of its own to it;
+- the client uses the pipe only if the server it started is the process serving it;
+- the server must be the first to create its pipe, and stops when the name is already taken. With
+  the default name, the same at every start, another process can keep the server from starting
+  that way.
+
+To give the server a name nobody can know beforehand, set `SP1_GPU_SERVER_PIPE_TOKEN` before each
+server start to a value drawn at random (the server inherits it from the client that starts it):
+the pipe is then `\\.\pipe\<name>-<user>-<device>-<token>`. The token may hold ASCII letters,
+digits, `-`, `_` and `.`, and the whole name at most 256 characters: otherwise the client and the
+server stop with an error instead of using the default name. Unix does not read the variable.
 
 ---
 
