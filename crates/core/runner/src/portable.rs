@@ -2,7 +2,7 @@
 use hashbrown::HashMap;
 use sp1_core_executor::{
     with_output_consumers, ExecutionError, MinimalExecutorEnum, OutputConsumers, Program,
-    UnsafeMemory, DEFAULT_MEMORY_LIMIT,
+    Provability, UnsafeMemory, DEFAULT_MEMORY_LIMIT,
 };
 use sp1_jit::{MemValue, TraceChunkRaw};
 use std::sync::Arc;
@@ -67,6 +67,17 @@ impl MinimalExecutorRunner {
     #[must_use]
     pub fn deferred_proofs_digest(&self) -> Option<[u32; sp1_jit::DEFERRED_PROOFS_DIGEST_WORDS]> {
         Some(self.inner.deferred_proofs_digest())
+    }
+
+    /// zk-miner: whether the run so far can be proven: the first reason the portable executor
+    /// noted it cannot (see `MinimalExecutor::unprovable`), or provable. The native runner does
+    /// not check.
+    #[must_use]
+    pub fn provability(&self) -> Provability {
+        match self.inner.unprovable() {
+            Some(reason) => Provability::Unprovable(reason.to_string()),
+            None => Provability::Provable,
+        }
     }
 
     /// Redirect guest output to the configured channels.

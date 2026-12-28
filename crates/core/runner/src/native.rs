@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE, Engine};
 use sp1_core_executor::{
     publish_output_line, ExecutionError, MinimalTranspiler, Opcode, OutputConsumers, Program,
-    UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
+    Provability, UnsafeMemory, DEFAULT_MEMORY_LIMIT, DEFAULT_TRACE_CHUNK_SLOTS,
 };
 use sp1_core_executor_runner_binary::{Input, Output};
 use sp1_jit::{
@@ -113,6 +113,12 @@ impl MinimalExecutorRunner {
     #[must_use]
     pub fn deferred_proofs_digest(&self) -> Option<[u32; sp1_jit::DEFERRED_PROOFS_DIGEST_WORDS]> {
         None
+    }
+
+    /// zk-miner: the native executor does not check whether the run can be proven.
+    #[must_use]
+    pub fn provability(&self) -> Provability {
+        Provability::NotTracked
     }
 
     /// Redirect guest output to the configured channels.

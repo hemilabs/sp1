@@ -1,6 +1,8 @@
 use sp1_jit::{Interrupt, SyscallContext};
 use sp1_primitives::consts::{PROT_READ, PROT_WRITE};
 
+use crate::minimal::unprovable;
+
 pub(crate) unsafe fn sha256_extend(
     ctx: &mut impl SyscallContext,
     arg1: u64,
@@ -35,6 +37,12 @@ pub(crate) unsafe fn sha256_extend(
 
         // Read w[i-7].
         let w_i_minus_7 = ctx.mr_without_prot(w_ptr + (i - 7) as u64 * 8);
+
+        // zk-miner: the AIR requires the top 32 bits of every word it reads to be zero; the
+        // executor drops them. Every word of w[0..16] is read, and the words written are 32-bit.
+        if (w_i_minus_15 | w_i_minus_2 | w_i_minus_16 | w_i_minus_7) >> 32 != 0 {
+            ctx.note_unprovable(unprovable::SHA_WORD);
+        }
 
         // Compute `w_i`.
         let w_i =

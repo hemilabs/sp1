@@ -42,6 +42,51 @@ pub struct ExecutionReport {
     /// `None` when the executor did not keep it (the native executor, or a report of one chunk).
     #[serde(default)]
     pub deferred_proofs_digest: Option<[u32; 8]>,
+    /// zk-miner: whether the run can be proven, as far as the executor checked: a guest can execute
+    /// cleanly and still do something the prover rejects (see [`Provability::Unprovable`]).
+    /// [`Provability::NotTracked`] when the executor did not check (the native executor, or a
+    /// report of one gas chunk).
+    #[serde(default)]
+    pub provability: Provability,
+}
+
+/// zk-miner: whether an execution can be proven, as far as the executor that ran it checked.
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Provability {
+    /// The executor did not check (the native executor, or a report of one gas chunk).
+    #[default]
+    NotTracked,
+    /// The executor checked and found nothing that rules out a proof.
+    Provable,
+    /// The run executed, but its proof must fail, for this reason (the first the executor noted;
+    /// see `sp1_core_executor::unprovable`).
+    Unprovable(String),
+}
+
+impl Provability {
+    /// The reason the run cannot be proven, if the executor noted one.
+    #[must_use]
+    pub fn unprovable_reason(&self) -> Option<&str> {
+        match self {
+            Self::Unprovable(reason) => Some(reason),
+            Self::NotTracked | Self::Provable => None,
+        }
+    }
+}
+
+impl AddAssign for Provability {
+    /// A sum is unprovable once a part is (the left part's reason first), provable if a part was
+    /// checked, and not tracked only when no part was.
+    fn add_assign(&mut self, rhs: Self) {
+        let keep = match self {
+            Self::Unprovable(_) => true,
+            Self::Provable => !matches!(rhs, Self::Unprovable(_)),
+            Self::NotTracked => false,
+        };
+        if !keep {
+            *self = rhs;
+        }
+    }
 }
 
 impl ExecutionReport {
@@ -122,6 +167,8 @@ impl AddAssign for ExecutionReport {
         if rhs.deferred_proofs_digest.is_some() {
             self.deferred_proofs_digest = rhs.deferred_proofs_digest;
         }
+        // Once a part is unprovable, the whole run is.
+        self.provability += rhs.provability;
     }
 }
 
@@ -205,5 +252,52 @@ mod tests {
         let bin: ExecutionReport =
             bincode::deserialize(&bincode::serialize(&report).expect("ser")).expect("de");
         assert_eq!(report, bin);
+    }
+
+    /// zk-miner: a part that noted a reason the run cannot be proven marks the sum, whatever the
+    /// order, and the first part's reason is kept.
+    #[test]
+    fn an_unprovable_part_survives_a_sum() {
+        use Provability::{NotTracked, Provable, Unprovable};
+        let part = |provability| ExecutionReport { provability, ..Default::default() };
+        let no = || Unprovable("no".to_string());
+        let other = || Unprovable("other".to_string());
+        for (a, b, sum) in [
+            (NotTracked, NotTracked, NotTracked),
+            (no(), Provable, no()),
+            (Provable, no(), no()),
+            (NotTracked, no(), no()),
+            (no(), NotTracked, no()),
+            (no(), other(), no()),
+            (other(), no(), other()),
+            (Provable, NotTracked, Provable),
+            (NotTracked, Provable, Provable),
+            (Provable, Provable, Provable),
+        ] {
+            let mut total = part(a.clone());
+            total += part(b.clone());
+            assert_eq!(total.provability, sum, "{a:?} + {b:?}");
+        }
+    }
+
+    /// zk-miner: the three states survive both formats (a JSON `null` would merge two of them),
+    /// and a report serialized before the field existed reads as not tracked.
+    #[test]
+    fn provability_round_trips() {
+        for provability in
+            [Provability::NotTracked, Provability::Provable, Provability::Unprovable("x".into())]
+        {
+            let report = ExecutionReport { provability, ..populated_report() };
+            let json: ExecutionReport =
+                serde_json::from_str(&serde_json::to_string(&report).expect("ser")).expect("de");
+            assert_eq!(report, json);
+            let bin: ExecutionReport =
+                bincode::deserialize(&bincode::serialize(&report).expect("ser")).expect("de");
+            assert_eq!(report, bin);
+        }
+        let mut old = serde_json::to_value(populated_report()).expect("ser");
+        old.as_object_mut().expect("object").remove("provability");
+        let old: ExecutionReport = serde_json::from_value(old).expect("de");
+        assert_eq!(old.provability, Provability::NotTracked);
     }
 }

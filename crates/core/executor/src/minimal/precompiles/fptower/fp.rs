@@ -4,7 +4,8 @@ use sp1_jit::{Interrupt, SyscallContext};
 use sp1_primitives::consts::u64_to_u32;
 use typenum::Unsigned;
 
-use crate::events::FieldOperation;
+use super::field_op_fails;
+use crate::{events::FieldOperation, minimal::unprovable};
 
 pub(crate) unsafe fn fp_op_syscall<P: FpOpField>(
     ctx: &mut impl SyscallContext,
@@ -34,8 +35,13 @@ pub(crate) unsafe fn fp_op_syscall<P: FpOpField>(
     let y_32 = u64_to_u32(ctx.mr_slice_without_prot(y_ptr, num_words));
 
     let modulus = &BigUint::from_bytes_le(P::MODULUS);
-    let a = BigUint::from_slice(&x_32) % modulus;
-    let b = BigUint::from_slice(&y_32) % modulus;
+    let (a, b) = (BigUint::from_slice(&x_32), BigUint::from_slice(&y_32));
+    // zk-miner: the executor reduces the inputs, the AIR's trace generation does not.
+    if field_op_fails(&a, &b, modulus, op, 8 * num_words) {
+        ctx.note_unprovable(unprovable::FIELD_OPERATION);
+    }
+    let a = a % modulus;
+    let b = b % modulus;
 
     let result = match op {
         FieldOperation::Add => (a + b) % modulus,

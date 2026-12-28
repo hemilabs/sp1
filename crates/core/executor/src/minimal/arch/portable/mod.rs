@@ -22,11 +22,13 @@ use std::{
 #[cfg(feature = "profiling")]
 use hashbrown::HashMap;
 
-use hashbrown::HashMap as HBHashMap;
+use hashbrown::{HashMap as HBHashMap, HashSet as HBHashSet};
 use rrs_lib::process_instruction;
 
 use crate::{
-    disassembler::InstructionTranspiler, memory::MAX_LOG_ADDR, minimal::ecall::ecall_handler,
+    disassembler::InstructionTranspiler,
+    memory::MAX_LOG_ADDR,
+    minimal::{ecall::ecall_handler, unprovable},
     ExecutionError, ExecutionMode, Instruction, Opcode, Program, Register, SyscallCode,
     CLK_INC as CLK_INC_32, HALT_PC, PC_INC as PC_INC_32,
 };
@@ -92,6 +94,21 @@ pub struct MinimalExecutor<M: ExecutionMode> {
     /// all zero unless it verified another SP1 proof (`verify_sp1_proof`), whose proofs the prover
     /// must then supply.
     deferred_proofs_digest: [u32; DEFERRED_PROOFS_DIGEST_WORDS],
+    /// zk-miner: the `COMMIT` and `COMMIT_DEFERRED_PROOFS` word indices written so far, one bit
+    /// each.
+    public_value_digest_written: u8,
+    deferred_proofs_digest_written: u8,
+    /// zk-miner: the first reason the run cannot be proven (see [`Self::unprovable`]), `None`
+    /// while nothing rules a proof out.
+    unprovable: Option<&'static str>,
+    /// zk-miner: words a precompile accessed that no load, store, hint word or the image accounts
+    /// for (yet). The prover initializes and finalizes only those (the splicing VM does not count
+    /// a precompile's accesses as touching memory), so one left at the end makes the global memory
+    /// argument fail.
+    precompile_only_words: HBHashSet<u64>,
+    /// zk-miner: words only a `HINT_READ`'s trailing zero has written, which the prover does not
+    /// initialize either.
+    trailing_zero_words: HBHashSet<u64>,
     hints: Vec<(u64, Vec<u8>)>,
     maybe_unconstrained: Option<UnconstrainedCtx>,
     debug_sender: Option<mpsc::SyncSender<Option<debug::State>>>,
@@ -137,18 +154,21 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     }
 
     fn mr_without_prot(&mut self, addr: u64) -> u64 {
+        self.note_precompile_access(addr);
         let mem_value = self.memory.get_mut(addr);
         if self.traces.is_some() {
             unsafe {
                 self.traces.as_mut().unwrap_unchecked().extend(&[*mem_value]);
             }
-
-            mem_value.clk = self.clk;
         }
+        // zk-miner: stamped even without a trace, so a word a precompile has read is never taken for
+        // one no proven access has touched (see `mw_hint`).
+        mem_value.clk = self.clk;
         mem_value.value
     }
 
     fn mw_without_prot(&mut self, addr: u64, val: u64) {
+        self.note_precompile_access(addr);
         let mem_value = self.memory.get_mut(addr);
         if self.traces.is_some() {
             unsafe {
@@ -169,13 +189,15 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     fn mr_slice_without_prot(&mut self, addr: u64, len: usize) -> impl IntoIterator<Item = &u64> {
         let len = len as u64;
         for i in 0..len {
+            self.note_precompile_access(addr + i * 8);
             let mem_value = self.memory.get_mut(addr + i * 8);
             if self.traces.is_some() {
                 unsafe {
                     self.traces.as_mut().unwrap_unchecked().extend(&[*mem_value]);
                 }
-                mem_value.clk = self.clk;
             }
+            // zk-miner: stamped even without a trace, as in `mr_without_prot`.
+            mem_value.clk = self.clk;
         }
 
         (addr..addr + len * 8).step_by(8).map(|addr| unsafe {
@@ -187,6 +209,7 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     fn mr_slice_unsafe(&mut self, addr: u64, len: usize) -> impl IntoIterator<Item = &u64> {
         let len = len as u64;
         for i in 0..len {
+            self.note_precompile_access(addr + i * 8);
             let mem_value = self.memory.get_mut(addr + i * 8);
             if self.traces.is_some() {
                 unsafe {
@@ -338,7 +361,41 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     }
 
     fn mw_hint(&mut self, addr: u64, val: u64) {
+        // zk-miner: the proof takes a hint word as the word's initial value, so the word must not
+        // have been accessed yet (a stamped clk), nor hold an image word other than the hint (the
+        // image is initialized apart from the hints). A word only an earlier hint wrote is
+        // re-initialized with the later hint, as the proof does.
+        if let Some(prev) = self.memory.get(addr).copied() {
+            if prev.clk != 0 || (prev.value != val && self.program.memory_image.contains_key(&addr))
+            {
+                self.note_unprovable(unprovable::HINT_OVERWRITE);
+            }
+        }
+        self.note_memory_touched(addr);
         self.memory.insert(addr, MemValue { clk: 0, value: val });
+    }
+
+    fn mw_hint_trailing_zero(&mut self, addr: u64) {
+        // zk-miner: the proof initializes this word from the image or from an earlier hint's word,
+        // never from this zero, so the zero must be what the word already holds. Honest reads land
+        // it on memory nothing has touched, or on the previous read's trailing zero (the embedded
+        // input region is consecutive).
+        match self.memory.get(addr) {
+            Some(prev) if prev.clk != 0 || prev.value != 0 => {
+                self.note_unprovable(unprovable::HINT_OVERWRITE);
+            }
+            Some(_) => {}
+            None => {
+                self.trailing_zero_words.insert(addr);
+            }
+        }
+        self.memory.insert(addr, MemValue { clk: 0, value: 0 });
+    }
+
+    fn note_unprovable(&mut self, reason: &'static str) {
+        if self.unprovable.is_none() {
+            self.unprovable = Some(reason);
+        }
     }
 
     fn bump_memory_clk(&mut self) {
@@ -350,21 +407,20 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     }
 
     fn set_deferred_proofs_digest_word(&mut self, word_idx: u64, digest_word: u32) {
-        // An index past the digest is the guest's own (a raw ecall): ignored, never a panic.
-        if let Some(word) =
-            usize::try_from(word_idx).ok().and_then(|i| self.deferred_proofs_digest.get_mut(i))
-        {
-            *word = digest_word;
+        // An index past the digest, or one already written, is the guest's own (a raw ecall): noted
+        // as unprovable, never a panic. The first write is kept.
+        match commit_slot(&mut self.deferred_proofs_digest_written, word_idx) {
+            Some(i) => self.deferred_proofs_digest[i] = digest_word,
+            None => self.note_unprovable(unprovable::COMMIT_INDEX),
         }
     }
 
     fn set_public_value_digest_word(&mut self, word_idx: u64, digest_word: u32) {
-        let idx = word_idx as usize;
-        debug_assert!(
-            idx < PUBLIC_VALUE_DIGEST_WORDS,
-            "public value digest word index out of bounds: {idx}"
-        );
-        self.public_value_digest[idx] = digest_word;
+        // As above: a raw ecall past the digest panicked here (index out of bounds).
+        match commit_slot(&mut self.public_value_digest_written, word_idx) {
+            Some(i) => self.public_value_digest[i] = digest_word,
+            None => self.note_unprovable(unprovable::COMMIT_INDEX),
+        }
     }
 
     fn is_unconstrained(&self) -> bool {
@@ -532,6 +588,11 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
             stream_bytes: 0,
             public_value_digest: [0; PUBLIC_VALUE_DIGEST_WORDS],
             deferred_proofs_digest: [0; DEFERRED_PROOFS_DIGEST_WORDS],
+            public_value_digest_written: 0,
+            deferred_proofs_digest_written: 0,
+            unprovable: None,
+            precompile_only_words: HBHashSet::new(),
+            trailing_zero_words: HBHashSet::new(),
             hints: Vec::new(),
             maybe_unconstrained: None,
             debug_sender: None,
@@ -549,6 +610,11 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
             _mode: PhantomData,
         };
         result.maybe_setup_profiler();
+        // zk-miner: without `mprotect`, every user-mode chip asserts it has no real row, so no
+        // instruction of an untrusted-program ELF can be proven.
+        if result.program.enable_untrusted_programs && !cfg!(feature = "mprotect") {
+            result.note_unprovable(unprovable::UNTRUSTED_PROGRAM);
+        }
         result
     }
 
@@ -690,6 +756,68 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
     #[must_use]
     pub fn deferred_proofs_digest(&self) -> [u32; DEFERRED_PROOFS_DIGEST_WORDS] {
         self.deferred_proofs_digest
+    }
+
+    /// zk-miner: the first reason this run cannot be proven (one of the constants in
+    /// [`crate::unprovable`]), or `None` if none was noted. Such a run executes as it would
+    /// otherwise, never panicking for the reason, but its proof fails: it does something the AIR or
+    /// the prover's trace generation rejects and this executor does not (a commit past the digest,
+    /// a misaligned pc, a pointer below `2^16`, ...). Unconstrained blocks are not proven, and are
+    /// not checked. A precompile access to memory nothing else touches counts only while no later
+    /// load, store or hint touches it, so the answer is final once the run has halted.
+    #[must_use]
+    pub fn unprovable(&self) -> Option<&'static str> {
+        self.unprovable.or_else(|| {
+            (!self.precompile_only_words.is_empty()).then_some(unprovable::PRECOMPILE_ONLY_MEMORY)
+        })
+    }
+
+    /// zk-miner: note a precompile's access to `addr` (before it creates the word): a word that
+    /// does not exist yet, or that only a trailing hint zero wrote, is one the prover will not
+    /// initialize unless a load, store or hint word touches it too.
+    #[inline]
+    fn note_precompile_access(&mut self, addr: u64) {
+        if self.maybe_unconstrained.is_none()
+            && (self.memory.get(addr).is_none() || self.trailing_zero_words.contains(&addr))
+        {
+            self.precompile_only_words.insert(addr);
+        }
+    }
+
+    /// zk-miner: a load, store or hint word touched `addr`, so the prover initializes it.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn note_memory_touched(&mut self, addr: u64) {
+        if self.maybe_unconstrained.is_none() {
+            if !self.precompile_only_words.is_empty() {
+                self.precompile_only_words.remove(&addr);
+            }
+            if !self.trailing_zero_words.is_empty() {
+                self.trailing_zero_words.remove(&addr);
+            }
+        }
+    }
+
+    /// zk-miner: note a pc the program chip cannot answer: not a multiple of four past the program
+    /// base (`Program::fetch` rounds it down). A pc below the base fails to fetch.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn check_pc(&mut self) {
+        if self.maybe_unconstrained.is_none()
+            && self.pc.checked_sub(self.program.pc_base).is_some_and(|off| off % 4 != 0)
+        {
+            self.note_unprovable(unprovable::MISALIGNED_PC);
+        }
+    }
+
+    /// zk-miner: note a load or store address the AIR's address range excludes: below `2^16` (the
+    /// registers' guard) or at or above `2^48`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn check_memory_address(&mut self, addr: u64) {
+        if self.maybe_unconstrained.is_none() && !(1 << 16..1 << 48).contains(&addr) {
+            self.note_unprovable(unprovable::MEMORY_ADDRESS);
+        }
     }
 
     /// zk-miner: stop execution with [`ExecutionError::ExceededCycleLimit`] once this many
@@ -842,6 +970,8 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         let base = self.registers[rs1 as usize];
         let addr = base.wrapping_add(imm_offset);
         let aligned_addr = addr & !0b111;
+        self.check_memory_address(addr);
+        self.note_memory_touched(aligned_addr);
 
         let mem_value = self.memory.get_mut(aligned_addr);
         if self.traces.is_some() && self.maybe_unconstrained.is_none() {
@@ -865,6 +995,8 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         let base = self.registers[rs2 as usize];
         let addr = base.wrapping_add(imm_offset);
         let aligned_addr = addr & !0b111;
+        self.check_memory_address(addr);
+        self.note_memory_touched(aligned_addr);
 
         let last_value = self.mem_read_untracked(aligned_addr);
         let value = store_value(instruction.opcode, src, addr, last_value);
@@ -1164,6 +1296,7 @@ macro_rules! impl_execute_chunk {
 impl MinimalExecutor<crate::SupervisorMode> {
     impl_execute_chunk!();
     fn execute_instruction(&mut self) -> bool {
+        self.check_pc();
         let program = self.program.clone();
         let instruction = program.fetch(self.pc).unwrap();
         self.maybe_debug_and_profile();
@@ -1273,6 +1406,7 @@ impl MinimalExecutor<crate::UserMode> {
 
     fn execute_instruction(&mut self) -> bool {
         self.maybe_debug_and_profile();
+        self.check_pc();
 
         let mut interrupt = None;
         self.next_pc = self.pc.wrapping_add(PC_INC);
@@ -1500,4 +1634,16 @@ impl UnsafeMemory {
         let memory = self.memory.as_ref();
         memory.get_raw(addr).copied().unwrap_or_default()
     }
+}
+
+/// zk-miner: the digest word `word_idx` names, marking it written in `written`; `None` when it is
+/// past the digest's eight words or was written before.
+fn commit_slot(written: &mut u8, word_idx: u64) -> Option<usize> {
+    let i = usize::try_from(word_idx).ok().filter(|&i| i < 8)?;
+    let bit = 1u8 << i;
+    if *written & bit != 0 {
+        return None;
+    }
+    *written |= bit;
+    Some(i)
 }

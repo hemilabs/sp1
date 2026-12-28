@@ -1,10 +1,17 @@
+use num::BigUint;
 use sp1_curves::{
     curve25519_dalek::CompressedEdwardsY,
-    edwards::{ed25519::decompress, WORDS_FIELD_ELEMENT},
+    edwards::{
+        ed25519::{decompress, Ed25519BaseField},
+        WORDS_FIELD_ELEMENT,
+    },
+    params::FieldParameters,
     COMPRESSED_POINT_BYTES,
 };
 use sp1_jit::{Interrupt, SyscallContext};
 use sp1_primitives::consts::{bytes_to_words_le, words_to_bytes_le};
+
+use crate::minimal::unprovable;
 
 pub unsafe fn edwards_decompress_syscall(
     ctx: &mut impl SyscallContext,
@@ -25,6 +32,12 @@ pub unsafe fn edwards_decompress_syscall(
         ctx.mr_slice_without_prot(slice_ptr + (COMPRESSED_POINT_BYTES as u64), WORDS_FIELD_ELEMENT);
     let y_bytes: [u8; COMPRESSED_POINT_BYTES] = words_to_bytes_le(y);
     ctx.bump_memory_clk();
+
+    // zk-miner: the AIR range checks the whole stored y below the modulus; the executor drops bit
+    // 255 and reduces the rest.
+    if BigUint::from_bytes_le(&y_bytes) >= Ed25519BaseField::modulus() {
+        ctx.note_unprovable(unprovable::ED_DECOMPRESS_Y);
+    }
 
     // Copy bytes into another array so we can modify the last byte and make CompressedEdwardsY,
     // which we'll use to compute the expected X.

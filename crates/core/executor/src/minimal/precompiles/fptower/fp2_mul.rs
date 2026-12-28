@@ -2,6 +2,9 @@ use num::BigUint;
 use sp1_curves::{params::NumWords, weierstrass::FpOpField};
 use sp1_jit::{Interrupt, SyscallContext};
 use sp1_primitives::consts::u64_to_u32;
+
+use super::field_op_fails;
+use crate::{events::FieldOperation, minimal::unprovable};
 use typenum::Unsigned;
 
 pub(crate) unsafe fn fp2_mul_syscall<P: FpOpField>(
@@ -37,6 +40,13 @@ pub(crate) unsafe fn fp2_mul_syscall<P: FpOpField>(
     let bc0 = &BigUint::from_slice(bc0);
     let bc1 = &BigUint::from_slice(bc1);
     let modulus = &BigUint::from_bytes_le(P::MODULUS);
+    // zk-miner: the AIR's trace generation multiplies the raw components (each product's quotient
+    // by the modulus must fit the limbs); it subtracts and adds only reduced products.
+    let limb_bytes = 8 * num_words / 2;
+    let mul = |a, b| field_op_fails(a, b, modulus, FieldOperation::Mul, limb_bytes);
+    if mul(ac0, bc0) || mul(ac1, bc1) || mul(ac0, bc1) || mul(ac1, bc0) {
+        ctx.note_unprovable(unprovable::FIELD_OPERATION);
+    }
 
     #[allow(clippy::match_bool)]
     let c0 = match (ac0 * bc0) % modulus < (ac1 * bc1) % modulus {

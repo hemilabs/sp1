@@ -5,6 +5,8 @@ mod span;
 #[cfg(test)]
 mod test;
 mod zerocheck_unit_test;
+#[cfg(test)]
+mod zkminer_unprovable;
 
 pub use logger::*;
 pub use prove::*;

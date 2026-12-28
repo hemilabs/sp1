@@ -102,6 +102,18 @@ pub trait SyscallContext {
     /// Write a hint to memory, which is like setting uninitialized memory to a nonzero value.
     /// The clk will be set to 0, just like for uninitialized memory.
     fn mw_hint(&mut self, addr: u64, val: u64);
+    /// zk-miner: write the zero word `HINT_READ` stores after a hint whose length is a multiple of
+    /// eight. The proof's memory initialization leaves this word out, so the portable executor
+    /// checks it apart from the hint's own words; the default writes it as any hint word.
+    fn mw_hint_trailing_zero(&mut self, addr: u64) {
+        self.mw_hint(addr, 0);
+    }
+    /// zk-miner: note that the run cannot be proven, for `reason` (the first reason is kept). The
+    /// default keeps nothing (the JIT context does not track it); the portable executor keeps it so
+    /// a caller can refuse a guest that executes cleanly but whose proof must fail.
+    fn note_unprovable(&mut self, reason: &'static str) {
+        let _ = reason;
+    }
     /// Used for precompiles that access memory, that need to bump the clk.
     /// This increment is local to the precompile, and does not affect the number of cycles
     /// the precompile itself takes up.
