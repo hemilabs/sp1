@@ -277,6 +277,20 @@ pub const WINDOWS_PIPE_NAME_MAX: usize = 256;
 /// hold, where a client that set one does not look for it.
 pub const SOCKET_FROM_ENV_CAPABILITY: &str = "socket-from-env";
 
+/// The line `sp1-gpu-server --capabilities` lists for a server whose failed proofs carry a typed
+/// cause (`sp1_prover::worker::ProofFailed`'s wire form, read with
+/// [`crate::CudaClientError::server_error_payload`]).
+pub const FAILURE_CAUSE_CAPABILITY: &str = "failure-cause-v1";
+
+/// The line `sp1-gpu-server --capabilities` lists for a server that also prints one
+/// `setting=NAME=VALUE` line ([`PROVING_SETTING_PREFIX`]) per operator setting in its
+/// environment that changes how a proof is cut or checked (the shard tier, device trace
+/// generation, the compress arity, intermediate verification, the shard self-checks).
+pub const PROVING_SETTINGS_CAPABILITY: &str = "proving-settings-v1";
+
+/// The prefix of a `--capabilities` line that reports a proving setting.
+pub const PROVING_SETTING_PREFIX: &str = "setting=";
+
 /// The directory of the server's socket on Unix when [`SOCKET_DIR_ENV`] names none.
 const DEFAULT_SOCKET_DIR: &str = "/tmp";
 
