@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use slop_futures::pipeline::TaskJoinError;
+use sp1_core_executor::ExecutionError;
 use sp1_core_machine::riscv::RiscvAir;
 use sp1_hypercube::{prover::ProverSemaphore, Machine};
 use sp1_primitives::SP1Field;
@@ -137,7 +138,7 @@ impl<C: SP1ProverComponents> SP1LocalNodeBuilder<C> {
                         async move { run_worker.controller().run(task).await }.instrument(span),
                     )
                     .await;
-                    let status = execution_task_status("Controller", result);
+                    let status = execution_task_status("Controller", &request.context.proof_id, result);
 
                     // Complete the task, as failed if it failed: whoever waits on it must not
                     // go on to read outputs that were never written.
@@ -181,7 +182,7 @@ impl<C: SP1ProverComponents> SP1LocalNodeBuilder<C> {
                                         .instrument(span),
                                 )
                                 .await;
-                                execution_task_status("CoreExecute", result)
+                                execution_task_status("CoreExecute", &request.context.proof_id, result)
                             }
                             Err(e) => {
                                 tracing::error!("CoreExecute: failed to parse request: {e:?}");
@@ -676,8 +677,24 @@ fn task_status<T, E: std::fmt::Debug>(
 /// shards to be proven by the time it fails, and would send them again.
 fn execution_task_status<T>(
     what: &str,
+    proof_id: &ProofId,
     result: Result<Result<T, TaskError>, TaskJoinError>,
 ) -> TaskStatus {
+    match &result {
+        Ok(Err(TaskError::Fatal(e))) => crate::worker::failure::note_from_chain(proof_id, e),
+        Ok(Err(TaskError::Execution(
+            e @ (ExecutionError::CommitLongBeforeHalt() | ExecutionError::Split(_)),
+        ))) => {
+            crate::worker::failure::note(
+                proof_id,
+                crate::worker::ProvingFailure::guest(
+                    crate::worker::FailureStage::Splice,
+                    e.to_string(),
+                ),
+            );
+        }
+        _ => {}
+    }
     match result {
         Ok(Err(TaskError::Retryable(e))) => {
             tracing::error!("{what}: task failed: {:?}", TaskError::Retryable(e));
@@ -724,6 +741,7 @@ impl TaskOutput {
             Ok(Err(TaskError::Fatal(e))) => {
                 tracing::error!("task failed with fatal error: {:?}", e);
                 note_if_out_of_device_memory(&proof_id, &e);
+                crate::worker::failure::note_from_chain(&proof_id, &e);
                 let task_output = TaskOutput {
                     proof_id,
                     task_id,
@@ -875,13 +893,22 @@ mod catching_panics_tests {
             Err::<(), _>(TaskError::Retryable(anyhow::anyhow!("executor child killed")))
         })
         .await;
-        assert_eq!(execution_task_status("test", killed), TaskStatus::FailedRetryable);
+        assert_eq!(
+            execution_task_status("test", &ProofId::new("test"), killed),
+            TaskStatus::FailedRetryable
+        );
         let failed =
             run_catching_panics(async { Err::<(), _>(TaskError::Fatal(anyhow::anyhow!("no"))) })
                 .await;
-        assert_eq!(execution_task_status("test", failed), TaskStatus::FailedFatal);
+        assert_eq!(
+            execution_task_status("test", &ProofId::new("test"), failed),
+            TaskStatus::FailedFatal
+        );
         let finished = run_catching_panics(async { Ok::<(), TaskError>(()) }).await;
-        assert_eq!(execution_task_status("test", finished), TaskStatus::Succeeded);
+        assert_eq!(
+            execution_task_status("test", &ProofId::new("test"), finished),
+            TaskStatus::Succeeded
+        );
     }
 
     /// A wrap handler fails a task that panics, and goes on to run the next.

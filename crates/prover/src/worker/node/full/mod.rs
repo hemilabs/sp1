@@ -340,6 +340,17 @@ impl SP1LocalNode {
                 self.inner.worker_client.subscriber(proof_id.clone()).await?.per_task();
             let status = subscriber.wait_task(task_id).await?;
             let out_of_memory = init::take_out_of_device_memory(&proof_id);
+            // Always taken, on success too (clears it).
+            let failure = crate::worker::failure::take(&proof_id);
+            // A failed proof's shard tasks that are queued or in flight stop at their next phase.
+            // A proof that succeeded needs its flag no more, nor one its caller retries (under
+            // the same id): its tasks keep the set flag they hold, the retry starts afresh.
+            if status != TaskStatus::Succeeded {
+                crate::worker::failure::cancel(&proof_id);
+            }
+            if status != TaskStatus::FailedFatal {
+                crate::worker::failure::forget(&proof_id);
+            }
             match status {
                 TaskStatus::Succeeded => {}
                 TaskStatus::FailedRetryable => {
@@ -351,7 +362,9 @@ impl SP1LocalNode {
                         "controller task failed: out of GPU memory (a device allocation failed)"
                     ))
                 }
-                _ => return Err(anyhow::anyhow!("controller task failed")),
+                // `ProofFailed`'s Display is the whole wire text (closed table); nothing may wrap
+                // it in a context before the server sends it.
+                _ => return Err(anyhow::Error::new(crate::worker::ProofFailed { failure })),
             }
             // The controller submits the shrink-wrap task once the compressed proof is done.
             let final_wrap = match self.inner.worker_client.take_wrap_times(&proof_id) {

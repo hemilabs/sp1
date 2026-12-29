@@ -142,24 +142,32 @@ pub fn emit_globals(
     // Add all the finalize addresses to the touched addresses.
     touched_addresses.extend(minimal_executor.program().memory_image.keys().copied());
 
-    record.global_memory_initialize_events.extend(
-        final_registers
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.timestamp != 0)
-            .map(|(i, _)| MemoryInitializeFinalizeEvent::initialize(i as u64, 0)),
-    );
-
-    record.global_memory_finalize_events.extend(
-        final_registers.iter().enumerate().filter(|(_, e)| e.timestamp != 0).map(|(i, entry)| {
-            MemoryInitializeFinalizeEvent::finalize(i as u64, entry.value, entry.timestamp)
-        }),
-    );
+    // zk-miner: registers: x0 and every register the run touched; a register's own init takes
+    // precedence over a hint or touched word at its address, as in the controller.
+    let registers: Vec<u64> = final_registers
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i == 0 || e.timestamp != 0)
+        .map(|(i, _)| i as u64)
+        .collect();
+    for &i in &registers {
+        let entry = &final_registers[i as usize];
+        record
+            .global_memory_initialize_events
+            .push(MemoryInitializeFinalizeEvent::initialize(i, 0));
+        record.global_memory_finalize_events.push(MemoryInitializeFinalizeEvent::finalize(
+            i,
+            entry.value,
+            entry.timestamp,
+        ));
+        touched_addresses.remove(&i);
+    }
 
     let hint_init_events: Vec<MemoryInitializeFinalizeEvent> = minimal_executor
         .hints()
         .iter()
         .flat_map(|(addr, value)| chunked_memory_init_events(*addr, value))
+        .filter(|event| !registers.contains(&event.addr))
         .collect::<Vec<_>>();
     let hint_addrs = hint_init_events.iter().map(|event| event.addr).collect::<HashSet<_>>();
 

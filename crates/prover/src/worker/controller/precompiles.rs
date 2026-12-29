@@ -3,7 +3,9 @@ use std::sync::Arc;
 use futures::StreamExt;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
-use sp1_core_executor::{ExecutionRecord, Program, SP1CoreOpts, SplitOpts, SyscallCode};
+use sp1_core_executor::{
+    ExecutionError, ExecutionRecord, Program, SP1CoreOpts, SplitError, SplitOpts, SyscallCode,
+};
 use sp1_hypercube::air::ShardRange;
 use sp1_prover_types::{await_scoped_vec, Artifact, ArtifactClient, ArtifactType, TaskStatus};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -46,15 +48,21 @@ impl DeferredEvents {
         let chunk_data = tokio::task::spawn_blocking(move || {
             let mut chunk_data = Vec::new();
             for (code, events) in record.precompile_events.events.iter() {
-                let threshold = split_opts.syscall_threshold[*code];
+                // zk-miner: codes without events are skipped; a code with events and a
+                // threshold of 0 is a typed error.
+                if events.is_empty() {
+                    continue;
+                }
+                let threshold = split_opts.syscall_threshold_for(*code, events.len())?;
                 for chunk in events.chunks(threshold) {
                     chunk_data.push((*code, chunk.to_vec()));
                 }
             }
-            chunk_data
+            Ok(chunk_data)
         })
         .await
-        .map_err(|e| TaskError::Fatal(e.into()))?;
+        .map_err(|e| TaskError::Fatal(e.into()))?
+        .map_err(|e| TaskError::Execution(ExecutionError::Split(e)))?;
 
         // Create all artifacts in batch (this is cheap - just generates IDs)
         let artifacts =
@@ -108,12 +116,19 @@ impl DeferredEvents {
     }
 
     /// Split the DeferredEvents into multiple TraceData. Similar to `ExecutionRecord::split`.
+    ///
+    /// zk-miner: a code with events and a split threshold of 0 is
+    /// [`SplitError::ZeroSyscallThreshold`]; checked before anything is split.
     pub async fn split(
         &mut self,
         last: bool,
         opts: SplitOpts,
         client: &impl ArtifactClient,
-    ) -> Vec<TraceData> {
+    ) -> Result<Vec<TraceData>, SplitError> {
+        for (code, slices) in &self.0 {
+            let events = slices.iter().map(|s| s.end_idx - s.start_idx).sum();
+            opts.syscall_threshold_for(*code, events)?;
+        }
         let mut shards = Vec::new();
         let keys = self.0.keys().cloned().collect::<Vec<_>>();
         for code in keys {
@@ -180,7 +195,7 @@ impl DeferredEvents {
                 shards.push(TraceData::Precompile(artifacts, code));
             }
         }
-        shards
+        Ok(shards)
     }
 }
 
@@ -189,14 +204,16 @@ pub struct DeferredMessage {
     pub record: Artifact,
 }
 
+/// zk-miner: split errors are typed: [`SplitError::ThresholdTooLow`] if the program's split
+/// options are invalid.
 pub fn precompile_channel(
     program: &Program,
     opts: &SP1CoreOpts,
-) -> (mpsc::UnboundedSender<DeferredMessage>, PrecompileHandler) {
+) -> Result<(mpsc::UnboundedSender<DeferredMessage>, PrecompileHandler), SplitError> {
     let split_opts =
-        SplitOpts::new(opts, program.instructions.len(), program.enable_untrusted_programs);
+        SplitOpts::try_new(opts, program.instructions.len(), program.enable_untrusted_programs)?;
     let (deferred_marker_tx, deferred_marker_rx) = mpsc::unbounded_channel();
-    (deferred_marker_tx, PrecompileHandler { split_opts, deferred_marker_rx })
+    Ok((deferred_marker_tx, PrecompileHandler { split_opts, deferred_marker_rx }))
 }
 
 pub struct PrecompileHandler {
@@ -293,8 +310,10 @@ impl PrecompileHandler {
                             .await;
 
                         deferred_accumulator.append(deferred_events, &artifact_client).await;
-                        let new_shards =
-                            deferred_accumulator.split(false, split_opts, &artifact_client).await;
+                        let new_shards = deferred_accumulator
+                            .split(false, split_opts, &artifact_client)
+                            .await
+                            .map_err(|e| TaskError::Execution(ExecutionError::Split(e)))?;
 
                         for shard in new_shards {
                             let SpawnProveOutput { deferred_message, proof_data } =
@@ -333,7 +352,8 @@ impl PrecompileHandler {
                 let final_shards = deferred_accumulator
                     .split(true, split_opts, &artifact_client)
                     .instrument(tracing::debug_span!("split last"))
-                    .await;
+                    .await
+                    .map_err(|e| TaskError::Execution(ExecutionError::Split(e)))?;
                 for shard in final_shards {
                     let SpawnProveOutput { deferred_message, proof_data } =
                         create_core_proving_task(

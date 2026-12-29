@@ -1,4 +1,5 @@
 pub mod build;
+pub mod complete;
 mod components;
 pub mod recursion;
 pub mod shapes;

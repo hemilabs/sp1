@@ -155,6 +155,20 @@ pub struct ExecutionRecord {
     pub exit_code: u32,
     /// Use optimized `generate_dependencies` for global chip.
     pub global_dependencies_opt: bool,
+    /// zk-miner: the cancel flag of the proof this record is proven for, if any (never
+    /// serialized). A shard prover stops the record's shard once it is set.
+    #[serde(skip)]
+    pub cancel: ProofCancel,
+}
+
+/// zk-miner: a proof's cancel flag, shared by the records of its shards.
+#[derive(Clone, Debug, Default)]
+pub struct ProofCancel(pub Option<Arc<std::sync::atomic::AtomicBool>>);
+
+impl DeepSizeOf for ProofCancel {
+    fn deep_size_of_children(&self, _context: &mut deepsize2::Context) -> usize {
+        0
+    }
 }
 
 /// How many retired records' event buffers are kept for reuse (see [`ExecutionRecord::recycle`]).
@@ -914,6 +928,10 @@ impl MachineRecord for ExecutionRecord {
 
     fn dependencies_in_trace(&self) -> bool {
         self.dependencies_in_trace
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel.0.clone()
     }
 
     fn stats(&self) -> HashMap<String, usize> {

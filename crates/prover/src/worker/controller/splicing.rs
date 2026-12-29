@@ -275,7 +275,7 @@ where
             let _guard = span.enter();
             let mut touched_addresses = CompressedMemory::new();
             let mut touched_pages = CompressedPages::new();
-            let mut splicer = ChunkSplicer {
+            let open_shard = ChunkSplicer {
                 program,
                 nonce: common_prover_input.nonce,
                 opts,
@@ -284,26 +284,8 @@ where
                 splicing_tx: &splicing_tx,
                 touched_addresses: &mut touched_addresses,
                 touched_pages: &mut touched_pages,
-            };
-            let open_shard = match carry {
-                None => splicer.splice(chunk)?,
-                Some(carry) => match carry.join(&chunk) {
-                    Some(joined) => {
-                        // The joined trace holds a copy: free the chunk's slot in the trace ring.
-                        drop(chunk);
-                        splicer.splice(joined)?
-                    }
-                    None => {
-                        // Not a continuation of this chunk: prove it as a shard of its own.
-                        tracing::warn!(
-                            clk_end = carry.trace.clk_end,
-                            "carried shard does not continue into this chunk"
-                        );
-                        splicer.send_shard(carry.into_splice())?;
-                        splicer.splice(chunk)?
-                    }
-                },
-            };
+            }
+            .splice_with_carry(chunk, carry)?;
             // The receiver is gone only if the executor stopped, which fails the task anyway.
             let _ = carry_tx.send(open_shard);
             // Send per-chunk bitmaps to the global memory handler; it will OR them together
@@ -346,16 +328,17 @@ impl<T: MinimalTrace> SpliceBytes for SplicedMinimalTrace<T> {
     }
 }
 
-/// Splits a trace chunk into shards and sends them to be proven.
-struct ChunkSplicer<'a> {
-    program: Arc<Program>,
-    nonce: [u32; PROOF_NONCE_NUM_WORDS],
-    opts: SP1CoreOpts,
-    num_deferred_proofs: usize,
-    final_vm_state: &'a FinalVmStateLock,
-    splicing_tx: &'a mpsc::Sender<SendSpliceTask>,
-    touched_addresses: &'a mut CompressedMemory,
-    touched_pages: &'a mut CompressedPages,
+/// Splits a trace chunk into shards and sends them to be proven. The full check
+/// (`crate::fullcheck`) splices with it too, so it checks the shards the controller proves.
+pub(crate) struct ChunkSplicer<'a> {
+    pub(crate) program: Arc<Program>,
+    pub(crate) nonce: [u32; PROOF_NONCE_NUM_WORDS],
+    pub(crate) opts: SP1CoreOpts,
+    pub(crate) num_deferred_proofs: usize,
+    pub(crate) final_vm_state: &'a FinalVmStateLock,
+    pub(crate) splicing_tx: &'a mpsc::Sender<SendSpliceTask>,
+    pub(crate) touched_addresses: &'a mut CompressedMemory,
+    pub(crate) touched_pages: &'a mut CompressedPages,
 }
 
 /// The range of a shard from `start` to `end` (clk).
@@ -382,6 +365,34 @@ fn send_splice(
 }
 
 impl ChunkSplicer<'_> {
+    /// Splices `chunk`, resuming the shard `carry` left open at the end of the previous chunk, and
+    /// sends its shards. Returns the shard left open at the end of `chunk`.
+    pub(crate) fn splice_with_carry(
+        &mut self,
+        chunk: TraceChunkRaw,
+        carry: Option<OpenShard>,
+    ) -> Result<Option<OpenShard>, ExecutionError> {
+        match carry {
+            None => self.splice(chunk),
+            Some(carry) => match carry.join(&chunk) {
+                Some(joined) => {
+                    // The joined trace holds a copy: free the chunk's slot in the trace ring.
+                    drop(chunk);
+                    self.splice(joined)
+                }
+                None => {
+                    // Not a continuation of this chunk: prove it as a shard of its own.
+                    tracing::warn!(
+                        clk_end = carry.trace.clk_end,
+                        "carried shard does not continue into this chunk"
+                    );
+                    self.send_shard(carry.into_splice())?;
+                    self.splice(chunk)
+                }
+            },
+        }
+    }
+
     /// Send a carried shard that could not be resumed as a shard of its own.
     fn send_shard(
         &self,
