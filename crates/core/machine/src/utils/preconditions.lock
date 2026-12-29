@@ -1,0 +1,140 @@
+# zk-miner: digests of every RiscvAir chip's constraint set and of the sources the
+# precondition table (preconditions.rs, CHIP_PRECONDITIONS) was derived from. When a line changes,
+# re-derive the table rows of the chips (or the preconditions of the sources) named, then re-bless:
+#   SP1_PRECONDITIONS_BLESS=1 cargo test -p sp1-core-machine --release precondition_table_in_sync
+chip InstructionDecode constraints=6f4b758f22aa55a1 interactions=dafc48c9dbcbba6a width=0/61
+chip InstructionFetch constraints=3711f2ee09633534 interactions=f06dbf8638fe5a32 width=0/36
+chip Program constraints=a8c7f832281a39c5 interactions=4bc0fe1fb4b0a541 width=16/1
+chip ShaExtend constraints=91303f63c5d5a9b2 interactions=f388166d987548d5 width=0/128
+chip ShaExtendControl constraints=0c23ffbaf35e7c31 interactions=77f764cc740cb071 width=0/18
+chip ShaExtendControlUser constraints=8211ea7bce66bc97 interactions=876c72415ce4ec6f width=0/66
+chip ShaCompress constraints=a4c68818f23d4a7a interactions=5c285a8b89b17030 width=0/206
+chip ShaCompressControl constraints=e80668a7d3a3eaa7 interactions=be8b4f8f3e01d881 width=0/53
+chip ShaCompressControlUser constraints=3b8828289a0b98d6 interactions=3e387a44ffdbc778 width=0/125
+chip EdAddAssign constraints=5d869f83cc74ce1a interactions=e16f9f0a0f47d755 width=0/1347
+chip EdAddAssignUser constraints=fd3a6de8d368bd57 interactions=8293c1786d5ab709 width=0/1395
+chip EdDecompress constraints=32e3b1a6d89f7c4b interactions=073fd2b6a129ad9c width=0/1123
+chip EdDecompressUser constraints=545617c9028dafdf interactions=db596e040981ae8f width=0/1171
+chip Secp256k1AddAssign constraints=1dbe5f62a6bcbd6f interactions=5be0b3d403d17cb3 width=0/1599
+chip Secp256k1AddAssignUser constraints=725190b6dfb299a9 interactions=89d37eab24f3aa5b width=0/1647
+chip Secp256k1DoubleAssign constraints=242ccb74d08a80b8 interactions=ff637ac696e750a8 width=0/1591
+chip Secp256k1DoubleAssignUser constraints=fee30df66b347768 interactions=b30786997b97fb33 width=0/1615
+chip Secp256r1AddAssign constraints=df77388141eb0c3f interactions=b9123a9a39406b55 width=0/1599
+chip Secp256r1AddAssignUser constraints=a2261ed790f4f851 interactions=456089001232113d width=0/1647
+chip Secp256r1DoubleAssign constraints=43fbf259f0105ab7 interactions=45fe887f9f4d2a8e width=0/1591
+chip Secp256r1DoubleAssignUser constraints=2ece3b9640c59bc3 interactions=5a7abda467025d15 width=0/1615
+chip KeccakPermute constraints=76c8227d59da6536 interactions=5ae99f9a42c00b1d width=0/2640
+chip KeccakPermuteControl constraints=2e7ddc56f061ed67 interactions=6289f9273334c92c width=0/634
+chip KeccakPermuteControlUser constraints=d37033b01b1ab890 interactions=6e7113c62239c4cf width=0/682
+chip Bn254AddAssign constraints=9261f915fd4f9b55 interactions=a29d2223d5e25f37 width=0/1599
+chip Bn254AddAssignUser constraints=1da0111d944560b7 interactions=d08fecfaf7048cdf width=0/1647
+chip Bn254DoubleAssign constraints=790c906a9b14dd88 interactions=0b7d2ff72b3ec6ac width=0/1591
+chip Bn254DoubleAssignUser constraints=749244575d3e6394 interactions=bf213bca0fef7137 width=0/1615
+chip Bls12381AddAssign constraints=64e25f42164c4dbb interactions=ce5c5083748fcf2d width=0/2399
+chip Bls12381AddAssignUser constraints=05442d50ec074711 interactions=2108f5f42e9acc01 width=0/2447
+chip Bls12381DoubleAssign constraints=fc7e0afb4ca42e78 interactions=3a0d0ff57de7f1ce width=0/2391
+chip Bls12381DoubleAssignUser constraints=f5c9e5fc7e3107dd interactions=bc446086fb3873fa width=0/2415
+chip Uint256MulMod constraints=6734af08b52766d0 interactions=15c334588319d3fe width=0/371
+chip Uint256MulModUser constraints=dafde2d9aa5b5e1f interactions=0fa20b8c942ddf06 width=0/419
+chip Uint256Ops constraints=c85f53881fa08f8b interactions=aa02388d2110b36c width=0/477
+chip Uint256OpsUser constraints=51cf8ffc3315efce interactions=1e35ae7c44d98047 width=0/597
+chip Bls12381FpOpAssign constraints=07240c72fafdd345 interactions=6a0efc5f40cd17a3 width=0/450
+chip Bls12381FpOpAssignUser constraints=2cc1337fa9a630fb interactions=7d45692165e99d36 width=0/498
+chip Bls12381Fp2AddSubAssign constraints=afc3feb901419696 interactions=21a2e5fe3a7a9b3e width=0/880
+chip Bls12381Fp2AddSubAssignUser constraints=69e2c30b721953b1 interactions=e9d299bd82648c22 width=0/928
+chip Bls12381Fp2MulAssign constraints=60b025a29821e9ac interactions=ddaabf0c8939e9fe width=0/1639
+chip Bls12381Fp2MulAssignUser constraints=d14babd12dcbe84d interactions=ea0a7392a11a3cba width=0/1687
+chip Bn254FpOpAssign constraints=45b3411cbef327c8 interactions=d9a0244e5e22a090 width=0/306
+chip Bn254FpOpAssignUser constraints=afc976c661dc2e45 interactions=c2f590994f7435bc width=0/354
+chip Bn254Fp2AddSubAssign constraints=deb9cb4583cef564 interactions=345a1771a97d80ef width=0/592
+chip Bn254Fp2AddSubAssignUser constraints=83779080881a807d interactions=5e13d0c4fb722d03 width=0/640
+chip Bn254Fp2MulAssign constraints=54a1ccc18306d7d4 interactions=57b3939223f0c07c width=0/1095
+chip Bn254Fp2MulAssignUser constraints=6c92613f1a86a996 interactions=749b2cf9e97b2b80 width=0/1143
+chip Mprotect constraints=3b5f6ba736330f8a interactions=ee2219bd68c3cbd5 width=0/40
+chip SigReturn constraints=abb280a79533a102 interactions=b30c69d3fa0e4248 width=0/660
+chip SyscallCore constraints=617ec8c6a4df4eff interactions=aa4c6cf8144f761c width=0/10
+chip SyscallCoreUser constraints=6673afe873b52c8b interactions=73529267ab4ed1bb width=0/11
+chip SyscallPrecompile constraints=617ec8c6a4df4eff interactions=5683f58ff03f887a width=0/10
+chip SyscallPrecompileUser constraints=6673afe873b52c8b interactions=58004e9738c2d253 width=0/11
+chip DivRem constraints=f930db3329439776 interactions=db9bd86323caf469 width=0/246
+chip DivRemUser constraints=ee46b7a616ae81a6 interactions=dda06a3f7985bf53 width=0/247
+chip Add constraints=f8e7866eadafc0c1 interactions=f9915ed79b2d2d7e width=0/33
+chip AddUser constraints=0d1a2633bb689b4a interactions=7806730719f2d5f9 width=0/34
+chip Addw constraints=0b0ae81efdb539f3 interactions=afec77a4b1ba04f4 width=0/36
+chip AddwUser constraints=8425394ba738e7d3 interactions=02f78bd537d70238 width=0/37
+chip Addi constraints=d9f90711fc1fe20d interactions=6c3ec02542e7aa1f width=0/30
+chip AddiUser constraints=c22d91dd1e384df9 interactions=dc4517f263df0132 width=0/31
+chip Sub constraints=2a28ad97e14a6c39 interactions=660b898fae2ddebc width=0/33
+chip SubUser constraints=01f7135ec07fa31a interactions=63f010dd04d37a4d width=0/34
+chip Subw constraints=9aafc0e8b2257993 interactions=add64fc164af40d3 width=0/32
+chip SubwUser constraints=14cf46d8a06fa577 interactions=58f23763fcbc5956 width=0/33
+chip Bitwise constraints=dfed1eeeb3ae564e interactions=1266f3953eff5a04 width=0/51
+chip BitwiseUser constraints=2a2a3f060cf67b37 interactions=663f8a38b9709791 width=0/52
+chip Mul constraints=c72f7b3653a41898 interactions=3cc39d033cdf4544 width=0/82
+chip MulUser constraints=464c4bca648eac99 interactions=8a7cba5df3394771 width=0/83
+chip ShiftRight constraints=4bca984a662f3288 interactions=95d2fb6d4815fede width=0/69
+chip ShiftRightUser constraints=5e5034be85929b77 interactions=b32594c27f09fc1b width=0/70
+chip ShiftLeft constraints=5f64e712e280bb0f interactions=292ddc322f7fbd23 width=0/65
+chip ShiftLeftUser constraints=d328785b64a7e15a interactions=6e7c819637bea6de width=0/66
+chip Lt constraints=c77e4ec821a4cda4 interactions=2566f9f4a90b0852 width=0/44
+chip LtUser constraints=9cb5aa7a284beb1f interactions=ba0a7e60a28570ff width=0/45
+chip AluX0 constraints=9059aebc23d8bf0d interactions=43d1ed1430452658 width=0/34
+chip AluX0User constraints=079cd3232d908150 interactions=4a509dfb36faba79 width=0/68
+chip LoadByte constraints=5e18b82e152310d3 interactions=9b6a570232837aee width=0/47
+chip LoadByteUser constraints=58df78b37edd7f55 interactions=91157f60372e8dad width=0/48
+chip LoadHalf constraints=1078e2c9f3dcb484 interactions=aa98403fc4f57764 width=0/44
+chip LoadHalfUser constraints=a0b0b2953500263b interactions=e57f43605c3acb60 width=0/45
+chip LoadWord constraints=21c605248ac993fe interactions=319620091c474ab9 width=0/44
+chip LoadWordUser constraints=625ba9e5a3cb8cdd interactions=8b0d8023b4813937 width=0/45
+chip LoadX0 constraints=3523e6e6456feb6f interactions=fe2a99cd8824786a width=0/48
+chip LoadX0User constraints=7b9f817784d50be2 interactions=f41994b9d6eaca59 width=0/49
+chip LoadDouble constraints=ffe4840c6bf4c07a interactions=bd5338ad74dc6e85 width=0/39
+chip LoadDoubleUser constraints=79d485572aaf6719 interactions=32bd610434cef557 width=0/40
+chip StoreByte constraints=2bcb3c003e476793 interactions=d83120b0740f84e1 width=0/50
+chip StoreByteUser constraints=fe2046da14a186e2 interactions=54249e11182d50f8 width=0/51
+chip StoreHalf constraints=1984548a9b3e6ba6 interactions=53820085c4e63104 width=0/45
+chip StoreHalfUser constraints=b441cff8c1d94779 interactions=8b53148a26d407b3 width=0/46
+chip StoreWord constraints=98818b8996db1ebf interactions=1f61447346bc23e2 width=0/44
+chip StoreWordUser constraints=91b4f8b1b08d4d51 interactions=8e92f95edb8dfbba width=0/45
+chip StoreDouble constraints=761bd445b66eab11 interactions=2ba3a7ed65ecaf91 width=0/39
+chip StoreDoubleUser constraints=09c717c69a51741e interactions=d4457852336d45f5 width=0/40
+chip UType constraints=b77a00acc9bbaaa8 interactions=af176074d36ce8d8 width=0/31
+chip UTypeUser constraints=2c46edc3d34a2e43 interactions=530980bbc63e0e23 width=0/32
+chip Branch constraints=f64a465538362fbd interactions=7e4195c25d93bb2d width=0/45
+chip BranchUser constraints=9e056e9c9377d048 interactions=fc0e9f3946987117 width=0/46
+chip Jal constraints=64703006735654aa interactions=75ec810974771200 width=0/31
+chip JalUser constraints=b831819690b28139 interactions=5ebcdae510c11ee8 width=0/32
+chip Jalr constraints=84c30f7e2e66c873 interactions=8157944c9a3c893f width=0/35
+chip JalrUser constraints=c8312e2238cff61f interactions=f807ef62dd3a8894 width=0/36
+chip SyscallInstrs constraints=a1ac75d61179dbd3 interactions=3d145ce4667e8b57 width=0/65
+chip SyscallInstrsUser constraints=adce798b7ca75fd2 interactions=b5046a5216a605da width=0/117
+chip TrapExec constraints=6979c82dea2941bd interactions=9e1bbbd29d03f923 width=0/54
+chip TrapMem constraints=6edd69e0b2d0e3ac interactions=db12674df25e5260 width=0/84
+chip MemoryBump constraints=42e408e3505020e6 interactions=82709715a8ba5714 width=0/15
+chip PageProt constraints=fb147049e4ee8fab interactions=9f05ed6f1e24afb5 width=0/60
+chip PageProtLocal constraints=a5da599efcdedf90 interactions=26950763c73ba13f width=0/10
+chip StateBump constraints=894a0485fdf8f4fd interactions=e53bc04f50afd18b width=0/14
+chip MemoryGlobalInit constraints=52cf7ce69f8def4d interactions=0f977394a1cb0c13 width=0/30
+chip MemoryGlobalFinalize constraints=52cf7ce69f8def4d interactions=1e5ebc395d158f8c width=0/30
+chip PageProtGlobalInit constraints=eff159807fdffb09 interactions=1c945ebbb6976b48 width=0/25
+chip PageProtGlobalFinalize constraints=4b07c813a9a7bf97 interactions=ddb4b6990338fdb3 width=0/25
+chip MemoryLocal constraints=2ddf334394f4dfec interactions=632480c6b14cbe81 width=0/20
+chip Global constraints=72e8bb7eb64dd335 interactions=a0a4d5053a70eed2 width=0/241
+chip Byte constraints=a8c7f832281a39c5 interactions=4682d00ddb7e90ac width=7/6
+chip Range constraints=a8c7f832281a39c5 interactions=8cdbfece93ac3aa0 width=2/1
+chip Poseidon2 constraints=8c920a1e912eaad7 interactions=847ef2b0091a6b3d width=0/348
+chip Poseidon2User constraints=b11cbfefb7923248 interactions=68eef1b51da1f62d width=0/372
+source core/machine/src/syscall/precompiles c3a41ee9ad817e20
+source core/machine/src/syscall/instructions c6504a7ab3e1c9ed
+source core/machine/src/operations/field 9ef0e37e66189665
+source core/machine/src/operations/syscall_addr.rs 5108d5464c0d29d9
+source core/machine/src/operations/sp1_field_word.rs a77778848b244b69
+source core/executor/src/minimal/precompiles d4bf308a66c80d4c
+source core/executor/src/minimal/ecall.rs 81f6c82929bef574
+source core/executor/src/minimal/hint.rs 212bd3d8abc07a40
+source core/executor/src/minimal/debug.rs d7ece9b5013af68c
+source core/executor/src/minimal/write.rs 2131b9981617cba8
+source core/executor/src/minimal/unprovable.rs 44909ac925697c5b
+source core/executor/src/vm/syscall ec1611578f1833f7
+source curves/src/weierstrass c683985e11b95a7b
+source curves/src/edwards 2f30e42f1758ff29
