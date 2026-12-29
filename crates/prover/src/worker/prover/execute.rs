@@ -166,10 +166,13 @@ pub async fn execute_with_options_and_machine(
         VerifyDone,
         Report(ExecutionReport),
         PublicValues {
+            shard_plans: Vec<sp1_core_executor::plan::TierPlan>,
+            check: Option<Box<CheckParts>>,
             public_values: SP1PublicValues,
             public_value_digest: [u32; PV_DIGEST_NUM_WORDS],
             deferred_proofs_digest: Option<[u32; 8]>,
             provability: Provability,
+            final_state: Option<sp1_core_executor::ExecutorFinalState>,
             #[cfg(feature = "profiling")]
             cycle_tracker: hashbrown::HashMap<String, u64>,
             #[cfg(feature = "profiling")]
@@ -177,8 +180,27 @@ pub async fn execute_with_options_and_machine(
         },
     }
 
+    // zk-miner: what the blocking executor task hands the integrated check (the executor itself,
+    // for the final memory, and the replaying layers' results).
+    struct CheckParts {
+        executor: MinimalExecutorRunner,
+        touched: Option<sp1_core_executor::CompressedMemory>,
+        plan_secs: f64,
+        precompiles: Option<PrecompileOutcome>,
+    }
+    type PrecompileOutcome =
+        (sp1_core_machine::utils::SelpreOutcome, bool, f64, sp1_core_executor::CompressedMemory);
+
+    let started = std::time::Instant::now();
     let mut join_set = tokio::task::JoinSet::new();
     let SP1Stdin { buffer, proofs, .. } = stdin;
+    // zk-miner: the full check re-traces the run from its input.
+    let full_check_stdin = context
+        .provability_check
+        .as_ref()
+        .is_some_and(|c| c.full_constraints)
+        .then(|| buffer.clone());
+    let num_deferred_proofs = proofs.len();
 
     let calculate_gas = context.calculate_gas;
     let nonce = context.proof_nonce;
@@ -195,6 +217,142 @@ pub async fn execute_with_options_and_machine(
     // bounded by `gas_trace_chunk_slots × ~2.2 GiB`. This is the standalone gas-estimation run;
     // proving uses `trace_chunk_slots` on a different path and is unaffected.
     let trace_chunk_slots = opts.gas_trace_chunk_slots;
+    // zk-miner: the shard plan rides on the same chunks as the gas, on a thread of its own (each
+    // threshold replays on its own thread too), one chunk behind at most.
+    // zk-miner: the integrated provability check (`sp1_core_executor::provability`) rides on this
+    // same execution: its tiers are the planner's, and the precompile check replays the same
+    // chunks on a thread of its own.
+    let check = context.provability_check.clone();
+    let plan_thresholds = match &check {
+        Some(c) => c.tiers.clone(),
+        None => context.shard_plan_thresholds.clone(),
+    };
+    let max_core_shards = check
+        .as_ref()
+        .map_or(sp1_core_executor::plan::DEFAULT_MAX_CORE_SHARDS, |c| c.max_core_shards);
+    let threads = check.as_ref().and_then(|c| c.threads).map(|t| t.max(1));
+    let planner = (!plan_thresholds.is_empty()).then(|| {
+        let mut planner = sp1_core_executor::plan::ShardPlanner::new(
+            program.clone(),
+            &opts,
+            &plan_thresholds,
+            nonce,
+        )
+        .with_max_core_shards(max_core_shards);
+        if threads == Some(1) {
+            planner = planner.sequential();
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<sp1_jit::TraceChunkRaw>(1);
+        let handle = std::thread::spawn(move || {
+            let mut busy = std::time::Duration::ZERO;
+            for chunk in rx {
+                if planner.active() {
+                    let t = std::time::Instant::now();
+                    planner.push_chunk(&chunk);
+                    busy += t.elapsed();
+                }
+            }
+            (planner, busy)
+        });
+        (tx, handle)
+    });
+    let precompile_checker = check
+        .as_ref()
+        .filter(|c| c.precompile_check != sp1_core_executor::provability::PrecompileCheck::Off)
+        .map(|c| {
+            let sel = sp1_core_machine::utils::SelpreOpts {
+                interactions: c.precompile_check
+                    == sp1_core_executor::provability::PrecompileCheck::ConstraintsAndInteractions,
+                group: None,
+                merge_rows: Some(1 << 20),
+                only: match c.precompile_codes {
+                    sp1_core_executor::provability::PrecompileCodes::All => None,
+                    sp1_core_executor::provability::PrecompileCodes::FieldArithmetic => {
+                        Some(|code| {
+                            sp1_core_executor::provability::PrecompileCodes::FieldArithmetic
+                                .checks(code)
+                        })
+                    }
+                },
+            };
+            let cap = c.precompile_event_cap;
+            let ck = sp1_core_machine::utils::SelectivePrecompileChecker::new(
+                program.clone(),
+                &opts,
+                sel,
+            );
+            let (tx, rx) = std::sync::mpsc::sync_channel::<sp1_jit::TraceChunkRaw>(1);
+            let handle = std::thread::spawn(move || -> PrecompileOutcome {
+                let t = std::time::Instant::now();
+                let mut ck = match ck {
+                    Ok(ck) => ck,
+                    Err(v) => {
+                        for _ in rx {}
+                        return (
+                            Err(Box::new((v, Default::default()))),
+                            false,
+                            t.elapsed().as_secs_f64(),
+                            sp1_core_executor::CompressedMemory::new(),
+                        );
+                    }
+                };
+                // Chunks replay on up to 4 threads, or `ProvabilityOpts::threads` (each chunk's
+                // replay is independent); their events are checked here, in arrival order.
+                let replay_threads = threads.unwrap_or(4);
+                let mut busy = std::time::Duration::ZERO;
+                let mut capped = false;
+                let replayer = ck.replayer();
+                let mut inflight: std::collections::VecDeque<
+                    std::thread::JoinHandle<
+                        Result<
+                            sp1_core_machine::utils::ReplayedChunk,
+                            sp1_core_machine::utils::SelpreViolation,
+                        >,
+                    >,
+                > = std::collections::VecDeque::new();
+                let t_first = std::time::Instant::now();
+                let absorb_one = |ck: &mut sp1_core_machine::utils::SelectivePrecompileChecker,
+                                  h: std::thread::JoinHandle<_>,
+                                  capped: &mut bool| {
+                    let r = h.join().unwrap_or_else(|_| {
+                        Err(sp1_core_machine::utils::SelpreViolation::Execution(
+                            "the precompile replay panicked".into(),
+                        ))
+                    });
+                    if !*capped {
+                        ck.absorb(r);
+                        if cap.is_some_and(|cap| ck.events() > cap) {
+                            *capped = true;
+                        }
+                    }
+                };
+                for chunk in rx {
+                    if capped || ck.failed() {
+                        continue;
+                    }
+                    let rp = replayer.clone();
+                    inflight.push_back(std::thread::spawn(move || rp.replay(&chunk)));
+                    if inflight.len() >= replay_threads {
+                        let h = inflight.pop_front().unwrap();
+                        absorb_one(&mut ck, h, &mut capped);
+                    }
+                }
+                while let Some(h) = inflight.pop_front() {
+                    absorb_one(&mut ck, h, &mut capped);
+                }
+                busy += t_first.elapsed();
+                let t = std::time::Instant::now();
+                let words = std::mem::replace(
+                    &mut ck.precompile_words,
+                    sp1_core_executor::CompressedMemory::new(),
+                );
+                let result = if capped { Ok(ck.stats.clone()) } else { ck.finish() };
+                busy += t.elapsed();
+                (result, capped, busy.as_secs_f64(), words)
+            });
+            (tx, handle)
+        });
+    let selpre_opts = opts.clone();
     let gas_engine =
         initialize_gas_engine(&executor_config, program.clone(), nonce, opts, calculate_gas);
 
@@ -274,8 +432,33 @@ pub async fn execute_with_options_and_machine(
 
     // Spawn a blocking task to run the minimal executor.
     let final_vm_state_clone = final_vm_state.clone();
+    let check_requested = check.is_some();
+    let pre_all_codes = check.as_ref().is_some_and(|c| {
+        c.precompile_codes == sp1_core_executor::provability::PrecompileCodes::All
+    });
     join_set.spawn_blocking(move || {
+        let (plan_tx, plan_handle) = planner.unzip();
+        let (pre_tx, pre_handle) = precompile_checker.unzip();
+        let mut last_ecalls = Some((0u64, 0u64));
         while let Some(chunk) = minimal_executor.try_execute_chunk()? {
+            if let Some(tx) = &plan_tx {
+                tx.send(chunk.clone()).map_err(|_| anyhow::anyhow!("the shard planner stopped"))?;
+            }
+            if let Some(tx) = &pre_tx {
+                // A chunk with no ecall of a checked precompile needs no precompile replay (the
+                // replay of a chunk starts from the chunk's own state).
+                let now = minimal_executor.precompile_ecalls();
+                let checked = |c: (u64, u64)| if pre_all_codes { c.0 } else { c.0 - c.1 };
+                let needed = match (now, last_ecalls) {
+                    (Some(n), Some(l)) => checked(n) > checked(l),
+                    _ => true,
+                };
+                last_ecalls = now;
+                if needed {
+                    tx.send(chunk.clone())
+                        .map_err(|_| anyhow::anyhow!("the precompile check stopped"))?;
+                }
+            }
             let handle = gas_engine
                 .blocking_submit(GasExecutingTask {
                     chunk,
@@ -295,15 +478,45 @@ pub async fn execute_with_options_and_machine(
         let public_value_digest = minimal_executor.public_value_digest();
         let deferred_proofs_digest = minimal_executor.deferred_proofs_digest();
         let provability = minimal_executor.provability();
-        let public_value_stream = minimal_executor.into_public_values_stream();
+        drop(plan_tx);
+        drop(pre_tx);
+        let mut plan_secs = 0.0;
+        let (shard_plans, touched) = match plan_handle {
+            Some(handle) => {
+                let (planner, busy) =
+                    handle.join().map_err(|_| anyhow::anyhow!("the shard planner panicked"))?;
+                let t = std::time::Instant::now();
+                let r = planner.finish_with_touched(minimal_executor.hints());
+                plan_secs = (busy + t.elapsed()).as_secs_f64();
+                r
+            }
+            None => (Vec::new(), None),
+        };
+        let precompiles = match pre_handle {
+            Some(handle) => {
+                Some(handle.join().map_err(|_| anyhow::anyhow!("the precompile check panicked"))?)
+            }
+            None => None,
+        };
+        let final_state = minimal_executor.final_state_summary();
+        let (public_value_stream, check) = if check_requested {
+            let stream = minimal_executor.public_values_stream().clone();
+            let parts = CheckParts { executor: minimal_executor, touched, plan_secs, precompiles };
+            (stream, Some(Box::new(parts)))
+        } else {
+            (minimal_executor.into_public_values_stream(), None)
+        };
         let public_values = SP1PublicValues::from(&public_value_stream);
 
         tracing::info!("public_value_stream: {:?}", public_value_stream);
         Ok::<_, anyhow::Error>(ExecutorOutput::PublicValues {
+            shard_plans,
+            check,
             public_values,
             public_value_digest,
             deferred_proofs_digest,
             provability,
+            final_state,
             #[cfg(feature = "profiling")]
             cycle_tracker,
             #[cfg(feature = "profiling")]
@@ -317,6 +530,9 @@ pub async fn execute_with_options_and_machine(
     let mut minimal_executor_digest: Option<[u32; PV_DIGEST_NUM_WORDS]> = None;
     let mut deferred_digest: Option<[u32; 8]> = None;
     let mut provability = Provability::NotTracked;
+    let mut shard_plans = Vec::new();
+    let mut check_parts: Option<Box<CheckParts>> = None;
+    let mut executor_final_state = None;
     #[cfg(feature = "profiling")]
     let mut cycle_tracker_data: Option<(
         hashbrown::HashMap<String, u64>,
@@ -327,10 +543,13 @@ pub async fn execute_with_options_and_machine(
         match result {
             Ok(Ok(output)) => match output {
                 ExecutorOutput::PublicValues {
+                    shard_plans: plans,
+                    check: parts,
                     public_values: pv,
                     public_value_digest: pvd,
                     deferred_proofs_digest: dpd,
                     provability: p,
+                    final_state: fs,
                     #[cfg(feature = "profiling")]
                     cycle_tracker,
                     #[cfg(feature = "profiling")]
@@ -340,6 +559,9 @@ pub async fn execute_with_options_and_machine(
                     minimal_executor_digest = Some(pvd);
                     deferred_digest = dpd;
                     provability = p;
+                    shard_plans = plans;
+                    check_parts = parts;
+                    executor_final_state = fs;
                     #[cfg(feature = "profiling")]
                     {
                         cycle_tracker_data = Some((cycle_tracker, invocation_tracker));
@@ -368,7 +590,133 @@ pub async fn execute_with_options_and_machine(
     }
 
     final_report.deferred_proofs_digest = deferred_digest;
+    // zk-miner: the completeness predicates (the compress root's `assert_complete` and the
+    // execution/memory junction) on the final state, checked before proving.
+    let executor_note = provability.unprovable_reason().map(str::to_string);
+    let notes_ran = provability != Provability::NotTracked;
+    let completeness = executor_final_state.map(|state| {
+        let gas_state = final_vm_state.get();
+        let input = crate::complete::CompletenessInput {
+            state,
+            registers_touched: gas_state.map(|s| {
+                s.registers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.timestamp != 0)
+                    .fold(0u32, |acc, (i, _)| acc | 1 << i)
+            }),
+            final_timestamp: gas_state.map(|s| s.timestamp),
+            num_deferred_proofs,
+        };
+        crate::complete::completeness_check(&input)
+            .map_err(|f| f.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
+    });
+    if provability == Provability::Provable {
+        if let Some(Err(failures)) = &completeness {
+            provability = Provability::Unprovable(format!("completeness: {failures}"));
+        }
+    }
     final_report.provability = provability;
+
+    // zk-miner: the integrated check's final-state layers, then its report.
+    if let (Some(check), Some(parts)) = (check, check_parts) {
+        let execute_secs = started.elapsed().as_secs_f64();
+        let CheckParts { executor, touched, plan_secs, precompiles } = *parts;
+        let note = executor_note;
+        let gas_state = final_vm_state.get();
+        let (precompiles, precompile_words) = match precompiles {
+            Some((r, capped, secs, words)) => (Some((r, capped, secs)), Some(words)),
+            None => (None, None),
+        };
+        // The memory split is the smallest at the smallest tier: check there, among the tiers the
+        // prover can start at all (a tier without `SplitOpts` is the shape pass's refusal already).
+        let memory_tier = shard_plans
+            .iter()
+            .filter(|p| {
+                !matches!(
+                    p.error,
+                    Some(sp1_core_executor::plan::PlanError::Split(
+                        sp1_core_executor::SplitError::ThresholdTooLow { .. }
+                    ))
+                )
+            })
+            .map(|p| p.element_threshold)
+            .min();
+        // With deferred proofs the memory shards carry their reconstructed digest, which this
+        // check does not compute: it runs only without them.
+        let memory = match (check.final_state_balance, touched.as_ref(), gas_state) {
+            (true, Some(touched), Some(fs))
+                if num_deferred_proofs == 0
+                    && (check.tiers.is_empty() || memory_tier.is_some()) =>
+            {
+                let t = std::time::Instant::now();
+                let mut tier_opts = selpre_opts.clone();
+                if let Some(min) = memory_tier {
+                    tier_opts.sharding_threshold.element_threshold = min;
+                }
+                let input = crate::provability::GlobalMemoryInput {
+                    program: &program,
+                    opts: &tier_opts,
+                    touched,
+                    executor: &executor,
+                    final_state: fs,
+                    deferred_digest: [0; 8],
+                    precompile_words: precompile_words.as_ref(),
+                    full_shards: check.final_state_full_shards,
+                };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::provability::final_state_memory_check(&input)
+                }))
+                .unwrap_or_else(|_| Err("the global memory emission panicked".into()));
+                Some((r, t.elapsed().as_secs_f64()))
+            }
+            _ => None,
+        };
+        // The memory check holds the halted executor; the full check runs an execution of its own.
+        drop(executor);
+        // The full check, once every cheaper layer passed.
+        // (The commit-to-halt note gives way to the shape pass where it ran, as in the report.)
+        let note_refuses = note.as_deref().is_some_and(|n| {
+            check.notes
+                && (shard_plans.is_empty()
+                    || n != sp1_core_executor::unprovable::COMMIT_LONG_BEFORE_HALT)
+        });
+        let cheaper_refused = note_refuses
+            || completeness.as_ref().is_some_and(Result::is_err)
+            || shard_plans.iter().any(|p| p.error.is_some())
+            || memory.as_ref().is_some_and(|(r, _)| r.is_err())
+            || precompiles.as_ref().is_some_and(|(r, capped, _)| *capped || r.is_err());
+        let full_check = match &full_check_stdin {
+            Some(_) if cheaper_refused => Err("an earlier layer refused".to_string()),
+            Some(stdin) => {
+                crate::provability::full_check_layer(crate::provability::FullCheckInput {
+                    program: &program,
+                    stdin,
+                    opts: &check,
+                    plans: &shard_plans,
+                    nonce,
+                    max_cycles,
+                })
+                .await
+            }
+            None => Err(String::new()),
+        };
+        let report = crate::provability::assemble_report(crate::provability::LayerOutcomes {
+            opts: check,
+            notes_ran,
+            note,
+            completeness,
+            plans: Some((shard_plans.clone(), plan_secs)),
+            memory,
+            precompiles,
+            full_check,
+            execute_secs,
+            started,
+        });
+        final_report.provability = crate::provability::provability_of(&report);
+        final_report.provability_report = Some(report);
+    }
+    final_report.shard_plans = shard_plans;
 
     // Extract the public value digest. Prefer the value tracked by the gas-estimating VM (set when
     // `calculate_gas` is enabled), and fall back to the digest captured by the minimal executor
