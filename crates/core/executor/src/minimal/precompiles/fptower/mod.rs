@@ -14,6 +14,8 @@ use crate::events::FieldOperation;
 /// inputs (`FieldOpCols::populate_with_modulus`): a subtraction computes `modulus + a - b`, which
 /// panics when `b` is larger, and a product's quotient by the modulus must fit `limb_bytes`. An
 /// addition always fits. Inputs below the modulus never fail.
+///
+/// A subtraction also requires the minuend `a` to be below the modulus.
 pub(crate) fn field_op_fails(
     a: &BigUint,
     b: &BigUint,
@@ -22,7 +24,7 @@ pub(crate) fn field_op_fails(
     limb_bytes: usize,
 ) -> bool {
     match op {
-        FieldOperation::Sub => b > &(modulus + a),
+        FieldOperation::Sub => a >= modulus || b > &(modulus + a),
         FieldOperation::Mul => a * b >= modulus << (8 * limb_bytes),
         FieldOperation::Add | FieldOperation::Div => false,
     }

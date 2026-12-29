@@ -447,8 +447,28 @@ mod zkminer_caps {
                 ),
             ]);
         }
+        let mut instructions = with_commits(instructions);
         add_halt(&mut instructions);
         Program::new(instructions, 0, 0)
+    }
+
+    /// `instructions`, then the sixteen commits `syscall_halt` makes (zero words), skipping a
+    /// word the instructions commit themselves (a `t0` of a commit code, then an `a0` index).
+    fn with_commits(mut instructions: Vec<Instruction>) -> Vec<Instruction> {
+        let mut taken = Vec::new();
+        for w in instructions.windows(2) {
+            if w[0].op_a == X5 as u8 && w[1].op_a == X10 as u8 {
+                taken.push((w[0].op_c & 0xffff_ffff, w[1].op_c));
+            }
+        }
+        for code in [SyscallCode::COMMIT, SyscallCode::COMMIT_DEFERRED_PROOFS] {
+            for i in 0..8 {
+                if !taken.contains(&(code as u64, i)) {
+                    instructions.extend(syscall(code, i, 0));
+                }
+            }
+        }
+        instructions
     }
 
     fn run_to_halt(program: Program) -> MinimalExecutor<SupervisorMode> {
@@ -458,17 +478,18 @@ mod zkminer_caps {
         executor
     }
 
-    /// The halt's commits (each index once) are provable; an index past the digest, or one written
-    /// twice, runs to the end (never a panic) and is noted, for either digest.
+    /// The halt's commits (each index once, or again with the same value) are provable; an index
+    /// past the digest, or one written again with another value, runs to the end (never a panic)
+    /// and is noted, for either digest.
     #[test]
     fn a_commit_no_proof_can_carry_is_noted() {
         let all: Vec<(u64, u64)> = (0..8).map(|i| (i, 7)).collect();
         for code in [SyscallCode::COMMIT, SyscallCode::COMMIT_DEFERRED_PROOFS] {
             assert_eq!(run_to_halt(commits(code, &all)).unprovable(), None, "{code:?}");
             assert_eq!(run_to_halt(commits(code, &[])).unprovable(), None, "{code:?}");
-            for bad in
-                [vec![(8, 0)], vec![(u64::MAX, 1)], vec![(3, 1), (3, 0)], vec![(0, 0), (0, 0)]]
-            {
+            let again = [(0, 0), (0, 0), (5, 9), (5, 9)];
+            assert_eq!(run_to_halt(commits(code, &again)).unprovable(), None, "{code:?}");
+            for bad in [vec![(8, 0)], vec![(u64::MAX, 1)], vec![(3, 1), (3, 0)]] {
                 let executor = run_to_halt(commits(code, &bad));
                 assert_eq!(
                     executor.unprovable(),
@@ -530,7 +551,8 @@ mod zkminer_caps {
     }
 
     /// `instructions`, then the halt.
-    fn program(mut instructions: Vec<Instruction>) -> Program {
+    fn program(instructions: Vec<Instruction>) -> Program {
+        let mut instructions = with_commits(instructions);
         add_halt(&mut instructions);
         Program::new(instructions, 0, 0)
     }
@@ -542,7 +564,15 @@ mod zkminer_caps {
         for input in inputs {
             executor.with_input(input);
         }
-        while executor.try_execute_chunk().unwrap().is_some() {}
+        // A refusal counts as its note.
+        loop {
+            match executor.try_execute_chunk() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(ExecutionError::Unprovable(_)) => return executor.unprovable(),
+                Err(e) => panic!("{e}"),
+            }
+        }
         assert!(executor.is_done());
         executor.unprovable()
     }
@@ -717,6 +747,16 @@ mod zkminer_caps {
         assert_eq!(note_with(again, &[&sixteen, &[1u8; 16]]), None);
     }
 
+    /// Hints below `2^16`, at any aligned address, are not noted.
+    #[test]
+    fn hints_below_the_registers_guard_are_not_noted() {
+        let eight = [7u8; 8];
+        assert_eq!(note_with(hint(0, 16).to_vec(), &[&[1u8; 16]]), None);
+        for addr in [0, 8, 0x10, 0x100, 0x8000, 0xfff8] {
+            assert_eq!(note_with(hint(addr, 8).to_vec(), &[&eight]), None, "{addr:#x}");
+        }
+    }
+
     /// A hint over an image word must match it: the proof initializes the word from the image.
     #[test]
     fn a_hint_over_the_image_is_noted() {
@@ -821,7 +861,8 @@ mod zkminer_caps {
             p
         };
         assert_eq!(note(add(&with_x(&g.x + &m), &point(&g2))), Some(unprovable::EDWARDS_POINT));
-        assert_eq!(note(add(&point(&g2), &with_x(&g.x + 2u32))), Some(unprovable::EDWARDS_POINT));
+        // Reduced but off the curve: not noted (the AIR does not check the curve).
+        assert_eq!(note(add(&point(&g2), &with_x(&g.x + 2u32))), None);
         assert_eq!(note(add(&point(&g), &point(&g))), None);
         assert_eq!(note(add(&point(&g), &point(&g2))), None);
 
@@ -878,7 +919,8 @@ mod zkminer_caps {
         assert_eq!(note(len.to_vec()), None);
 
         let halt = |code: u64| {
-            let mut out = syscall(SyscallCode::HALT, code, 0).to_vec();
+            let mut out = with_commits(Vec::new());
+            out.extend(syscall(SyscallCode::HALT, code, 0));
             out.push(li(X6, 1));
             out
         };
@@ -937,7 +979,6 @@ mod zkminer_caps {
         assert_eq!(note(fp(SyscallCode::BN254_FP_ADD, &m, &five, 4)), None);
         // The second components of Fp2 elements.
         let high = |v: &BigUint| v << 256;
-        // (An Fp2 subtraction past the modulus panics in the executor too.)
         assert_eq!(note(fp(SyscallCode::BN254_FP2_ADD, &high(&max), &high(&max), 8)), None);
         assert_eq!(note(fp(SyscallCode::BN254_FP2_MUL, &high(&max), &high(&max), 8)), bad);
         // a0 * b1, across the components.
@@ -992,6 +1033,50 @@ mod zkminer_caps {
         );
         trailing.extend(store(P + 8 * 16, &[0]));
         assert_eq!(note_with(trailing, &[&[1u8; 64]]), None);
+    }
+
+    /// The results for inputs a proof carries are what the curve crate computes (the reduced
+    /// fallbacks never run for them).
+    #[test]
+    fn provable_curve_results_are_unchanged() {
+        use sp1_curves::weierstrass::{bls12_381::Bls12381, secp256r1::Secp256r1};
+        fn run<E: EllipticCurve>(
+            code: SyscallCode,
+            p: &AffinePoint<E>,
+            q: Option<&AffinePoint<E>>,
+        ) -> Vec<u64> {
+            let n = p.to_words_le().len();
+            let mut out = store(P, &p.to_words_le());
+            match q {
+                Some(q) => {
+                    out.extend(store(Q, &q.to_words_le()));
+                    out.extend(syscall(code, P, Q));
+                }
+                None => out.extend(syscall(code, P, 0)),
+            }
+            let mut executor =
+                MinimalExecutor::<SupervisorMode>::new(Arc::new(program(out)), false, None);
+            while executor.try_execute_chunk().unwrap().is_some() {}
+            assert_eq!(executor.unprovable(), None, "{code:?}");
+            (0..n as u64).map(|i| executor.get_memory_value(P + 8 * i).value).collect()
+        }
+        fn check<E: EllipticCurve>(add: SyscallCode, double: Option<SyscallCode>) {
+            let g = E::ec_generator();
+            let mut a = g.clone();
+            let mut b = E::ec_double(&g);
+            for _ in 0..4 {
+                assert_eq!(run(add, &a, Some(&b)), E::ec_add(&a, &b).to_words_le(), "{add:?}");
+                if let Some(double) = double {
+                    assert_eq!(run(double, &b, None), E::ec_double(&b).to_words_le(), "{double:?}");
+                }
+                (a, b) = (E::ec_add(&a, &b), E::ec_double(&b));
+            }
+        }
+        check::<Secp256k1>(SyscallCode::SECP256K1_ADD, Some(SyscallCode::SECP256K1_DOUBLE));
+        check::<Secp256r1>(SyscallCode::SECP256R1_ADD, Some(SyscallCode::SECP256R1_DOUBLE));
+        check::<Bn254>(SyscallCode::BN254_ADD, Some(SyscallCode::BN254_DOUBLE));
+        check::<Bls12381>(SyscallCode::BLS12381_ADD, Some(SyscallCode::BLS12381_DOUBLE));
+        check::<Ed25519>(SyscallCode::ED_ADD, None);
     }
 }
 

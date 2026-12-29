@@ -82,16 +82,29 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
     let arg2 = ctx.rr(RiscRegister::X11);
 
     // Unconstrained mode is not allowed for any syscall other than WRITE and HALT.
+    // zk-miner: a syscall an unconstrained block may not make, and `EXIT_UNCONSTRAINED` outside
+    // one, are refused (the run cannot go on).
     if ctx.is_unconstrained()
         && (code != SyscallCode::WRITE && code != SyscallCode::EXIT_UNCONSTRAINED)
     {
-        panic!("Unconstrained mode is not allowed for this syscall: {code:?}");
+        ctx.refuse_unprovable(unprovable::UNCONSTRAINED_SYSCALL);
+        return Ok(code as u64);
+    }
+    if !ctx.is_unconstrained() && code == SyscallCode::EXIT_UNCONSTRAINED {
+        ctx.refuse_unprovable(unprovable::UNCONSTRAINED_SYSCALL);
+        return Ok(code as u64);
     }
 
     // zk-miner: note an ecall whose registers the AIR rejects; it still runs as before. Unconstrained
     // blocks are not proven.
     if !ctx.is_unconstrained() {
         if let Some(reason) = unprovable_ecall(ctx, code, arg1, arg2) {
+            // zk-miner: refused (the run stops) where the CoreVM that replays this chunk requires
+            // the arguments: SIG_RETURN checks them, POSEIDON2 requires a zero a1.
+            if code == SyscallCode::SIG_RETURN || (code == SyscallCode::POSEIDON2 && arg2 != 0) {
+                ctx.refuse_unprovable(reason);
+                return Ok(code as u64);
+            }
             ctx.note_unprovable(reason);
         }
     }
@@ -107,7 +120,7 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
             weierstrass_double_assign_syscall::<Secp256k1>(ctx, arg1, arg2)
         },
         SyscallCode::SECP256K1_DECOMPRESS => {
-            weierstrass_decompress_syscall::<Secp256k1>(ctx, arg1, arg2)
+            Ok(weierstrass_decompress_syscall::<Secp256k1>(ctx, arg1, arg2))
         }
         SyscallCode::SECP256R1_ADD => unsafe {
             weierstrass_add_assign_syscall::<Secp256r1>(ctx, arg1, arg2)
@@ -116,7 +129,7 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
             weierstrass_double_assign_syscall::<Secp256r1>(ctx, arg1, arg2)
         },
         SyscallCode::SECP256R1_DECOMPRESS => {
-            weierstrass_decompress_syscall::<Secp256r1>(ctx, arg1, arg2)
+            Ok(weierstrass_decompress_syscall::<Secp256r1>(ctx, arg1, arg2))
         }
         SyscallCode::BLS12381_ADD => unsafe {
             weierstrass_add_assign_syscall::<Bls12381>(ctx, arg1, arg2)
@@ -125,7 +138,7 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
             weierstrass_double_assign_syscall::<Bls12381>(ctx, arg1, arg2)
         },
         SyscallCode::BLS12381_DECOMPRESS => {
-            weierstrass_decompress_syscall::<Bls12381>(ctx, arg1, arg2)
+            Ok(weierstrass_decompress_syscall::<Bls12381>(ctx, arg1, arg2))
         }
         SyscallCode::BN254_ADD => unsafe {
             weierstrass_add_assign_syscall::<Bn254>(ctx, arg1, arg2)
@@ -158,7 +171,7 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
             fp2_mul_syscall::<Bn254BaseField>(ctx, arg1, arg2)
         },
         SyscallCode::UINT256_MUL => unsafe { uint256_mul(ctx, arg1, arg2) },
-        SyscallCode::U256XU2048_MUL => unsafe { u256x2048_mul(ctx, arg1, arg2) },
+        SyscallCode::U256XU2048_MUL => Ok(u256x2048_mul(ctx, arg1, arg2)),
         SyscallCode::ENTER_UNCONSTRAINED => {
             ctx.enter_unconstrained().expect("Failed to enter unconstrained mode");
             Ok(Some(1))
@@ -188,9 +201,13 @@ pub fn ecall_handler(ctx: &mut impl SyscallContext, code: SyscallCode) -> Result
         SyscallCode::DELETE_PROFILER_SYMBOLS => {
             Ok(delete_profile_symbols_syscall(ctx, arg1, arg2))
         }
+        // zk-miner: the AIR binds the word to the digest's bytes; a word past 32 bits is refused.
         SyscallCode::COMMIT => {
-            let digest_word: u32 = arg2.try_into().expect("digest word should fit in u32");
-            ctx.set_public_value_digest_word(arg1, digest_word);
+            if let Ok(digest_word) = u32::try_from(arg2) {
+                ctx.set_public_value_digest_word(arg1, digest_word);
+            } else {
+                ctx.refuse_unprovable(unprovable::COMMIT_WORD);
+            }
             Ok(None)
         }
         // zk-miner: the deferred-proofs digest is kept (all zero unless the guest verified another

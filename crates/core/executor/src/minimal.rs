@@ -124,6 +124,37 @@ impl MinimalExecutorEnum {
         }
     }
 
+    /// zk-miner: the final-state summary the completeness check reads (see
+    /// `MinimalExecutor::final_state_summary`). Portable-only.
+    #[cfg(sp1_use_portable_executor)]
+    #[must_use]
+    pub fn final_state_summary(&self) -> crate::ExecutorFinalState {
+        match self {
+            Self::Supervisor(e) => e.final_state_summary(),
+            Self::User(e) => e.final_state_summary(),
+        }
+    }
+
+    /// zk-miner: see `MinimalExecutor::first_stamped_word_outside`. Portable-only.
+    #[cfg(sp1_use_portable_executor)]
+    #[must_use]
+    pub fn first_stamped_word_outside(&self, covered: impl Fn(u64) -> bool) -> Option<u64> {
+        match self {
+            Self::Supervisor(e) => e.first_stamped_word_outside(covered),
+            Self::User(e) => e.first_stamped_word_outside(covered),
+        }
+    }
+
+    /// zk-miner: the precompile ecalls so far, (all, hashes). Portable-only.
+    #[cfg(sp1_use_portable_executor)]
+    #[must_use]
+    pub fn precompile_ecalls(&self) -> (u64, u64) {
+        match self {
+            Self::Supervisor(e) => e.precompile_ecalls(),
+            Self::User(e) => e.precompile_ecalls(),
+        }
+    }
+
     /// zk-miner: the first reason the run cannot be proven, `None` if none was noted (see
     /// `MinimalExecutor::unprovable`). Portable-only.
     #[cfg(sp1_use_portable_executor)]

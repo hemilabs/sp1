@@ -13,11 +13,13 @@ pub(crate) unsafe fn uint256_mul(
 ) -> Result<Option<u64>, Interrupt> {
     let x_ptr = arg1;
     if !x_ptr.is_multiple_of(8) {
-        panic!();
+        ctx.refuse_unprovable(unprovable::SYSCALL_POINTER);
+        return Ok(None);
     }
     let y_ptr = arg2;
     if !y_ptr.is_multiple_of(8) {
-        panic!();
+        ctx.refuse_unprovable(unprovable::SYSCALL_POINTER);
+        return Ok(None);
     }
 
     let clk = ctx.get_current_clk();

@@ -9,11 +9,24 @@ pub fn mprotect_syscall(
     addr: u64,
     prot: u64,
 ) -> Result<Option<u64>, Interrupt> {
-    let prot: u8 = prot.try_into().expect("prot must be 8 bits");
-
-    assert!(addr.is_multiple_of(PAGE_SIZE as u64), "addr must be page aligned");
-    assert!(addr < 1 << MAX_LOG_ADDR, "addr must be less than 2^48");
-    assert!(PERMITTED_PROTS.contains(&prot), "prot must be a permitted combination");
+    // zk-miner: an address or protection these checks reject is refused. (An ecall in an
+    // unconstrained block is refused before this, by `ecall_handler`.)
+    let Ok(prot) = u8::try_from(prot) else {
+        ctx.refuse_unprovable(crate::minimal::unprovable::MPROTECT_ARGUMENT);
+        return Ok(None);
+    };
+    if !addr.is_multiple_of(PAGE_SIZE as u64)
+        || addr >= 1 << MAX_LOG_ADDR
+        || !PERMITTED_PROTS.contains(&prot)
+    {
+        ctx.refuse_unprovable(crate::minimal::unprovable::MPROTECT_ARGUMENT);
+        return Ok(None);
+    }
+    // The page must be in the untrusted region (`page_prot_write` asserts it).
+    if !ctx.elf_info().untrusted_memory.is_some_and(|(s, e)| addr >= s && addr < e) {
+        ctx.refuse_unprovable(crate::minimal::unprovable::UNTRUSTED_PROGRAM);
+        return Ok(None);
+    }
     assert!(!ctx.is_unconstrained(), "mprotect is disabled in unconstrained mode");
 
     ctx.page_prot_write(addr, prot);

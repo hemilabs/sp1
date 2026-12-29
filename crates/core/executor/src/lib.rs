@@ -53,6 +53,8 @@ pub use vm::{
     shapes::{MAXIMUM_CYCLE_AREA, MAXIMUM_PADDING_AREA},
     CoreVM,
 };
+pub mod plan;
+pub mod provability;
 mod splicing;
 pub use splicing::{SplicedMinimalTrace, SplicingVM, SplicingVMEnum};
 mod estimating;
@@ -61,6 +63,8 @@ pub use estimating::{GasEstimatingVM, GasEstimatingVMEnum};
 mod minimal;
 pub use minimal::*;
 
+mod completeness;
+pub use completeness::ExecutorFinalState;
 mod memory;
 mod opcode;
 mod opts;

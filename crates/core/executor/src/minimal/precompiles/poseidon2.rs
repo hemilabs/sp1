@@ -12,7 +12,11 @@ pub(crate) unsafe fn poseidon2(
     _arg2: u64,
 ) -> Result<Option<u64>, Interrupt> {
     let ptr = arg1;
-    assert!(ptr.is_multiple_of(8));
+    // zk-miner: an unaligned pointer is refused (`ecall_handler` noted it).
+    if !ptr.is_multiple_of(8) {
+        ctx.refuse_unprovable(unprovable::SYSCALL_POINTER);
+        return Ok(None);
+    }
 
     ctx.read_write_slice_check(ptr, 8)?;
 

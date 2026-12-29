@@ -114,6 +114,13 @@ pub trait SyscallContext {
     fn note_unprovable(&mut self, reason: &'static str) {
         let _ = reason;
     }
+    /// zk-miner: refuse the run for `reason` where the executor cannot go on (a deprecated
+    /// precompile, an operand it has no result for). The portable executor notes `reason` and
+    /// stops with `ExecutionError::Unprovable` before the instruction's trace chunk is handed on;
+    /// the default panics with `reason`.
+    fn refuse_unprovable(&mut self, reason: &'static str) {
+        panic!("{reason}");
+    }
     /// Used for precompiles that access memory, that need to bump the clk.
     /// This increment is local to the precompile, and does not affect the number of cycles
     /// the precompile itself takes up.

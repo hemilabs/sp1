@@ -90,6 +90,14 @@ pub struct SP1Context<'a> {
 
     /// Owned consumers for guest `stdout` and `stderr`.
     pub output_consumers: OutputConsumers,
+
+    /// zk-miner: the element thresholds to plan the proof's shards at while executing (empty:
+    /// none). The plans are in `ExecutionReport::shard_plans`; see `crate::plan`.
+    pub shard_plan_thresholds: Vec<u64>,
+
+    /// zk-miner: run the integrated provability check (before proving) on this execution (see
+    /// `crate::provability`); the result is in `ExecutionReport::provability_report`.
+    pub provability_check: Option<crate::provability::ProvabilityOpts>,
 }
 
 impl Default for SP1Context<'_> {
@@ -109,6 +117,8 @@ pub struct SP1ContextBuilder<'a> {
     proof_nonce: [u32; 4],
     io_options: IoOptions<'a>,
     output_consumers: OutputConsumers,
+    shard_plan_thresholds: Vec<u64>,
+    provability_check: Option<crate::provability::ProvabilityOpts>,
 }
 
 impl Default for SP1ContextBuilder<'_> {
@@ -142,6 +152,8 @@ impl<'a> SP1ContextBuilder<'a> {
             proof_nonce: [0, 0, 0, 0], // Default to zeros, will be set by SDK
             io_options: IoOptions::new(),
             output_consumers: OutputConsumers { stdout: None, stderr: None },
+            shard_plan_thresholds: Vec::new(),
+            provability_check: None,
         }
     }
 
@@ -188,6 +200,8 @@ impl<'a> SP1ContextBuilder<'a> {
             io_options: take(&mut self.io_options),
             output_consumers: take(&mut self.output_consumers),
             expected_exit_code: self.expected_exit_code.unwrap_or(StatusCode::SUCCESS),
+            shard_plan_thresholds: take(&mut self.shard_plan_thresholds),
+            provability_check: take(&mut self.provability_check),
         }
     }
 
@@ -227,6 +241,21 @@ impl<'a> SP1ContextBuilder<'a> {
     /// Disabling gas calculation will likely speed up execution.
     pub fn calculate_gas(&mut self, value: bool) -> &mut Self {
         self.calculate_gas = value;
+        self
+    }
+
+    /// zk-miner: plan the proof's shards at each of `thresholds` (element thresholds) while
+    /// executing, from the same trace chunks as the gas: `ExecutionReport::shard_plans`.
+    pub fn plan_shards(&mut self, thresholds: &[u64]) -> &mut Self {
+        self.shard_plan_thresholds = thresholds.to_vec();
+        self
+    }
+
+    /// zk-miner: run the integrated provability check (`crate::provability`) on this execution
+    /// before proving: `ExecutionReport::provability_report`, and its first refusal as
+    /// `ExecutionReport::provability`. Its tiers replace [`Self::plan_shards`]'s.
+    pub fn provability_check(&mut self, opts: crate::provability::ProvabilityOpts) -> &mut Self {
+        self.provability_check = Some(opts);
         self
     }
 

@@ -1,5 +1,7 @@
 use std::{marker::PhantomData, sync::Arc};
 
+use enum_map::EnumMap;
+
 use serde::Serialize;
 use sp1_hypercube::air::PROOF_NONCE_NUM_WORDS;
 use sp1_jit::{MemReads, MemValue, MinimalTrace, TraceChunk};
@@ -39,6 +41,18 @@ pub struct SplicingVM<'a, M: ExecutionMode> {
     pub touched_pages: &'a mut CompressedPages,
     /// Phantom data for the execution mode.
     _mode: PhantomData<M>,
+    /// Shard planning only (`crate::plan`; the prover leaves it `false`): at the end of the trace
+    /// chunk, return `TraceEnd` and keep the open shard in `shape_checker`, so the planner can
+    /// resume it in the next chunk's VM. The cuts are then those of one chunk over the whole run,
+    /// as the controller's carry makes them (`OpenShard`).
+    pub carry_open_shard: bool,
+    /// The trace area (`ShapeChecker` area, slack included) of the last shard this VM cut.
+    pub last_shard_area: u64,
+    /// The largest chip height of the last shard this VM cut.
+    pub last_shard_height: u64,
+    /// Per syscall code, the precompile events this VM sent out of its core shards (deferred:
+    /// `should_send` and not retained). The controller proves them in precompile shards.
+    pub deferred_events: EnumMap<SyscallCode, u64>,
 }
 
 impl SplicingVM<'_, SupervisorMode> {
@@ -60,6 +74,10 @@ impl SplicingVM<'_, SupervisorMode> {
 
             match result {
                 CycleResult::Done(false) => {}
+                // Shard planning: keep the open shard's state for the next chunk.
+                CycleResult::TraceEnd if self.carry_open_shard => {
+                    return Ok(CycleResult::TraceEnd);
+                }
                 CycleResult::ShardBoundary | CycleResult::TraceEnd => {
                     self.start_new_shard();
                     return Ok(CycleResult::ShardBoundary);
@@ -197,6 +215,10 @@ impl SplicingVM<'_, UserMode> {
 
             match result {
                 CycleResult::Done(false) => {}
+                // Shard planning: keep the open shard's state for the next chunk.
+                CycleResult::TraceEnd if self.carry_open_shard => {
+                    return Ok(CycleResult::TraceEnd);
+                }
                 CycleResult::ShardBoundary | CycleResult::TraceEnd => {
                     self.start_new_shard();
                     return Ok(CycleResult::ShardBoundary);
@@ -382,11 +404,7 @@ impl SplicingVM<'_, UserMode> {
 /// (with an `ecall`; the SDK does so only in its halt) long before halting, and a shard is not cut
 /// between a commit and the halt, so this one would grow until the halt, past what can be proven.
 fn commit_long_before_halt() -> ExecutionError {
-    ExecutionError::Other(
-        "the program made a commit syscall long before it halted: the shard holding the commit \
-         cannot end before the halt, and it outgrew what a shard can prove"
-            .to_string(),
-    )
+    ExecutionError::CommitLongBeforeHalt()
 }
 
 impl<M: ExecutionMode> SplicingVM<'_, M> {
@@ -410,6 +428,8 @@ impl<M: ExecutionMode> SplicingVM<'_, M> {
 
     // Indicate that a new shard is starting.
     fn start_new_shard(&mut self) {
+        self.last_shard_area = self.shape_checker.trace_area();
+        self.last_shard_height = self.shape_checker.max_height();
         self.shape_checker.reset(self.core.clk());
         self.core.register_refresh();
     }
@@ -445,6 +465,10 @@ impl<'a, M: ExecutionMode> SplicingVM<'a, M> {
                 },
             ),
             _mode: PhantomData,
+            carry_open_shard: false,
+            last_shard_area: 0,
+            last_shard_height: 0,
+            deferred_events: EnumMap::default(),
         }
     }
 
@@ -498,6 +522,7 @@ impl<'a, M: ExecutionMode> SplicingVM<'a, M> {
                 self.shape_checker.handle_retained_syscall(code);
             } else {
                 self.shape_checker.syscall_sent();
+                self.deferred_events[code] += 1;
             }
         }
 

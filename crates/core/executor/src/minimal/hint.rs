@@ -6,15 +6,26 @@ pub unsafe fn hint_read(
     ptr: u64,
     len: u64,
 ) -> Result<Option<u64>, Interrupt> {
-    panic_if_input_exhausted(ctx);
+    // zk-miner: a read needs a next input of exactly `len` bytes and an 8-aligned address;
+    // otherwise the run cannot go on, and is refused.
+    if ctx.input_buffer().front().is_none_or(|next| next.len() as u64 != len)
+        || !ptr.is_multiple_of(8)
+    {
+        ctx.refuse_unprovable(crate::minimal::unprovable::HINT_READ_INPUT);
+        return Ok(None);
+    }
+    // zk-miner: the words (and the trailing zero word) must lie below `2^40`, the end of the
+    // prover's touched-address bitmap and of this executor's memory.
+    let end = len.div_ceil(8).checked_mul(8).and_then(|n| ptr.checked_add(n + 8));
+    if end.is_none_or(|end| end > 1 << crate::memory::MAX_LOG_ADDR) {
+        ctx.refuse_unprovable(crate::minimal::unprovable::HINT_ADDRESS);
+        return Ok(None);
+    }
 
     // SAFETY: The input stream is not empty, as checked above, so the back is not None
     let vec = unsafe { ctx.input_buffer().pop_front().unwrap_unchecked() };
 
     ctx.trace_hint(ptr, vec.clone());
-
-    assert_eq!(vec.len() as u64, len, "hint input stream read length mismatch");
-    assert_eq!(ptr % 8, 0, "hint read address not aligned to 8 bytes");
 
     // Chunk the bytes into words.
     let (chunks, remainder) = vec.as_chunks::<8>();
@@ -45,12 +56,6 @@ pub unsafe fn hint_read(
     ctx.mw_hint(ptr + (chunk_count * 8) as u64, final_word);
 
     Ok(None)
-}
-
-unsafe fn panic_if_input_exhausted(ctx: &mut impl SyscallContext) {
-    if ctx.input_buffer().is_empty() {
-        panic!("hint input stream exhausted");
-    }
 }
 
 #[allow(clippy::unnecessary_wraps)]

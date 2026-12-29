@@ -88,7 +88,27 @@ pub enum ExecutionError {
     #[error("child executor process was killed externally")]
     ChildKilled(),
 
+    /// zk-miner: the run cannot be proven and the executor stopped where it found that (see
+    /// `sp1_core_executor::unprovable`); the message starts as zk-miner's refusal of a noted run.
+    #[error("the guest does something no proof can carry: {0}")]
+    Unprovable(String),
+
     /// A generic error.
     #[error("{0}")]
     Other(String),
+
+    /// zk-miner: a shard holding a commit syscall exceeds the room the sharding threshold keeps
+    /// for the halt (the splicer never cuts a shard between a commit and the halt). Deterministic
+    /// in the program, its input and the threshold. The message is the splicer's.
+    /// Appended last so the earlier variants keep their serde indices.
+    #[error(
+        "the program made a commit syscall long before it halted: the shard holding the commit \
+         cannot end before the halt, and it outgrew what a shard can prove"
+    )]
+    CommitLongBeforeHalt(),
+
+    /// zk-miner: the deferred events do not split into shards at this threshold
+    /// ([`crate::SplitError`]). Deterministic in the program, its input and the threshold.
+    #[error("the prover cannot shard this execution: {0}")]
+    Split(crate::SplitError),
 }

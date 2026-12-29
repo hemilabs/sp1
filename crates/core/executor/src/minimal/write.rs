@@ -225,19 +225,32 @@ pub(crate) unsafe fn write(ctx: &mut impl SyscallContext, arg1: u64, arg2: u64) 
     }
 
     use crate::hook::{bls, fp_ops, hook_ecrecover, hook_ed_decompress, hook_rsa_mul_mod, HookEnv};
-    let env = HookEnv {};
-    let hook_return = match fd as u32 {
-        FD_BLS12_381_INVERSE => Some(bls::hook_bls12_381_inverse(env, slice)),
-        FD_BLS12_381_SQRT => Some(bls::hook_bls12_381_sqrt(env, slice)),
-        FD_FP_INV => Some(fp_ops::hook_fp_inverse(env, slice)),
-        FD_FP_SQRT => Some(fp_ops::hook_fp_sqrt(env, slice)),
-        FD_ECRECOVER_HOOK => Some(hook_ecrecover(env, slice)),
-        FD_EDDECOMPRESS => Some(hook_ed_decompress(env, slice)),
-        FD_RSA_MUL_MOD => Some(hook_rsa_mul_mod(env, slice)),
+    type HookFn = fn(HookEnv, &[u8]) -> Vec<Vec<u8>>;
+    let hook: Option<HookFn> = match fd as u32 {
+        FD_BLS12_381_INVERSE => Some(bls::hook_bls12_381_inverse),
+        FD_BLS12_381_SQRT => Some(bls::hook_bls12_381_sqrt),
+        FD_FP_INV => Some(fp_ops::hook_fp_inverse),
+        FD_FP_SQRT => Some(fp_ops::hook_fp_sqrt),
+        FD_ECRECOVER_HOOK => Some(hook_ecrecover),
+        FD_EDDECOMPRESS => Some(hook_ed_decompress),
+        FD_RSA_MUL_MOD => Some(hook_rsa_mul_mod),
         _ => {
             tracing::warn!("Unsupported file descriptor: {}", fd);
             None
         }
+    };
+    // zk-miner: the hooks check their input (a length, a non-zero or canonical element); a hook
+    // that rejects its input is refused.
+    let hook_return = if let Some(hook) = hook {
+        let out =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(HookEnv {}, slice)));
+        if out.is_err() {
+            ctx.refuse_unprovable(super::unprovable::HOOK_INPUT);
+            return None;
+        }
+        out.ok()
+    } else {
+        None
     };
 
     if let Some(hook_return) = hook_return {

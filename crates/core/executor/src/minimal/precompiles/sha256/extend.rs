@@ -9,7 +9,11 @@ pub(crate) unsafe fn sha256_extend(
     arg2: u64,
 ) -> Result<Option<u64>, Interrupt> {
     let w_ptr = arg1;
-    assert!(arg2 == 0, "arg2 must be 0");
+    // zk-miner: a non-zero arg2 is refused (`ecall_handler` noted it).
+    if arg2 != 0 {
+        ctx.refuse_unprovable(unprovable::SYSCALL_ARGUMENT_NOT_ZERO);
+        return Ok(None);
+    }
 
     ctx.prot_slice_check(w_ptr, 16, PROT_READ)?;
     ctx.bump_memory_clk();

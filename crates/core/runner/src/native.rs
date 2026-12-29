@@ -121,6 +121,27 @@ impl MinimalExecutorRunner {
         Provability::NotTracked
     }
 
+    /// zk-miner: the final-state summary the completeness check reads, once the run has ended.
+    /// `None` where the executor does not keep it (the native runner).
+    #[must_use]
+    pub fn final_state_summary(&self) -> Option<sp1_core_executor::ExecutorFinalState> {
+        None
+    }
+
+    /// zk-miner: the lowest word a proven access stamped that `covered` does not hold; the native
+    /// executor cannot tell (`None`).
+    #[must_use]
+    pub fn first_stamped_word_outside(&self, covered: impl Fn(u64) -> bool) -> Option<Option<u64>> {
+        let _ = covered;
+        None
+    }
+
+    /// zk-miner: the precompile ecalls so far; the native executor does not count them.
+    #[must_use]
+    pub fn precompile_ecalls(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;
