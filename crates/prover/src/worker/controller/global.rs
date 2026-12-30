@@ -3,8 +3,9 @@ use std::sync::Arc;
 use itertools::Itertools;
 use sp1_core_executor::{
     chunked_memory_init_events,
-    events::{MemoryInitializeFinalizeEvent, PageProtInitializeFinalizeEvent},
-    CompressedMemory, CompressedPages, Program, SP1CoreOpts, SplitOpts, UnsafeMemory,
+    events::{MemoryInitializeFinalizeEvent, MemoryRecord, PageProtInitializeFinalizeEvent},
+    CompressedMemory, CompressedPages, ExecutionError, Program, SP1CoreOpts, SplitOpts,
+    UnsafeMemory,
 };
 use sp1_core_executor_runner::MinimalExecutorRunner;
 use sp1_hypercube::air::ShardRange;
@@ -132,196 +133,108 @@ impl GlobalMemoryHandler {
                     .blocking_recv()
                     .map_err(|_| anyhow::anyhow!("failed to receive minimal executor"))?;
 
-                // Add hint init addresses to the global bitmap and stash their init values
-                // (hints get init events whose value is the hint chunk, not 0).
-                let mut hint_init_values: hashbrown::HashMap<u64, u64> = hashbrown::HashMap::new();
-                for (addr, value) in minimal_executor.hints().iter() {
-                    for event in chunked_memory_init_events(*addr, value) {
-                        touched_global.insert(event.addr, true);
-                        hint_init_values.insert(event.addr, event.value);
-                    }
-                }
-
-                // Add program-memory-image addresses to the bitmap; they DO get finalize events,
-                // but NOT init events (initialization is folded into the program cumulative sum).
-                for &addr in program.memory_image.keys() {
-                    touched_global.insert(addr, true);
-                }
+                // Add the hint words and the memory image to the bitmap.
+                let hint_init_values =
+                    global_memory_bitmap(&mut touched_global, minimal_executor.hints(), &program);
 
                 // Wait for the final VM state (registers).
                 let final_state = final_state_rx
                     .blocking_recv()
                     .map_err(|_| anyhow::anyhow!("failed to receive final state"))?;
 
+                // zk-miner: the compress tree's whole-run checks (`crate::complete`) on the
+                // executor's final state, before any memory shard is emitted.
+                let fail_fast = sp1_hypercube::prover::self_check_enabled();
+                if let Some(state) = minimal_executor.final_state_summary().filter(|_| fail_fast) {
+                    let input = crate::complete::CompletenessInput {
+                        state,
+                        registers_touched: Some(
+                            final_state
+                                .registers
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, r)| r.timestamp != 0)
+                                .fold(0u32, |acc, (i, _)| acc | 1 << i),
+                        ),
+                        final_timestamp: Some(final_state.timestamp),
+                        num_deferred_proofs,
+                    };
+                    if let Err(failures) = crate::complete::completeness_check(&input) {
+                        let why =
+                            failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+                        return Err(TaskError::Fatal(anyhow::Error::new(
+                            crate::worker::ProvingFailure::guest(
+                                crate::worker::FailureStage::Completeness,
+                                why,
+                            ),
+                        )));
+                    }
+                }
+
                 // Get the split opts (needed up front to size shard buffers).
-                let split_opts = SplitOpts::new(
+                let split_opts = SplitOpts::try_new(
                     &opts,
                     program.instructions.len(),
                     program.enable_untrusted_programs,
-                );
+                )
+                .map_err(|e| TaskError::Execution(ExecutionError::Split(e)))?;
                 let threshold = split_opts.memory;
 
-                let mut previous_init_addr = 0u64;
-                let mut previous_finalize_addr = 0u64;
                 let mut previous_init_page_idx = 0u64;
                 let mut previous_finalize_page_idx = 0u64;
-                let mut shard_counter = 0usize;
 
-                // Streaming shard emission: instead of materializing the full
-                // `memory_initialize_events` and `memory_finalize_events` Vecs and then
-                // `.chunks(threshold)`-ing them, we accumulate per-shard buffers and emit
-                // a shard as soon as either buffer fills.
-                //
-                // Since `finalize_buffer` grows >= `init_buffer` at every step (program-image
-                // addresses push to finalize but not init), `finalize_buffer` always reaches
-                // `threshold` first or at the same time. The total shard count is therefore
-                // `ceil(N_finalize / threshold)`, matching what
-                // `max(ceil(N_init/threshold), ceil(N_finalize/threshold))` produced before.
-                let mut init_buffer: Vec<MemoryInitializeFinalizeEvent> =
-                    Vec::with_capacity(threshold);
-                let mut final_buffer: Vec<MemoryInitializeFinalizeEvent> =
-                    Vec::with_capacity(threshold);
-
-                // Macro to flush the current buffers as one global memory shard. Implemented
-                // as a macro (not a closure) so the borrow checker doesn't have to reason
-                // about simultaneous &mut borrows of the many surrounding locals.
-                macro_rules! flush_memory_shard {
-                    () => {{
-                        if !init_buffer.is_empty() || !final_buffer.is_empty() {
-                            let last_init_addr =
-                                init_buffer.last().map(|e| e.addr).unwrap_or(previous_init_addr);
-                            let last_finalize_addr = final_buffer
-                                .last()
-                                .map(|e| e.addr)
-                                .unwrap_or(previous_finalize_addr);
-                            let last_init_page_idx = previous_init_page_idx;
-                            let last_finalize_page_idx = previous_finalize_page_idx;
-                            tracing::debug!(
-                                shard_counter,
-                                init_len = init_buffer.len(),
-                                final_len = final_buffer.len(),
-                                last_init_addr,
-                                last_finalize_addr,
-                                "emit global memory shard"
-                            );
-                            let range = ShardRange {
-                                timestamp_range: (final_state.timestamp, final_state.timestamp),
-                                initialized_address_range: (previous_init_addr, last_init_addr),
-                                finalized_address_range: (
-                                    previous_finalize_addr,
-                                    last_finalize_addr,
-                                ),
-                                initialized_page_index_range: (
-                                    previous_init_page_idx,
-                                    last_init_page_idx,
-                                ),
-                                finalized_page_index_range: (
-                                    previous_finalize_page_idx,
-                                    last_finalize_page_idx,
-                                ),
-                                deferred_proof_range: (
-                                    num_deferred_proofs as u64,
-                                    num_deferred_proofs as u64,
-                                ),
+                // zk-miner: the events come from `emit_global_memory_shards`, which the check
+                // before proving calls too (`crate::provability`); this sink turns each shard
+                // into the task the core workers prove.
+                let mut first_shard = true;
+                let emitted = emit_global_memory_shards(
+                    &program,
+                    &touched_global,
+                    &hint_init_values,
+                    &final_state.registers,
+                    threshold,
+                    // SAFETY: the executor has finished; its memory is no longer written.
+                    |addr| {
+                        let v = unsafe { memory.get(addr) };
+                        (v.value, v.clk)
+                    },
+                    |shard: MemoryShardEvents| {
+                        // zk-miner: a consistency check of the emitter: the memory global
+                        // chips start at (address 0, value 0) (`memory/global.rs`).
+                        if fail_fast && std::mem::take(&mut first_shard) {
+                            let first_ok = |e: Option<&MemoryInitializeFinalizeEvent>| {
+                                e.is_some_and(|e| e.addr == 0 && e.value == 0)
                             };
-                            // Swap the filled buffers out for fresh pre-allocated ones so we
-                            // don't reallocate on every flush.
-                            let initialize_events =
-                                std::mem::replace(&mut init_buffer, Vec::with_capacity(threshold));
-                            let finalize_events =
-                                std::mem::replace(&mut final_buffer, Vec::with_capacity(threshold));
-                            let mem_global_shard = GlobalMemoryShard {
-                                final_state,
-                                initialize_events,
-                                finalize_events,
-                                page_prot_initialize_events: vec![],
-                                page_prot_finalize_events: vec![],
-                                previous_init_addr,
-                                previous_finalize_addr,
-                                previous_init_page_idx,
-                                previous_finalize_page_idx,
-                                last_init_addr,
-                                last_finalize_addr,
-                                last_init_page_idx,
-                                last_finalize_page_idx,
-                            };
-                            let data = TraceData::Memory(Box::new(mem_global_shard));
-                            shard_data_tx
-                                .send((range, data))
-                                .map_err(|e| anyhow::anyhow!("failed to send shard data: {}", e))?;
-                            previous_init_addr = last_init_addr;
-                            previous_finalize_addr = last_finalize_addr;
-                            previous_init_page_idx = last_init_page_idx;
-                            previous_finalize_page_idx = last_finalize_page_idx;
-                            shard_counter += 1;
-                        }
-                    }};
-                }
-
-                // Now stream-merge the global touched bitmap and register addresses in
-                // ascending order, pushing init/finalize events into the buffers.
-                // Source A: the bitmap (8-byte-aligned memory addresses).
-                // Source B: register addresses 0..32 with timestamp != 0 — registers use the
-                // raw index as address and override any colliding bitmap entry.
-                let bitmap_addrs = touched_global.is_set();
-                let register_addrs: Vec<u64> = final_state
-                    .registers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.timestamp != 0)
-                    .map(|(i, _)| i as u64)
-                    .collect();
-                // register_addrs is already sorted ascending (iter().enumerate()).
-
-                let mut bit_i = 0usize;
-                let mut reg_i = 0usize;
-                while bit_i < bitmap_addrs.len() || reg_i < register_addrs.len() {
-                    let (use_reg, addr) = match (
-                        bitmap_addrs.get(bit_i).copied(),
-                        register_addrs.get(reg_i).copied(),
-                    ) {
-                        (Some(b), Some(r)) => {
-                            if r <= b {
-                                (true, r)
-                            } else {
-                                (false, b)
+                            if !first_ok(shard.initialize_events.first())
+                                || !first_ok(shard.finalize_events.first())
+                            {
+                                return Err(anyhow::Error::new(
+                                    crate::worker::ProvingFailure::guest(
+                                        crate::worker::FailureStage::MemoryBoundary,
+                                        "the first global memory rows are not (address 0, value 0)",
+                                    ),
+                                ));
                             }
                         }
-                        (None, Some(r)) => (true, r),
-                        (Some(b), None) => (false, b),
-                        (None, None) => break,
-                    };
-                    if use_reg {
-                        let entry = &final_state.registers[addr as usize];
-                        init_buffer.push(MemoryInitializeFinalizeEvent::initialize(addr, 0));
-                        final_buffer.push(MemoryInitializeFinalizeEvent::finalize(
-                            addr,
-                            entry.value,
-                            entry.timestamp,
-                        ));
-                        reg_i += 1;
-                        if bitmap_addrs.get(bit_i).copied() == Some(addr) {
-                            bit_i += 1;
-                        }
-                    } else {
-                        bit_i += 1;
-                        if !program.memory_image.contains_key(&addr) {
-                            let init_value = hint_init_values.get(&addr).copied().unwrap_or(0);
-                            init_buffer
-                                .push(MemoryInitializeFinalizeEvent::initialize(addr, init_value));
-                        }
-                        let v = unsafe { memory.get(addr) };
-                        final_buffer
-                            .push(MemoryInitializeFinalizeEvent::finalize(addr, v.value, v.clk));
-                    }
-                    if init_buffer.len() >= threshold || final_buffer.len() >= threshold {
-                        flush_memory_shard!();
-                    }
-                }
-                // Emit any trailing partial shard.
-                flush_memory_shard!();
+                        tracing::debug!(
+                            init_len = shard.initialize_events.len(),
+                            final_len = shard.finalize_events.len(),
+                            last_init_addr = shard.last_init_addr,
+                            last_finalize_addr = shard.last_finalize_addr,
+                            "emit global memory shard"
+                        );
+                        let (range, mem_global_shard) =
+                            memory_shard_task(shard, final_state, num_deferred_proofs);
+                        let data = TraceData::Memory(Box::new(mem_global_shard));
+                        shard_data_tx
+                            .send((range, data))
+                            .map_err(|e| anyhow::anyhow!("failed to send shard data: {}", e))
+                    },
+                )?;
+                let previous_init_addr = emitted.last_init_addr;
+                let previous_finalize_addr = emitted.last_finalize_addr;
                 tracing::debug!(
-                    total_memory_shards = shard_counter,
+                    total_memory_shards = emitted.shards,
                     "memory shard emission complete"
                 );
 
@@ -500,4 +413,191 @@ impl GlobalMemoryHandler {
 
         Ok(())
     }
+}
+
+/// zk-miner: completes the controller's global memory bitmap: `touched` (the splicer's touched
+/// words) gains every hint word and every memory-image word. Returns each hint word's init value
+/// (hints get init events whose value is the hint chunk, not 0). Image words get finalize events
+/// but no init events (their initialization is folded into the program's cumulative sum).
+pub fn global_memory_bitmap(
+    touched: &mut CompressedMemory,
+    hints: &[(u64, Vec<u8>)],
+    program: &Program,
+) -> hashbrown::HashMap<u64, u64> {
+    let mut hint_init_values = hashbrown::HashMap::new();
+    for (addr, value) in hints {
+        for event in chunked_memory_init_events(*addr, value) {
+            touched.insert(event.addr, true);
+            hint_init_values.insert(event.addr, event.value);
+        }
+    }
+    for &addr in program.memory_image.keys() {
+        touched.insert(addr, true);
+    }
+    hint_init_values
+}
+
+/// zk-miner: one global memory shard's events, as [`emit_global_memory_shards`] cuts them.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryShardEvents {
+    /// The init events, ascending by address.
+    pub initialize_events: Vec<MemoryInitializeFinalizeEvent>,
+    /// The finalize events, ascending by address.
+    pub finalize_events: Vec<MemoryInitializeFinalizeEvent>,
+    /// The last init address of the shard before (0 for the first).
+    pub previous_init_addr: u64,
+    /// The last finalize address of the shard before (0 for the first).
+    pub previous_finalize_addr: u64,
+    /// This shard's last init address (the previous one if it has none).
+    pub last_init_addr: u64,
+    /// This shard's last finalize address (the previous one if it has none).
+    pub last_finalize_addr: u64,
+}
+
+/// zk-miner: the task the controller sends a core worker for one memory shard: its range and its
+/// [`GlobalMemoryShard`]. The memory shards come before the page-protection shards, so their page
+/// indices are all 0. The full check (`crate::fullcheck`) builds its memory shards with it too.
+#[must_use]
+pub fn memory_shard_task(
+    shard: MemoryShardEvents,
+    final_state: FinalVmState,
+    num_deferred_proofs: usize,
+) -> (ShardRange, GlobalMemoryShard) {
+    let range = ShardRange {
+        timestamp_range: (final_state.timestamp, final_state.timestamp),
+        initialized_address_range: (shard.previous_init_addr, shard.last_init_addr),
+        finalized_address_range: (shard.previous_finalize_addr, shard.last_finalize_addr),
+        initialized_page_index_range: (0, 0),
+        finalized_page_index_range: (0, 0),
+        deferred_proof_range: (num_deferred_proofs as u64, num_deferred_proofs as u64),
+    };
+    let task = GlobalMemoryShard {
+        final_state,
+        initialize_events: shard.initialize_events,
+        finalize_events: shard.finalize_events,
+        page_prot_initialize_events: vec![],
+        page_prot_finalize_events: vec![],
+        previous_init_addr: shard.previous_init_addr,
+        previous_finalize_addr: shard.previous_finalize_addr,
+        previous_init_page_idx: 0,
+        previous_finalize_page_idx: 0,
+        last_init_addr: shard.last_init_addr,
+        last_finalize_addr: shard.last_finalize_addr,
+        last_init_page_idx: 0,
+        last_finalize_page_idx: 0,
+    };
+    (range, task)
+}
+
+/// zk-miner: what [`emit_global_memory_shards`] emitted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryEmission {
+    /// The memory shards.
+    pub shards: usize,
+    /// The last shard's last init address.
+    pub last_init_addr: u64,
+    /// The last shard's last finalize address.
+    pub last_finalize_addr: u64,
+}
+
+/// zk-miner: the global memory shards of a run, in order, each handed to `sink`: the words of
+/// `bitmap` (from [`global_memory_bitmap`]) merged with the registers in ascending address order,
+/// cut once `threshold` (`SplitOpts::memory`) init or finalize events are buffered. A register is
+/// emitted if it is x0 or has a final timestamp, and overrides a bitmap word at its
+/// address; every register and every non-image word gets an init event (a hint word's value, else
+/// 0), every word a finalize event with its final `(value, clk)` from `final_memory`.
+///
+/// The controller proves what this emits, and the check before proving replays it, so both see the
+/// same shards.
+///
+/// # Errors
+///
+/// The first error of `sink`, which stops the emission.
+pub fn emit_global_memory_shards<E>(
+    program: &Program,
+    bitmap: &CompressedMemory,
+    hint_init_values: &hashbrown::HashMap<u64, u64>,
+    registers: &[MemoryRecord; 32],
+    threshold: usize,
+    final_memory: impl Fn(u64) -> (u64, u64),
+    mut sink: impl FnMut(MemoryShardEvents) -> Result<(), E>,
+) -> Result<MemoryEmission, E> {
+    let mut emission = MemoryEmission::default();
+    // Since the finalize buffer grows at least as fast as the init buffer at every step (image
+    // words push a finalize event but no init event), it reaches `threshold` first or at the same
+    // time: the shard count is `ceil(N_finalize / threshold)`.
+    let mut init_buffer: Vec<MemoryInitializeFinalizeEvent> = Vec::with_capacity(threshold);
+    let mut final_buffer: Vec<MemoryInitializeFinalizeEvent> = Vec::with_capacity(threshold);
+    let mut flush = |init_buffer: &mut Vec<MemoryInitializeFinalizeEvent>,
+                     final_buffer: &mut Vec<MemoryInitializeFinalizeEvent>,
+                     emission: &mut MemoryEmission|
+     -> Result<(), E> {
+        if init_buffer.is_empty() && final_buffer.is_empty() {
+            return Ok(());
+        }
+        let last_init_addr = init_buffer.last().map_or(emission.last_init_addr, |e| e.addr);
+        let last_finalize_addr =
+            final_buffer.last().map_or(emission.last_finalize_addr, |e| e.addr);
+        sink(MemoryShardEvents {
+            initialize_events: std::mem::replace(init_buffer, Vec::with_capacity(threshold)),
+            finalize_events: std::mem::replace(final_buffer, Vec::with_capacity(threshold)),
+            previous_init_addr: emission.last_init_addr,
+            previous_finalize_addr: emission.last_finalize_addr,
+            last_init_addr,
+            last_finalize_addr,
+        })?;
+        emission.shards += 1;
+        emission.last_init_addr = last_init_addr;
+        emission.last_finalize_addr = last_finalize_addr;
+        Ok(())
+    };
+
+    // Stream-merge the bitmap (8-byte-aligned memory addresses) and the register addresses (their
+    // index; already ascending) in ascending order.
+    let bitmap_addrs = bitmap.is_set();
+    let register_addrs: Vec<u64> = registers
+        .iter()
+        .enumerate()
+        // x0 and every register the run touched.
+        .filter(|(i, e)| *i == 0 || e.timestamp != 0)
+        .map(|(i, _)| i as u64)
+        .collect();
+    let mut bit_i = 0usize;
+    let mut reg_i = 0usize;
+    loop {
+        let (use_reg, addr) =
+            match (bitmap_addrs.get(bit_i).copied(), register_addrs.get(reg_i).copied()) {
+                (Some(b), Some(r)) => (r <= b, r.min(b)),
+                (None, Some(r)) => (true, r),
+                (Some(b), None) => (false, b),
+                (None, None) => break,
+            };
+        if use_reg {
+            let entry = &registers[addr as usize];
+            init_buffer.push(MemoryInitializeFinalizeEvent::initialize(addr, 0));
+            final_buffer.push(MemoryInitializeFinalizeEvent::finalize(
+                addr,
+                entry.value,
+                entry.timestamp,
+            ));
+            reg_i += 1;
+            if bitmap_addrs.get(bit_i).copied() == Some(addr) {
+                bit_i += 1;
+            }
+        } else {
+            bit_i += 1;
+            if !program.memory_image.contains_key(&addr) {
+                let init_value = hint_init_values.get(&addr).copied().unwrap_or(0);
+                init_buffer.push(MemoryInitializeFinalizeEvent::initialize(addr, init_value));
+            }
+            let (value, clk) = final_memory(addr);
+            final_buffer.push(MemoryInitializeFinalizeEvent::finalize(addr, value, clk));
+        }
+        if init_buffer.len() >= threshold || final_buffer.len() >= threshold {
+            flush(&mut init_buffer, &mut final_buffer, &mut emission)?;
+        }
+    }
+    // The trailing partial shard.
+    flush(&mut init_buffer, &mut final_buffer, &mut emission)?;
+    Ok(emission)
 }

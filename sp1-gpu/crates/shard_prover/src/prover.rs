@@ -32,7 +32,7 @@ use sp1_hypercube::prover::ZerocheckAir;
 use sp1_hypercube::{
     air::{MachineAir, MachineProgram},
     prover::{AirProver, PreprocessedData, ProverPermit, ProverSemaphore, ProvingKey},
-    Machine, MachineVerifyingKey, ShardProof,
+    Machine, MachineRecord, MachineVerifyingKey, ShardProof,
 };
 use sp1_hypercube::{septic_digest::SepticDigest, SP1PcsProof, ShardContextImpl};
 use std::collections::{BTreeMap, BTreeSet};
@@ -347,6 +347,9 @@ where
 
         let buffer = self.inner.get_buffer().await;
 
+        // A shard of a cancelled proof stops before each costly phase.
+        let cancel = record.cancel_flag();
+        sp1_hypercube::prover::stop_if_cancelled(cancel.as_ref());
         let record = Arc::new(record);
 
         // Generate trace. If the program's preprocessed traces and commitment are cached, the
@@ -460,7 +463,7 @@ where
         // Observe the preprocessed information.
         vk.observe_into(&mut challenger);
 
-        let shard_data = ShardData { main_trace_data };
+        let shard_data = ShardData { main_trace_data, cancel };
 
         let inner = self.inner.clone();
         #[cfg(target_os = "macos")]
@@ -478,7 +481,9 @@ where
             }
         })
         .await
-        .unwrap();
+        // A shard self-check failure, a cancel (or any panic) keeps its payload for the worker to
+        // classify (`sp1_hypercube::prover::self_check_failure_of`, `shard_cancelled`).
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
         #[cfg(target_os = "macos")]
         o1_shard.end();
 
@@ -496,6 +501,9 @@ where
         record: <PC::Air as MachineAir<GC::F>>::Record,
         prover_permits: ProverSemaphore,
     ) -> (ShardProof<GC, <PC::C as MultilinearPcsVerifier<GC>>::Proof>, ProverPermit) {
+        // A shard of a cancelled proof stops before each costly phase.
+        let cancel = record.cancel_flag();
+        sp1_hypercube::prover::stop_if_cancelled(cancel.as_ref());
         // Generate the traces.
         let record = Arc::new(record);
 
@@ -535,6 +543,7 @@ where
                 permit,
                 trace_buffer,
             },
+            cancel,
         };
 
         let mut challenger = GC::default_challenger();
@@ -556,7 +565,9 @@ where
             }
         })
         .await
-        .unwrap();
+        // A shard self-check failure, a cancel (or any panic) keeps its payload for the worker to
+        // classify (`sp1_hypercube::prover::self_check_failure_of`, `shard_cancelled`).
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
         #[cfg(target_os = "macos")]
         o1_shard.end();
 
@@ -916,7 +927,8 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         TaskScope:
             sp1_gpu_jagged_assist::BranchingProgramKernel<GC::F, GC::EF, PC::DeviceChallenger>,
     {
-        let ShardData { main_trace_data } = data;
+        let ShardData { main_trace_data, cancel } = data;
+        sp1_hypercube::prover::stop_if_cancelled(cancel.as_ref());
         let MainTraceData { traces: pk, public_values, shard_chips, permit, mut trace_buffer } =
             main_trace_data;
 
@@ -969,6 +981,9 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
         #[cfg(target_os = "macos")]
         crate::metal_phases::begin("logup_gkr");
         sp1_gpu_cudart::vram_reset_peak();
+        sp1_hypercube::prover::stop_if_cancelled(cancel.as_ref());
+        // The transcript before the GKR proof, for the verifier's own check of it.
+        let gkr_checking = sp1_hypercube::prover::self_check_enabled().then(|| challenger.clone());
         let logup_gkr_proof = tracing::debug_span!("logup gkr proof").in_scope(|| {
             prove_logup_gkr::<GC, _>(
                 shard_chips,
@@ -989,6 +1004,39 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             peak_mib = peak_mib,
             "phase peak"
         );
+        if let Some(checking) = gkr_checking {
+            // The heights the transcript observed (`poly_size`), as the verifier reads them from
+            // the proof.
+            let heights = traces
+                .dense()
+                .main_table_index
+                .iter()
+                .map(|(name, offset)| (name.clone(), offset.poly_size))
+                .collect::<BTreeMap<_, _>>();
+            let started = std::time::Instant::now();
+            sp1_hypercube::prover::check_shard_interactions_with_heights::<
+                GC,
+                ShardContextImpl<GC, PC::C, PC::Air>,
+            >(
+                shard_chips,
+                &heights,
+                self.max_log_row_count as usize,
+                &logup_gkr_proof,
+                &public_values,
+                checking,
+                true,
+            );
+            tracing::debug!(
+                target: "sp1_self_check",
+                check = "gkr",
+                micros = started.elapsed().as_micros() as u64,
+                "shard self-check passed"
+            );
+        }
+        sp1_hypercube::prover::stop_if_cancelled(cancel.as_ref());
+        // The transcript before the zerocheck challenges.
+        let zerocheck_checking =
+            sp1_hypercube::prover::self_check_enabled().then(|| challenger.clone());
         // Get the challenge for batching constraints.
         let batching_challenge = challenger.sample_ext_element::<GC::EF>();
         // Get the challenge for batching the evaluations from the GKR proof.
@@ -1023,6 +1071,31 @@ impl<GC: IopCtx<F = Felt, EF = Ext>, PC: CudaShardProverComponents<GC>>
             peak_mib = peak_mib,
             "phase peak"
         );
+        if let Some(checking) = zerocheck_checking {
+            let started = std::time::Instant::now();
+            sp1_hypercube::prover::check_shard_constraints::<
+                GC,
+                ShardContextImpl<GC, PC::C, PC::Air>,
+            >(
+                shard_chips,
+                self.max_log_row_count as usize,
+                sp1_hypercube::prover::ZerocheckClaims {
+                    opened_values: &shard_open_values,
+                    gkr_evaluations: &logup_gkr_proof.logup_evaluations,
+                    zerocheck_proof: &zerocheck_partial_sumcheck_proof,
+                },
+                &public_values,
+                checking,
+                true,
+            );
+            tracing::debug!(
+                target: "sp1_self_check",
+                check = "zerocheck",
+                micros = started.elapsed().as_micros() as u64,
+                "shard self-check passed"
+            );
+        }
+        sp1_hypercube::prover::stop_if_cancelled(cancel.as_ref());
 
         #[cfg(target_os = "macos")]
         crate::metal_phases::begin("evaluation_claims");

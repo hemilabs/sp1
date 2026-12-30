@@ -80,6 +80,28 @@ impl MinimalExecutorRunner {
         }
     }
 
+    /// zk-miner: the final-state summary the completeness check reads, once the run has ended.
+    /// `None` where the executor does not keep it (the native runner).
+    #[must_use]
+    pub fn final_state_summary(&self) -> Option<sp1_core_executor::ExecutorFinalState> {
+        Some(self.inner.final_state_summary())
+    }
+
+    /// zk-miner: the lowest word a proven access stamped that `covered` does not hold
+    /// (`Some(None)`: every one is covered). `None` where the executor cannot tell (the native
+    /// runner).
+    #[must_use]
+    pub fn first_stamped_word_outside(&self, covered: impl Fn(u64) -> bool) -> Option<Option<u64>> {
+        Some(self.inner.first_stamped_word_outside(covered))
+    }
+
+    /// zk-miner: the precompile ecalls so far, (all, hashes). `None` where the executor does not
+    /// count them (the native runner).
+    #[must_use]
+    pub fn precompile_ecalls(&self) -> Option<(u64, u64)> {
+        Some(self.inner.precompile_ecalls())
+    }
+
     /// Redirect guest output to the configured channels.
     pub fn set_output_consumers(&mut self, consumers: OutputConsumers) {
         self.output_consumers = consumers;

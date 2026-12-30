@@ -149,7 +149,8 @@ impl<F: Field, A: MachineAir<F>> TraceGenerator<F, A, CpuBackend>
             // Get the public values from the record.
             let public_values = record.public_values::<F>();
 
-            tx.send((chips_and_traces, public_values)).ok().unwrap();
+            // A send to a dropped receiver (the shard's task stopped) is ignored.
+            tx.send((chips_and_traces, public_values)).ok();
             // Emphasize that we are dropping the record after sending the traces.
             drop(record);
         });
@@ -223,7 +224,8 @@ impl<F: Field, A: MachineAir<F>> TraceGenerator<F, A, CpuBackend>
                     trace.map(Mle::from).map(|tr| (name, tr))
                 })
                 .collect::<BTreeMap<_, _>>();
-            tx.send(named_preprocessed_traces).ok().unwrap();
+            // A send to a dropped receiver (the shard's task stopped) is ignored.
+            tx.send(named_preprocessed_traces).ok();
         });
 
         // Wait for the traces to be generated and copy them to the target backend.
@@ -287,7 +289,8 @@ impl<F: Field, A: MachineAir<F>> TraceGenerator<F, A, CpuBackend>
 
             // Get the public values from the record.
             let public_values = record.public_values::<F>();
-            tx.send((named_preprocessed_traces, chips_and_traces, public_values)).ok().unwrap();
+            // A send to a dropped receiver (the shard's task stopped) is ignored.
+            tx.send((named_preprocessed_traces, chips_and_traces, public_values)).ok();
             // Emphasize that we are dropping the record after sending the traces.
             drop(record);
         });

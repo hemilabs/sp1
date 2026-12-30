@@ -201,24 +201,77 @@ pub struct SplitOpts {
     pub page_prot: usize,
 }
 
+/// zk-miner: why a program's deferred events do not split into shards at an element threshold.
+/// Each is a pure function of the program, its execution and the threshold: a caller can step to
+/// a larger threshold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum SplitError {
+    /// The preprocessed area every shard carries (Program, Byte and Range) exceeds the element
+    /// threshold. [`SplitOpts::new`] panics on this.
+    #[error(
+        "element threshold {element_threshold} is below the program's preprocessed area \
+         {fixed_area}"
+    )]
+    ThresholdTooLow {
+        /// The element threshold.
+        element_threshold: u64,
+        /// The program's preprocessed area.
+        fixed_area: u64,
+    },
+    /// A deferred precompile code with events whose split threshold is 0 at this element
+    /// threshold: one event does not fit what remains of a shard beside the preprocessed area.
+    #[error("{events} {code:?} events with a split threshold of 0: no shard can hold one")]
+    ZeroSyscallThreshold {
+        /// The syscall code.
+        code: SyscallCode,
+        /// Its events waiting to be split.
+        events: u64,
+    },
+}
+
 impl SplitOpts {
     /// Create a new [`SplitOpts`] with the given [`SP1CoreOpts`] and the program size.
+    ///
+    /// # Panics
+    ///
+    /// If the element threshold is below the program's preprocessed area; see [`Self::try_new`].
     #[must_use]
     pub fn new(opts: &SP1CoreOpts, program_size: usize, page_protect_allowed: bool) -> Self {
-        let costs = rv64im_costs();
+        Self::try_new(opts, program_size, page_protect_allowed)
+            .unwrap_or_else(|e| panic!("SP1CoreOpts's element threshold is too low: {e}"))
+    }
 
-        let mut available_trace_area = opts.sharding_threshold.element_threshold;
+    /// zk-miner: the preprocessed trace area every shard of a program of `program_size`
+    /// instructions carries (Program, Byte and Range).
+    #[must_use]
+    pub fn fixed_trace_area(program_size: usize) -> u64 {
+        let costs = rv64im_costs();
         let mut fixed_trace_area = 0;
         fixed_trace_area += program_size.next_multiple_of(32) * costs[&RiscvAirId::Program];
         fixed_trace_area += BYTE_NUM_ROWS as usize * costs[&RiscvAirId::Byte];
         fixed_trace_area += RANGE_NUM_ROWS as usize * costs[&RiscvAirId::Range];
+        fixed_trace_area as u64
+    }
 
-        assert!(
-            available_trace_area >= fixed_trace_area as u64,
-            "SP1CoreOpts's element threshold is too low"
-        );
+    /// zk-miner: [`Self::new`], with [`SplitError::ThresholdTooLow`] where it panics.
+    pub fn try_new(
+        opts: &SP1CoreOpts,
+        program_size: usize,
+        page_protect_allowed: bool,
+    ) -> Result<Self, SplitError> {
+        let costs = rv64im_costs();
 
-        available_trace_area -= fixed_trace_area as u64;
+        let mut available_trace_area = opts.sharding_threshold.element_threshold;
+        let fixed_trace_area = Self::fixed_trace_area(program_size);
+
+        if available_trace_area < fixed_trace_area {
+            return Err(SplitError::ThresholdTooLow {
+                element_threshold: available_trace_area,
+                fixed_area: fixed_trace_area,
+            });
+        }
+
+        available_trace_area -= fixed_trace_area;
 
         let max_height = opts.sharding_threshold.height_threshold;
 
@@ -260,13 +313,77 @@ impl SplitOpts {
             combine_page_prot_threshold = 0;
         }
 
-        Self {
+        Ok(Self {
             pack_trace_threshold,
             combine_memory_threshold,
             combine_page_prot_threshold,
             syscall_threshold,
             memory,
             page_prot,
+        })
+    }
+
+    /// zk-miner: `code`'s split threshold, or [`SplitError::ZeroSyscallThreshold`] when it is 0
+    /// and `events` of it wait to be split.
+    pub fn syscall_threshold_for(
+        &self,
+        code: SyscallCode,
+        events: usize,
+    ) -> Result<usize, SplitError> {
+        match self.syscall_threshold[code] {
+            0 if events > 0 => {
+                Err(SplitError::ZeroSyscallThreshold { code, events: events as u64 })
+            }
+            threshold => Ok(threshold),
         }
+    }
+}
+
+#[cfg(test)]
+mod split_error_tests {
+    use super::*;
+
+    fn opts(element_threshold: u64) -> SP1CoreOpts {
+        let mut opts = SP1CoreOpts::default();
+        opts.sharding_threshold.element_threshold = element_threshold;
+        opts
+    }
+
+    /// A threshold below the preprocessed area is a typed error, and `new` still panics on it.
+    #[test]
+    fn a_threshold_below_the_preprocessed_area_is_an_error() {
+        let fixed = SplitOpts::fixed_trace_area(1000);
+        assert_eq!(
+            SplitOpts::try_new(&opts(fixed - 1), 1000, false),
+            Err(SplitError::ThresholdTooLow { element_threshold: fixed - 1, fixed_area: fixed })
+        );
+        assert!(SplitOpts::try_new(&opts(ELEMENT_THRESHOLD), 1000, false).is_ok());
+        assert!(std::panic::catch_unwind(|| SplitOpts::new(&opts(fixed - 1), 1000, false)).is_err());
+    }
+
+    /// Just above the preprocessed area, the costliest precompiles get a threshold of 0: an error
+    /// only for a code with events to split.
+    #[test]
+    fn a_zero_syscall_threshold_is_an_error_only_with_events() {
+        let fixed = SplitOpts::fixed_trace_area(1000);
+        let split = SplitOpts::try_new(&opts(fixed + 1), 1000, false).unwrap();
+        let code = SyscallCode::SECP256K1_ADD;
+        assert_eq!(split.syscall_threshold[code], 0);
+        assert_eq!(split.syscall_threshold_for(code, 0), Ok(0));
+        assert_eq!(
+            split.syscall_threshold_for(code, 3),
+            Err(SplitError::ZeroSyscallThreshold { code, events: 3 })
+        );
+        let roomy = SplitOpts::try_new(&opts(ELEMENT_THRESHOLD), 1000, false).unwrap();
+        assert!(roomy.syscall_threshold_for(code, 3).unwrap() > 0);
+
+        // A record holding a zero-threshold code with no events splits.
+        let mut instructions = Vec::new();
+        crate::add_halt(&mut instructions);
+        let program = std::sync::Arc::new(crate::Program::new(instructions, 0, 0));
+        let mut record = crate::ExecutionRecord::new(program, [0; 4], false);
+        record.precompile_events.events.insert(code, vec![]);
+        let mut last = crate::ExecutionRecord::default();
+        assert!(record.try_split(true, &mut last, false, &split).is_ok());
     }
 }

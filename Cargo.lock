@@ -8249,6 +8249,8 @@ dependencies = [
  "slop-bn254 6.8.1",
  "slop-challenger 6.8.1",
  "slop-futures",
+ "slop-matrix",
+ "slop-multilinear",
  "slop-symmetric 6.8.1",
  "sp1-core-executor",
  "sp1-core-executor-runner",

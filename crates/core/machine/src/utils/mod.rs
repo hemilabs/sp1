@@ -1,6 +1,9 @@
 pub mod concurrency;
 mod logger;
+pub mod packed_eval;
+pub mod preconditions;
 mod prove;
+mod selpre;
 mod span;
 #[cfg(test)]
 mod test;
@@ -10,6 +13,7 @@ mod zkminer_unprovable;
 
 pub use logger::*;
 pub use prove::*;
+pub use selpre::*;
 use slop_algebra::{AbstractField, Field};
 pub use span::*;
 #[cfg(test)]

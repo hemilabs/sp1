@@ -10,9 +10,11 @@ use sp1_core_executor::SP1RecursionProof;
 use sp1_core_machine::riscv::{RiscvAir, MAX_LOG_NUMBER_OF_SHARDS};
 use sp1_hypercube::{
     air::{PublicValues, POSEIDON_NUM_WORDS, PV_DIGEST_NUM_WORDS},
-    koalabears_to_bn254, HashableKey, Machine, MachineVerifier, MachineVerifierConfigError,
-    MachineVerifierError, MachineVerifyingKey, SP1InnerPcs, SP1OuterPcs, SP1PcsProofInner,
-    SP1PcsProofOuter, SP1VerifyingKey, SP1WrapProof, PROOF_MAX_NUM_PVS,
+    koalabears_to_bn254,
+    septic_digest::SepticDigest,
+    HashableKey, Machine, MachineVerifier, MachineVerifierConfigError, MachineVerifierError,
+    MachineVerifyingKey, SP1InnerPcs, SP1OuterPcs, SP1PcsProofInner, SP1PcsProofOuter,
+    SP1VerifyingKey, SP1WrapProof, UntrustedConfig, PROOF_MAX_NUM_PVS,
 };
 use sp1_primitives::{
     io::{blake3_hash, SP1PublicValues},
@@ -74,6 +76,18 @@ pub struct SP1Verifier {
     pub wrap_vk: MachineVerifyingKey<SP1OuterGlobalContext>,
 }
 
+/// What [`SP1Verifier::verify_core_public_values`] reads of a program's verifying key: everything
+/// but the preprocessed commitment, so a check can run it from the program without a setup.
+#[derive(Debug, Clone)]
+pub struct CorePublicValuesKey {
+    /// The program's start pc.
+    pub pc_start: [SP1Field; 3],
+    /// The program image's global cumulative sum.
+    pub initial_global_cumulative_sum: SepticDigest<SP1Field>,
+    /// The program's untrusted-program configuration.
+    pub untrusted_config: UntrustedConfig<SP1Field>,
+}
+
 impl SP1Verifier {
     pub fn new(recursion_vks: VerifierRecursionVks) -> Self {
         Self::new_with_machine(recursion_vks, RiscvAir::machine())
@@ -103,23 +117,22 @@ impl SP1Verifier {
         self.shrink_vk = Some(shrink_vk);
     }
 
-    /// Verify a core proof by verifying the shards, verifying lookup bus, verifying that the
-    /// shards are contiguous and complete. Some of the public values verification is inside the
-    /// `eval_public_values` function, which is a part of the core shard proof.
-    pub fn verify(
-        &self,
-        proof: &SP1CoreProofData,
-        vk: &SP1VerifyingKey,
+    /// The checks of [`Self::verify`] on the shards' public values alone, in proof order: the
+    /// chain across shards (timestamps, pc, exit code, nonce, memory addresses, commit flags and
+    /// digests), the shard count and the global cumulative sum. The full check
+    /// (`crate::fullcheck`) runs them on the public values of the shard records, before any
+    /// proof exists.
+    pub fn verify_core_public_values(
+        key: &CorePublicValuesKey,
+        shards_public_values: &[&[SP1Field]],
     ) -> Result<(), MachineVerifierConfigError<SP1GlobalContext, SP1InnerPcs>> {
-        let SP1VerifyingKey { vk } = vk;
-
-        if proof.0.is_empty() {
+        if shards_public_values.is_empty() {
             return Err(MachineVerifierError::EmptyProof);
         }
 
         // Assert that all the shard proofs have correct public values length.
-        for shard_proof in proof.0.iter() {
-            if shard_proof.public_values.len() != PROOF_MAX_NUM_PVS {
+        for shard_public_values in shards_public_values.iter() {
+            if shard_public_values.len() != PROOF_MAX_NUM_PVS {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "invalid public values length",
                 ));
@@ -129,9 +142,9 @@ impl SP1Verifier {
         // Assert that the `is_first_execution_shard` flag is boolean and is set to one only for a
         // unique shard.
         let mut is_first_execution_shard_set = false;
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
             match public_values.is_first_execution_shard {
                 x if x == SP1Field::one() => {
                     if is_first_execution_shard_set {
@@ -173,9 +186,9 @@ impl SP1Verifier {
         let mut prev_timestamp =
             [SP1Field::zero(), SP1Field::zero(), SP1Field::zero(), SP1Field::one()];
 
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
 
             if public_values.initial_timestamp != prev_timestamp {
                 return Err(MachineVerifierError::InvalidPublicValues("invalid initial timestamp"));
@@ -213,22 +226,22 @@ impl SP1Verifier {
         // - Inside the shard proof, it's constrained that `pc_start` and `next_pc` are composed of
         // valid u16 limbs, and that in a non-execution shard, `pc_start` and `next_pc` are equal.
         // - We include some of these checks inside the verify function for additional verification.
-        let mut prev_next_pc = vk.pc_start;
+        let mut prev_next_pc = key.pc_start;
         let halt_pc = [
             SP1Field::from_canonical_u64(sp1_core_executor::HALT_PC),
             SP1Field::zero(),
             SP1Field::zero(),
         ];
-        for (i, shard_proof) in proof.0.iter().enumerate() {
+        for (i, shard_public_values) in shards_public_values.iter().enumerate() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
             if public_values.pc_start != prev_next_pc {
                 if i == 0 {
                     return Err(MachineVerifierError::InvalidPublicValues(
                         "pc_start != vk.pc_start: program counter should start at vk.pc_start",
                     ));
                 } else {
-                    tracing::debug!("checking shard {}/{}", i, proof.0.len());
+                    tracing::debug!("checking shard {}/{}", i, shards_public_values.len());
                     tracing::debug!("pc_start: {:?}", public_values.pc_start);
                     tracing::debug!("prev_next_pc: {:?}", prev_next_pc);
                     return Err(MachineVerifierError::InvalidPublicValues(
@@ -267,9 +280,9 @@ impl SP1Verifier {
         // `exit_code` must be equal to the `prev_exit_code`.
         // - We include these checks inside the verify function for additional verification.
         let mut prev_exit_code = SP1Field::zero();
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
             if public_values.prev_exit_code != prev_exit_code {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "public_values.prev_exit_code != prev_exit_code: prev_exit_code does not match previous shard's exit_code",
@@ -297,11 +310,11 @@ impl SP1Verifier {
         //
         // Proof nonce value should be same across all shards
         let public_values_first_shard: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-            proof.0.first().unwrap().public_values.as_slice().borrow();
+            shards_public_values[0].borrow();
         let proof_nonce_first_shard = public_values_first_shard.proof_nonce;
-        for shard_proof in proof.0[1..].iter() {
+        for shard_public_values in shards_public_values[1..].iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
             if public_values.proof_nonce != proof_nonce_first_shard {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "proof_nonce != proof_nonce_first_shard",
@@ -334,9 +347,9 @@ impl SP1Verifier {
         let mut last_init_page_idx_prev = [SP1Field::zero(); 3];
         let mut last_finalize_page_idx_prev = [SP1Field::zero(); 3];
 
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
 
             if public_values.previous_init_addr != last_init_addr_prev {
                 return Err(MachineVerifierError::InvalidPublicValues(
@@ -355,10 +368,10 @@ impl SP1Verifier {
                     "previous_finalize_page_idx != last_finalize_page_idx_prev",
                 ));
             } else if public_values.is_untrusted_programs_enabled
-                != vk.untrusted_config.enable_untrusted_programs
+                != key.untrusted_config.enable_untrusted_programs
             {
                 return Err(MachineVerifierError::InvalidPublicValues(
-                    "public_values.is_untrusted_programs_enabled != vk.untrusted_config.enable_untrusted_programs",
+                    "public_values.is_untrusted_programs_enabled != key.untrusted_config.enable_untrusted_programs",
                 ));
             }
 
@@ -384,23 +397,23 @@ impl SP1Verifier {
         // - `trap_context` is equal between the `vk` and the public values.
         // - `untrusted_memory` is equal between the `vk` and the public values.
         #[cfg(feature = "mprotect")]
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
 
-            if public_values.trap_context != vk.untrusted_config.trap_context {
+            if public_values.trap_context != key.untrusted_config.trap_context {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "trap_context values mismatch",
                 ));
             }
 
-            if public_values.untrusted_memory != vk.untrusted_config.untrusted_memory {
+            if public_values.untrusted_memory != key.untrusted_config.untrusted_memory {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "untrusted_memory values mismatch",
                 ));
             }
 
-            if public_values.enable_trap_handler != vk.untrusted_config.enable_trap_handler {
+            if public_values.enable_trap_handler != key.untrusted_config.enable_trap_handler {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "enable_trap_handler values mismatch",
                 ));
@@ -450,9 +463,9 @@ impl SP1Verifier {
         let mut commit_deferred_syscall_prev = SP1Field::zero();
         let mut committed_value_digest_prev = zero_committed_value_digest;
         let mut deferred_proofs_digest_prev = zero_deferred_proofs_digest;
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
             if public_values.prev_committed_value_digest != committed_value_digest_prev {
                 return Err(MachineVerifierError::InvalidPublicValues(
                     "prev_committed_value_digest doesn't equal the previous shard's committed_value_digest",
@@ -490,16 +503,16 @@ impl SP1Verifier {
         }
 
         // Verify that the number of shards is not too large.
-        if proof.0.len() >= 1 << MAX_LOG_NUMBER_OF_SHARDS {
+        if shards_public_values.len() >= 1 << MAX_LOG_NUMBER_OF_SHARDS {
             return Err(MachineVerifierError::TooManyShards);
         }
 
         // Verify the global cumulative sum is correct.
-        let initial_global_cumulative_sum = vk.initial_global_cumulative_sum;
+        let initial_global_cumulative_sum = key.initial_global_cumulative_sum;
         let mut cumulative_sum = initial_global_cumulative_sum;
-        for shard_proof in proof.0.iter() {
+        for shard_public_values in shards_public_values.iter() {
             let public_values: &PublicValues<[_; 4], [_; 3], [_; 4], _> =
-                shard_proof.public_values.as_slice().borrow();
+                (*shard_public_values).borrow();
 
             cumulative_sum = cumulative_sum
                 .checked_add(public_values.global_cumulative_sum)
@@ -512,6 +525,33 @@ impl SP1Verifier {
                 "global cumulative sum is not zero",
             ));
         }
+
+        Ok(())
+    }
+
+    /// Verify a core proof by verifying the shards, verifying lookup bus, verifying that the
+    /// shards are contiguous and complete. Some of the public values verification is inside the
+    /// `eval_public_values` function, which is a part of the core shard proof.
+    pub fn verify(
+        &self,
+        proof: &SP1CoreProofData,
+        vk: &SP1VerifyingKey,
+    ) -> Result<(), MachineVerifierConfigError<SP1GlobalContext, SP1InnerPcs>> {
+        let SP1VerifyingKey { vk } = vk;
+
+        let shards_public_values = proof
+            .0
+            .iter()
+            .map(|shard_proof| shard_proof.public_values.as_slice())
+            .collect::<Vec<_>>();
+        Self::verify_core_public_values(
+            &CorePublicValuesKey {
+                pc_start: vk.pc_start,
+                initial_global_cumulative_sum: vk.initial_global_cumulative_sum,
+                untrusted_config: vk.untrusted_config.clone(),
+            },
+            &shards_public_values,
+        )?;
 
         // Verify the shard proofs.
         for (i, shard_proof) in proof.0.iter().enumerate() {

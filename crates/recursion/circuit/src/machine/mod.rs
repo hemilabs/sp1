@@ -8,7 +8,8 @@ mod vkey_proof;
 mod witness;
 mod wrap;
 
-pub(crate) use complete::*;
+pub(crate) use complete::assert_complete;
+pub use complete::{check_complete_native, CompleteViolation};
 pub use compress::*;
 pub use core::*;
 pub use deferred::*;

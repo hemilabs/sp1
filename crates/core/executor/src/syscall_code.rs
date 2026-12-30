@@ -195,7 +195,14 @@ impl SyscallCode {
     /// Create a [`SyscallCode`] from a u32.
     #[must_use]
     pub fn from_u32(value: u32) -> Self {
-        match value {
+        Self::try_from_u32(value).unwrap_or_else(|| panic!("invalid syscall number: {value}"))
+    }
+
+    /// zk-miner: the syscall with this number, `None` for a number that names none (where
+    /// [`Self::from_u32`] panics).
+    #[must_use]
+    pub fn try_from_u32(value: u32) -> Option<Self> {
+        Some(match value {
             0x00_00_00_00 => SyscallCode::HALT,
             0x00_00_00_02 => SyscallCode::WRITE,
             0x00_00_00_03 => SyscallCode::ENTER_UNCONSTRAINED,
@@ -246,8 +253,8 @@ impl SyscallCode {
             0x00_00_00_40 => SyscallCode::DUMP_ELF,
             0x00_00_00_41 => SyscallCode::INSERT_PROFILER_SYMBOLS,
             0x00_00_00_42 => SyscallCode::DELETE_PROFILER_SYMBOLS,
-            _ => panic!("invalid syscall number: {value}"),
-        }
+            _ => return None,
+        })
     }
 
     /// Get the system call identifier.

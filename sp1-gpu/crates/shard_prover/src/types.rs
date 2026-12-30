@@ -20,6 +20,9 @@ where
     /// Main trace data
     pub main_trace_data:
         MainTraceData<GC, ShardContextImpl<GC, PC::C, PC::Air>, crate::CudaShardProver<GC, PC>>,
+    /// The cancel flag of the proof the shard belongs to (`MachineRecord::cancel_flag`): the
+    /// prover stops the shard between its phases once it is set.
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 pub struct MainTraceData<

@@ -20,7 +20,7 @@ use slop_commit::Rounds;
 use slop_jagged::{JaggedPcsVerifier, JaggedPcsVerifierError};
 use slop_matrix::dense::RowMajorMatrixView;
 use slop_multilinear::{full_geq, Evaluations, Mle, MleEval, MultilinearPcsVerifier};
-use slop_sumcheck::{partially_verify_sumcheck_proof, SumcheckError};
+use slop_sumcheck::{partially_verify_sumcheck_proof, PartialSumcheckProof, SumcheckError};
 use thiserror::Error;
 
 use crate::{
@@ -298,8 +298,31 @@ where
         ShardVerifierError<GC::EF, <SC::Config as MultilinearPcsVerifier<GC>>::VerifierError>,
     >
 where {
-        let max_log_row_count = self.jagged_pcs_verifier.max_log_row_count;
+        Self::verify_zerocheck_parts(
+            self.jagged_pcs_verifier.max_log_row_count,
+            shard_chips,
+            opened_values,
+            gkr_evaluations,
+            &proof.zerocheck_proof,
+            public_values,
+            challenger,
+        )
+    }
+}
 
+impl<GC: IopCtx, SC: ShardContext<GC>> ShardVerifier<GC, SC> {
+    /// [`Self::verify_zerocheck`] on the parts it reads, so that a prover can run it on its own
+    /// zerocheck before the evaluation proof (zk-miner: the shard self-check).
+    /// `max_log_row_count` is the jagged PCS's.
+    pub fn verify_zerocheck_parts(
+        max_log_row_count: usize,
+        shard_chips: &BTreeSet<Chip<GC::F, SC::Air>>,
+        opened_values: &ShardOpenedValues<GC::F, GC::EF>,
+        gkr_evaluations: &LogUpEvaluations<GC::EF>,
+        zerocheck_proof: &PartialSumcheckProof<GC::EF>,
+        public_values: &[GC::F],
+        challenger: &mut GC::Challenger,
+    ) -> Result<(), ShardVerifierConfigError<GC, SC::Config>> {
         if shard_chips.len() != opened_values.chips.len()
             || shard_chips.len() != gkr_evaluations.chip_openings.len()
             || shard_chips
@@ -327,16 +350,14 @@ where {
         let lambda = challenger.sample_ext_element::<GC::EF>();
 
         if gkr_evaluations.point.dimension() != max_log_row_count
-            || proof.zerocheck_proof.point_and_eval.0.dimension() != max_log_row_count
+            || zerocheck_proof.point_and_eval.0.dimension() != max_log_row_count
         {
             return Err(ShardVerifierError::InvalidShape);
         }
 
         // Get the value of eq(zeta, sumcheck's reduced point).
-        let zerocheck_eq_val = Mle::full_lagrange_eval(
-            &gkr_evaluations.point,
-            &proof.zerocheck_proof.point_and_eval.0,
-        );
+        let zerocheck_eq_val =
+            Mle::full_lagrange_eval(&gkr_evaluations.point, &zerocheck_proof.point_and_eval.0);
 
         // To verify the constraints, we need to check that the RLC'ed reduced eval in the zerocheck
         // proof is correct.
@@ -346,7 +367,7 @@ where {
             // Verify the shape of the opening arguments matches the expected values.
             Self::verify_opening_shape(chip, openings)?;
 
-            let mut point_extended = proof.zerocheck_proof.point_and_eval.0.clone();
+            let mut point_extended = zerocheck_proof.point_and_eval.0.clone();
             point_extended.add_dimension(GC::EF::zero());
             for &x in openings.degree.iter() {
                 if x * (x - GC::F::one()) != GC::F::zero() {
@@ -381,7 +402,7 @@ where {
             rlc_eval = rlc_eval * lambda + zerocheck_eq_val * (constraint_eval + openings_batch);
         }
 
-        if proof.zerocheck_proof.point_and_eval.1 != rlc_eval {
+        if zerocheck_proof.point_and_eval.1 != rlc_eval {
             return Err(ShardVerifierError::<
                 _,
                 <SC::Config as MultilinearPcsVerifier<GC>>::VerifierError,
@@ -416,7 +437,7 @@ where {
 
         // Verify that the rlc claim matches the random linear combination of evaluation claims from
         // gkr.
-        if proof.zerocheck_proof.claimed_sum != zerocheck_sum_modification {
+        if zerocheck_proof.claimed_sum != zerocheck_sum_modification {
             return Err(ShardVerifierError::<
                 _,
                 <SC::Config as MultilinearPcsVerifier<GC>>::VerifierError,
@@ -427,7 +448,7 @@ where {
 
         // Verify the zerocheck proof.
         partially_verify_sumcheck_proof(
-            &proof.zerocheck_proof,
+            zerocheck_proof,
             challenger,
             max_log_row_count,
             MAX_CONSTRAINT_DEGREE + 1,
@@ -449,7 +470,12 @@ where {
 
         Ok(())
     }
+}
 
+impl<GC: IopCtx, SC: ShardContext<GC>> ShardVerifier<GC, SC>
+where
+    GC::F: PrimeField32,
+{
     /// Verify a shard proof.
     #[allow(clippy::too_many_lines)]
     pub fn verify_shard(

@@ -98,17 +98,31 @@ pub struct MinimalExecutor<M: ExecutionMode> {
     /// each.
     public_value_digest_written: u8,
     deferred_proofs_digest_written: u8,
+    /// zk-miner: `global_clk` at the first `COMMIT` or `COMMIT_DEFERRED_PROOFS`, and the
+    /// instructions run from it to `HALT` (see [`unprovable::COMMIT_LONG_BEFORE_HALT`]).
+    first_commit_clk: Option<u64>,
+    commit_to_halt: Option<u64>,
     /// zk-miner: the first reason the run cannot be proven (see [`Self::unprovable`]), `None`
     /// while nothing rules a proof out.
     unprovable: Option<&'static str>,
+    /// zk-miner: set by [`SyscallContext::refuse_unprovable`] (and the executor's own refusals):
+    /// the run stops with [`ExecutionError::Unprovable`] after the instruction that set it, before
+    /// its trace chunk is handed on.
+    refused: Option<&'static str>,
     /// zk-miner: words a precompile accessed that no load, store, hint word or the image accounts
     /// for (yet). The prover initializes and finalizes only those (the splicing VM does not count
     /// a precompile's accesses as touching memory), so one left at the end makes the global memory
     /// argument fail.
     precompile_only_words: HBHashSet<u64>,
+    /// zk-miner (provability check): precompile ecalls so far, all of them and the hashes' (SHA-256
+    /// extend/compress, Keccak, Poseidon2), so a chunk with none needs no precompile replay.
+    precompile_ecalls: [u64; 2],
     /// zk-miner: words only a `HINT_READ`'s trailing zero has written, which the prover does not
     /// initialize either.
     trailing_zero_words: HBHashSet<u64>,
+    /// zk-miner (completeness): a `HINT_READ` over memory already accessed was seen (the global
+    /// memory argument does not admit; the note may not be the first reason).
+    hint_overwrite_seen: bool,
     hints: Vec<(u64, Vec<u8>)>,
     maybe_unconstrained: Option<UnconstrainedCtx>,
     debug_sender: Option<mpsc::SyncSender<Option<debug::State>>>,
@@ -393,9 +407,18 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     }
 
     fn note_unprovable(&mut self, reason: &'static str) {
-        if self.unprovable.is_none() {
+        if reason == unprovable::HINT_OVERWRITE {
+            self.hint_overwrite_seen = true;
+        }
+        // The commit-to-halt bound is a fallback the shape pass overrides (see
+        // `unprovable::COMMIT_LONG_BEFORE_HALT`): any other reason takes its place.
+        if self.unprovable.is_none_or(|r| r == unprovable::COMMIT_LONG_BEFORE_HALT) {
             self.unprovable = Some(reason);
         }
+    }
+
+    fn refuse_unprovable(&mut self, reason: &'static str) {
+        self.refuse(reason);
     }
 
     fn bump_memory_clk(&mut self) {
@@ -407,19 +430,20 @@ impl<M: ExecutionMode> SyscallContext for MinimalExecutor<M> {
     }
 
     fn set_deferred_proofs_digest_word(&mut self, word_idx: u64, digest_word: u32) {
-        // An index past the digest, or one already written, is the guest's own (a raw ecall): noted
-        // as unprovable, never a panic. The first write is kept.
-        match commit_slot(&mut self.deferred_proofs_digest_written, word_idx) {
-            Some(i) => self.deferred_proofs_digest[i] = digest_word,
-            None => self.note_unprovable(unprovable::COMMIT_INDEX),
+        // An index past the digest, or a word written again with another value, is the guest's own
+        // (a raw ecall): noted as unprovable. The first write is kept. The AIR checks every commit
+        // row against the shard's final digest, so a repeat of the same value is accepted.
+        let digest = &mut self.deferred_proofs_digest;
+        if !commit_slot(&mut self.deferred_proofs_digest_written, digest, word_idx, digest_word) {
+            self.note_unprovable(unprovable::COMMIT_INDEX);
         }
     }
 
     fn set_public_value_digest_word(&mut self, word_idx: u64, digest_word: u32) {
         // As above: a raw ecall past the digest panicked here (index out of bounds).
-        match commit_slot(&mut self.public_value_digest_written, word_idx) {
-            Some(i) => self.public_value_digest[i] = digest_word,
-            None => self.note_unprovable(unprovable::COMMIT_INDEX),
+        let digest = &mut self.public_value_digest;
+        if !commit_slot(&mut self.public_value_digest_written, digest, word_idx, digest_word) {
+            self.note_unprovable(unprovable::COMMIT_INDEX);
         }
     }
 
@@ -590,9 +614,14 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
             deferred_proofs_digest: [0; DEFERRED_PROOFS_DIGEST_WORDS],
             public_value_digest_written: 0,
             deferred_proofs_digest_written: 0,
+            first_commit_clk: None,
+            commit_to_halt: None,
             unprovable: None,
+            refused: None,
             precompile_only_words: HBHashSet::new(),
+            precompile_ecalls: [0; 2],
             trailing_zero_words: HBHashSet::new(),
+            hint_overwrite_seen: false,
             hints: Vec::new(),
             maybe_unconstrained: None,
             debug_sender: None,
@@ -758,6 +787,46 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         self.deferred_proofs_digest
     }
 
+    /// zk-miner: the instructions run from the first `COMMIT` or `COMMIT_DEFERRED_PROOFS` to the
+    /// `HALT` (both counted), once the run has halted after a commit.
+    #[must_use]
+    pub fn commit_to_halt_instructions(&self) -> Option<u64> {
+        self.commit_to_halt
+    }
+
+    /// zk-miner: note the commit-ordering reasons before the ecall `code` runs. The recursion's
+    /// `assert_complete` requires both commit flags set by the last shard, so at least one word of
+    /// each digest must be committed by the `HALT` (an uncommitted word is 0 in the executor and in
+    /// the AIR alike). The splicer keeps a commit and the halt in one shard, within the room it
+    /// keeps for `syscall_halt` (`HALT_AREA` and `HALT_HEIGHT`); whether that shard fits depends on
+    /// the element threshold, which the shape pass replays exactly, so the note keeps only a
+    /// conservative bound for runs it does not check: [`COMMIT_TO_HALT_LIMIT`] instructions from
+    /// the first commit to the `HALT`. Unconstrained blocks are not proven.
+    fn note_commit_order(&mut self, code: SyscallCode) {
+        if self.maybe_unconstrained.is_some() {
+            return;
+        }
+        match code {
+            SyscallCode::COMMIT | SyscallCode::COMMIT_DEFERRED_PROOFS => {
+                self.first_commit_clk.get_or_insert(self.global_clk);
+            }
+            SyscallCode::HALT => {
+                if self.public_value_digest_written == 0 || self.deferred_proofs_digest_written == 0
+                {
+                    self.note_unprovable(unprovable::NO_COMMIT_BEFORE_HALT);
+                }
+                if let Some(first) = self.first_commit_clk {
+                    let run = self.global_clk - first + 1;
+                    self.commit_to_halt = Some(run);
+                    if run > COMMIT_TO_HALT_LIMIT {
+                        self.note_unprovable(unprovable::COMMIT_LONG_BEFORE_HALT);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// zk-miner: the first reason this run cannot be proven (one of the constants in
     /// [`crate::unprovable`]), or `None` if none was noted. Such a run executes as it would
     /// otherwise, never panicking for the reason, but its proof fails: it does something the AIR or
@@ -767,9 +836,58 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
     /// load, store or hint touches it, so the answer is final once the run has halted.
     #[must_use]
     pub fn unprovable(&self) -> Option<&'static str> {
+        self.unprovable_reason()
+    }
+
+    /// zk-miner: refuse the run for `reason` where this executor cannot go on: noted as for any
+    /// reason, and execution stops with [`ExecutionError::Unprovable`] once the current
+    /// instruction returns. No provable run reaches it.
+    #[cold]
+    fn refuse(&mut self, reason: &'static str) {
+        if self.unprovable.is_none() {
+            self.unprovable = Some(reason);
+        }
+        if self.refused.is_none() {
+            self.refused = Some(reason);
+        }
+    }
+
+    /// zk-miner: the error a refused run stops with (see [`Self::refuse`]), the first reason noted
+    /// (which may be an earlier note than the refusal's own).
+    #[cold]
+    fn refusal_error(&self) -> ExecutionError {
+        ExecutionError::Unprovable(
+            self.unprovable.or(self.refused).unwrap_or("refused").to_string(),
+        )
+    }
+
+    fn unprovable_reason(&self) -> Option<&'static str> {
         self.unprovable.or_else(|| {
             (!self.precompile_only_words.is_empty()).then_some(unprovable::PRECOMPILE_ONLY_MEMORY)
         })
+    }
+
+    /// zk-miner: what the recursion's completeness check (`assert_complete`, at the compress root)
+    /// and the global memory argument depend on, read off this executor's state once the run has
+    /// ended. See `sp1_prover::complete::completeness_check`.
+    #[must_use]
+    pub fn final_state_summary(&self) -> crate::ExecutorFinalState {
+        let global_memory_unbalanced = if !self.precompile_only_words.is_empty() {
+            Some(unprovable::PRECOMPILE_ONLY_MEMORY)
+        } else if self.hint_overwrite_seen {
+            Some(unprovable::HINT_OVERWRITE)
+        } else {
+            None
+        };
+        crate::ExecutorFinalState {
+            pc: self.pc,
+            exit_code: self.exit_code,
+            public_value_digest_written: self.public_value_digest_written,
+            deferred_proofs_digest_written: self.deferred_proofs_digest_written,
+            public_value_digest: self.public_value_digest,
+            deferred_proofs_digest: self.deferred_proofs_digest,
+            global_memory_unbalanced,
+        }
     }
 
     /// zk-miner: note a precompile's access to `addr` (before it creates the word): a word that
@@ -782,6 +900,31 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         {
             self.precompile_only_words.insert(addr);
         }
+    }
+
+    /// zk-miner (provability check): count a precompile ecall (see `precompile_ecalls`).
+    #[inline]
+    fn count_precompile_ecall(&mut self, code: SyscallCode) {
+        if code.as_air_id().is_some()
+            && !matches!(code, SyscallCode::MPROTECT | SyscallCode::SIG_RETURN)
+        {
+            self.precompile_ecalls[0] += 1;
+            if matches!(
+                code,
+                SyscallCode::SHA_EXTEND
+                    | SyscallCode::SHA_COMPRESS
+                    | SyscallCode::KECCAK_PERMUTE
+                    | SyscallCode::POSEIDON2
+            ) {
+                self.precompile_ecalls[1] += 1;
+            }
+        }
+    }
+
+    /// zk-miner (provability check): the precompile ecalls so far: (all, hashes).
+    #[must_use]
+    pub fn precompile_ecalls(&self) -> (u64, u64) {
+        (self.precompile_ecalls[0], self.precompile_ecalls[1])
     }
 
     /// zk-miner: a load, store or hint word touched `addr`, so the prover initializes it.
@@ -810,12 +953,14 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         }
     }
 
-    /// zk-miner: note a load or store address the AIR's address range excludes: below `2^16` (the
-    /// registers' guard) or at or above `2^48`.
+    /// zk-miner: note a load or store address outside the range the prover accepts: below `2^16`
+    /// (the registers' guard) or at or above `2^40` (the end of the prover's touched-address bitmap
+    /// and of this executor's memory, which refuses the access itself; the AIR's range ends at
+    /// `2^48`).
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn check_memory_address(&mut self, addr: u64) {
-        if self.maybe_unconstrained.is_none() && !(1 << 16..1 << 48).contains(&addr) {
+        if self.maybe_unconstrained.is_none() && !(1 << 16..1 << MAX_LOG_ADDR).contains(&addr) {
             self.note_unprovable(unprovable::MEMORY_ADDRESS);
         }
     }
@@ -887,6 +1032,18 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
     #[must_use]
     pub fn get_memory_value(&self, addr: u64) -> MemValue {
         self.memory.get(addr).copied().unwrap_or_default()
+    }
+
+    /// zk-miner: the lowest word a proven access stamped (a non-zero clk: a load, store or
+    /// precompile access) that `covered` does not hold, if any. The prover initializes and
+    /// finalizes only the words of its global memory bitmap, so a stamped word outside it leaves
+    /// the global memory argument unbalanced.
+    #[must_use]
+    pub fn first_stamped_word_outside(&self, covered: impl Fn(u64) -> bool) -> Option<u64> {
+        self.memory
+            .keys()
+            .filter(|&addr| self.memory.get_raw(addr).is_some_and(|v| v.clk != 0) && !covered(addr))
+            .min()
     }
 
     /// Get an unsafe memory view of the executor.
@@ -983,7 +1140,11 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         mem_value.clk = self.clk + 1;
         let value = mem_value.value;
 
-        self.registers[rd as usize] = load_value(instruction.opcode, addr, value);
+        match load_value(instruction.opcode, addr, value) {
+            Some(value) => self.registers[rd as usize] = value,
+            // zk-miner: the AIR requires the alignment; a misaligned load is refused.
+            None => self.refuse(unprovable::MISALIGNED_ACCESS),
+        }
     }
 
     /// When we store, we need to track the previous value at the address
@@ -999,7 +1160,11 @@ impl<M: ExecutionMode> MinimalExecutor<M> {
         self.note_memory_touched(aligned_addr);
 
         let last_value = self.mem_read_untracked(aligned_addr);
-        let value = store_value(instruction.opcode, src, addr, last_value);
+        // zk-miner: the AIR requires the alignment; a misaligned store is refused.
+        let Some(value) = store_value(instruction.opcode, src, addr, last_value) else {
+            self.refuse(unprovable::MISALIGNED_ACCESS);
+            return;
+        };
 
         let mem_value = self.memory.get_mut(aligned_addr);
         if self.traces.is_some() && self.maybe_unconstrained.is_none() {
@@ -1255,6 +1420,10 @@ macro_rules! impl_execute_chunk {
             }
 
             while !self.execute_instruction() {
+                // zk-miner: a refusal (see `refuse`) stops the run here, typed.
+                if self.refused.is_some() {
+                    return Err(self.refusal_error());
+                }
                 // zk-miner: in-band host-RSS limit, checked each instruction (O(1)); a ballooning
                 // guest declines as a clean TooMuchMemory with the worker alive, not via a crash.
                 self.memory.enforce_page_limit(self.stream_bytes);
@@ -1265,6 +1434,9 @@ macro_rules! impl_execute_chunk {
                 if let Some(cap) = self.cycle_limit_reached() {
                     return Err(ExecutionError::ExceededCycleLimit(cap));
                 }
+            }
+            if self.refused.is_some() {
+                return Err(self.refusal_error());
             }
             if let Some(cap) = self.cycle_limit_reached().filter(|_| !self.is_done()) {
                 return Err(ExecutionError::ExceededCycleLimit(cap));
@@ -1298,7 +1470,13 @@ impl MinimalExecutor<crate::SupervisorMode> {
     fn execute_instruction(&mut self) -> bool {
         self.check_pc();
         let program = self.program.clone();
-        let instruction = program.fetch(self.pc).unwrap();
+        // zk-miner: the program chip has no row for a pc outside the program; it is refused.
+        let Some(instruction) =
+            self.pc.checked_sub(program.pc_base).and_then(|_| program.fetch(self.pc))
+        else {
+            self.refuse(unprovable::PC_OUTSIDE_PROGRAM);
+            return true;
+        };
         self.maybe_debug_and_profile();
 
         self.next_pc = self.pc.wrapping_add(PC_INC);
@@ -1339,12 +1517,19 @@ impl MinimalExecutor<crate::SupervisorMode> {
         let opcode = instruction.opcode;
         assert!(instruction.is_ecall_instruction(), "Invalid ecall opcode: {opcode:?}");
 
-        let code = SyscallCode::from_u32(self.registers[Register::X5 as usize] as u32);
+        // zk-miner: the syscall chips have no row for an unknown syscall number; it is refused.
+        let Some(code) = SyscallCode::try_from_u32(self.registers[Register::X5 as usize] as u32)
+        else {
+            self.refuse(unprovable::INVALID_SYSCALL);
+            return;
+        };
 
         if code != SyscallCode::EXIT_UNCONSTRAINED {
             self.next_clk = self.next_clk.wrapping_add(256);
         }
 
+        self.note_commit_order(code);
+        self.count_precompile_ecall(code);
         self.registers[Register::X5 as usize] =
             ecall_handler(self, code).expect("ecall returned interrupt in SupervisorMode");
         self.handle_ecall_special_cases(code);
@@ -1525,6 +1710,7 @@ impl MinimalExecutor<crate::UserMode> {
             self.next_clk = self.next_clk.wrapping_add(256);
         }
 
+        self.note_commit_order(code);
         self.registers[Register::X5 as usize] = ecall_handler(self, code)?;
         self.handle_ecall_special_cases(code);
         Ok(())
@@ -1536,58 +1722,74 @@ fn sign_extend_imm(value: u64, bits: u8) -> i64 {
     ((value as i64) << shift) >> shift
 }
 
-fn load_value(opcode: Opcode, addr: u64, value: u64) -> u64 {
-    match opcode {
+fn load_value(opcode: Opcode, addr: u64, value: u64) -> Option<u64> {
+    Some(match opcode {
         Opcode::LB => ((value >> ((addr % 8) * 8)) & 0xFF) as i8 as i64 as u64,
         Opcode::LH => {
-            assert!(addr.is_multiple_of(2), "LH must be aligned to 2 bytes (addr=0x{addr:x})");
+            if !addr.is_multiple_of(2) {
+                return None;
+            }
             ((value >> (((addr / 2) % 4) * 16)) & 0xFFFF) as i16 as i64 as u64
         }
         Opcode::LW => {
-            assert!(addr.is_multiple_of(4), "LW must be aligned to 4 bytes (addr=0x{addr:x})");
+            if !addr.is_multiple_of(4) {
+                return None;
+            }
             ((value >> (((addr / 4) % 2) * 32)) & 0xFFFFFFFF) as i32 as u64
         }
         Opcode::LBU => ((value >> ((addr % 8) * 8)) & 0xFF) as u8 as u64,
         Opcode::LHU => {
-            assert!(addr.is_multiple_of(2), "LHU must be aligned to 2 bytes (addr=0x{addr:x})");
+            if !addr.is_multiple_of(2) {
+                return None;
+            }
             ((value >> (((addr / 2) % 4) * 16)) & 0xFFFF) as u16 as u64
         }
         Opcode::LWU => {
-            assert!(addr.is_multiple_of(4), "LWU must be aligned to 4 bytes (addr=0x{addr:x})");
+            if !addr.is_multiple_of(4) {
+                return None;
+            }
             (value >> (((addr / 4) % 2) * 32)) & 0xFFFFFFFF
         }
         Opcode::LD => {
-            assert!(addr.is_multiple_of(8), "LD must be aligned to 8 bytes (addr=0x{addr:x})");
+            if !addr.is_multiple_of(8) {
+                return None;
+            }
             value
         }
         _ => unreachable!("Invalid opcode for `load_value`: {:?}", opcode),
-    }
+    })
 }
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn store_value(opcode: Opcode, src: u64, addr: u64, last_value: u64) -> u64 {
-    match opcode {
+fn store_value(opcode: Opcode, src: u64, addr: u64, last_value: u64) -> Option<u64> {
+    Some(match opcode {
         Opcode::SB => {
             let shift = (addr % 8) * 8;
             ((src & 0xFF) << shift) | (last_value & !(0xFF << shift))
         }
         Opcode::SH => {
-            assert!(addr.is_multiple_of(2), "SH must be aligned to 2 bytes");
+            if !addr.is_multiple_of(2) {
+                return None;
+            }
             let shift = ((addr / 2) % 4) * 16;
             ((src & 0xFFFF) << shift) | (last_value & !(0xFFFF << shift))
         }
         Opcode::SW => {
-            assert!(addr.is_multiple_of(4), "SW must be aligned to 4 bytes");
+            if !addr.is_multiple_of(4) {
+                return None;
+            }
             let shift = ((addr / 4) % 2) * 32;
             ((src & 0xFFFFFFFF) << shift) | (last_value & !(0xFFFFFFFF << shift))
         }
         Opcode::SD => {
-            assert!(addr.is_multiple_of(8), "SD must be aligned to 8 bytes");
+            if !addr.is_multiple_of(8) {
+                return None;
+            }
             src
         }
         _ => unreachable!(),
-    }
+    })
 }
 
 impl<M: ExecutionMode> DebugState for MinimalExecutor<M> {
@@ -1636,14 +1838,29 @@ impl UnsafeMemory {
     }
 }
 
-/// zk-miner: the digest word `word_idx` names, marking it written in `written`; `None` when it is
-/// past the digest's eight words or was written before.
-fn commit_slot(written: &mut u8, word_idx: u64) -> Option<usize> {
-    let i = usize::try_from(word_idx).ok().filter(|&i| i < 8)?;
+/// zk-miner: the most instructions from the first commit to the `HALT` (both counted) a provable
+/// run may take. The SDK's `syscall_halt` takes 71, or 172 with the `verify` feature (straight-line
+/// code either way).
+///
+/// The splicer does not cut a shard between a commit and the halt, and requires that shard to
+/// stay below the sharding threshold; it cuts every other shard `HALT_AREA` (2^18) and
+/// `HALT_HEIGHT` (1024 rows) short of it, so a commit that does not open its shard has at least
+/// that room. Each instruction grows the splicer's count by at most 566 elements and two rows
+/// (plus 480 once), so 256 instructions stay within it.
+pub const COMMIT_TO_HALT_LIMIT: u64 = 256;
+
+/// zk-miner: writes `word` to the digest word `word_idx` names, marking it written in `written`.
+/// `false` (nothing written) when `word_idx` is past the digest's eight words, or the word was
+/// written before with another value.
+fn commit_slot(written: &mut u8, digest: &mut [u32; 8], word_idx: u64, word: u32) -> bool {
+    let Some(i) = usize::try_from(word_idx).ok().filter(|&i| i < 8) else {
+        return false;
+    };
     let bit = 1u8 << i;
     if *written & bit != 0 {
-        return None;
+        return digest[i] == word;
     }
     *written |= bit;
-    Some(i)
+    digest[i] = word;
+    true
 }

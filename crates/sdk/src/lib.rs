@@ -66,6 +66,25 @@ pub use sp1_core_executor::{
     ExecutionReport, HookEnv, Provability, SP1Context, SP1ContextBuilder, StatusCode,
 };
 
+/// The provability check run before proving, and the prover's typed failures: what a caller
+/// needs to ask for the check (`SP1ContextBuilder::provability_check`), read its report
+/// (`ExecutionReport::provability_report`), and classify a failed proof.
+pub mod provability {
+    pub use sp1_core_executor::{
+        plan::{PlanError, TierPlan},
+        provability::{
+            FullCheckSetting, Layer, LayerVerdict, PrecompileCheck, PrecompileCodes,
+            ProvabilityOpts, ProvabilityReport, Refusal,
+        },
+        unprovable, SplitError,
+    };
+    pub use sp1_prover::{
+        fullcheck::{predict, CostEstimate, CostModel},
+        provability::{provability_check, provability_report},
+        worker::{FailureCause, FailureStage, ProofFailed, ProvingFailure},
+    };
+}
+
 // Re-export the machine/prover primitives.
 pub use sp1_core_machine::io::SP1Stdin;
 pub use sp1_core_machine::riscv::RiscvAir;

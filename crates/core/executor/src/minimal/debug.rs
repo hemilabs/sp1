@@ -14,11 +14,15 @@ use sp1_primitives::consts::{
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-pub fn insert_profile_symbols_syscall(
-    ctx: &mut impl SyscallContext,
-    addr: u64,
-    len: u64,
-) -> Option<u64> {
+use super::unprovable;
+
+/// zk-miner: the `len` bytes at `addr` as a string, or `None` once the call is refused: the bytes
+/// are admitted against the memory limit first (as `WRITE` does), and a buffer that is not UTF-8
+/// is refused as [`unprovable::DEBUG_SYSCALL_ARGUMENT`].
+fn read_debug_str(ctx: &mut impl SyscallContext, addr: u64, len: u64) -> Option<String> {
+    if !ctx.admit_host_bytes(len, false) {
+        return None;
+    }
     let aligned_start = addr & !0b111;
     let align_offset = addr - aligned_start;
     let aligned_len = (len + align_offset).div_ceil(8);
@@ -27,18 +31,37 @@ pub fn insert_profile_symbols_syscall(
         .mr_slice_no_trace(aligned_start, aligned_len as usize)
         .into_iter()
         .flat_map(|double_word| double_word.to_le_bytes())
+        .skip(align_offset as usize)
+        .take(len as usize)
         .collect();
-    let s = core::str::from_utf8(&data[align_offset as usize..(align_offset + len) as usize])
-        .expect("build utf8 string from bytes");
+    let s = String::from_utf8(data).ok();
+    if s.is_none() {
+        ctx.refuse_unprovable(unprovable::DEBUG_SYSCALL_ARGUMENT);
+    }
+    s
+}
 
-    let profiler_data: HashMap<String, (String, String)> =
-        serde_json::from_str(s).expect("parse profiler data");
-    let profiler_data: HashMap<u64, (String, u64)> = profiler_data
-        .into_iter()
-        .map(|(index, (name, len))| {
-            (u64::from_str(&index).unwrap(), (name, u64::from_str(&len).unwrap()))
-        })
-        .collect();
+pub fn insert_profile_symbols_syscall(
+    ctx: &mut impl SyscallContext,
+    addr: u64,
+    len: u64,
+) -> Option<u64> {
+    let s = read_debug_str(ctx, addr, len)?;
+    // zk-miner: a buffer that is not the profiler's JSON is refused.
+    let parsed = serde_json::from_str::<HashMap<String, (String, String)>>(&s).ok().and_then(
+        |profiler_data| {
+            profiler_data
+                .into_iter()
+                .map(|(index, (name, len))| {
+                    Some((u64::from_str(&index).ok()?, (name, u64::from_str(&len).ok()?)))
+                })
+                .collect::<Option<HashMap<u64, (String, u64)>>>()
+        },
+    );
+    let Some(profiler_data) = parsed else {
+        ctx.refuse_unprovable(unprovable::DEBUG_SYSCALL_ARGUMENT);
+        return None;
+    };
 
     ctx.maybe_insert_profiler_symbols(
         profiler_data.into_iter().map(|(addr, (name, len))| (name, addr, len)),
@@ -52,21 +75,15 @@ pub fn delete_profile_symbols_syscall(
     addr: u64,
     len: u64,
 ) -> Option<u64> {
-    let aligned_start = addr & !0b111;
-    let align_offset = addr - aligned_start;
-    let aligned_len = (len + align_offset).div_ceil(8);
-
-    let data: Vec<u8> = ctx
-        .mr_slice_no_trace(aligned_start, aligned_len as usize)
-        .into_iter()
-        .flat_map(|double_word| double_word.to_le_bytes())
-        .collect();
-    let s = core::str::from_utf8(&data[align_offset as usize..(align_offset + len) as usize])
-        .expect("build utf8 string from bytes");
-
-    let addresses: Vec<String> = serde_json::from_str(s).expect("parse addrs");
-    let addresses: Vec<u64> =
-        addresses.into_iter().map(|addr| u64::from_str(&addr).unwrap()).collect();
+    let s = read_debug_str(ctx, addr, len)?;
+    // zk-miner: as above, a buffer that is not a JSON list of addresses is refused.
+    let parsed: Option<Vec<u64>> = serde_json::from_str::<Vec<String>>(&s)
+        .ok()
+        .and_then(|addresses| addresses.iter().map(|a| u64::from_str(a).ok()).collect());
+    let Some(addresses) = parsed else {
+        ctx.refuse_unprovable(unprovable::DEBUG_SYSCALL_ARGUMENT);
+        return None;
+    };
 
     ctx.maybe_delete_profiler_symbols(addresses.into_iter());
 

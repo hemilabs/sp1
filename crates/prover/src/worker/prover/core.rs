@@ -9,10 +9,11 @@ use std::{
 };
 
 use anyhow::anyhow;
+use futures::FutureExt;
 use slop_futures::pipeline::{AsyncEngine, AsyncWorker, Pipeline, SubmitError, SubmitHandle};
 use sp1_core_executor::{
     events::{PrecompileEvent, SyscallEvent},
-    ExecutionRecord, Program, SP1CoreOpts, SplitOpts,
+    ExecutionError, ExecutionRecord, Program, ProofCancel, SP1CoreOpts, SplitOpts,
 };
 use sp1_core_machine::executor::trace_chunk;
 use sp1_core_machine::riscv::RiscvAir;
@@ -37,9 +38,9 @@ use crate::{
     recursion::{normalize_program_from_input, recursive_verifier},
     shapes::{SP1NormalizeCache, SP1NormalizeInputShape, SP1RecursionProofShape},
     worker::{
-        AirProverWorker, CommonProverInput, DeferredEvents, GlobalMemoryShard,
-        PrecompileArtifactSlice, ProofId, ProverMetrics, RawTaskRequest, SP1RecursionProver,
-        TaskContext, TaskError, TaskId, TaskMetadata, TraceData, WorkerClient,
+        AirProverWorker, CommonProverInput, DeferredEvents, PrecompileArtifactSlice, ProofId,
+        ProverMetrics, RawTaskRequest, SP1RecursionProver, TaskContext, TaskError, TaskId,
+        TaskMetadata, TraceData, WorkerClient,
     },
     SP1CircuitWitness, SP1ProverComponents,
 };
@@ -458,6 +459,13 @@ where
         let record_artifact = input.record.clone();
         let metrics = input.metrics.clone();
         let pk_key = input.elf.0.clone();
+        // zk-miner: a shard of a cancelled proof does not start.
+        let proof_id = input.proof_id.clone();
+        if crate::worker::failure::is_cancelled(&proof_id) {
+            return Err(TaskError::Fatal(anyhow::Error::new(
+                sp1_hypercube::prover::ShardCancelled,
+            )));
+        }
 
         // Ok to panic because it will send a JoinError. A re-delivery whose
         // inputs a prior run already consumed fails here; the task dispatcher
@@ -491,188 +499,14 @@ where
             move || {
                 let _guard = span.enter();
                 {
-                    let (record, deferred_record, is_precompile) = match record {
-                        TraceData::Core(chunk_bytes) => {
-                            let chunk = match TraceChunk::decode_bincode(&chunk_bytes) {
-                                Some(chunk) => chunk,
-                                None => bincode::deserialize(&chunk_bytes).map_err(|e| {
-                                    TaskError::Fatal(anyhow::anyhow!(
-                                        "failed to deserialize chunk: {}",
-                                        e
-                                    ))
-                                })?,
-                            };
-                            tracing::debug!(
-                                "tracing chunk at clk range: {}..{}",
-                                chunk.clk_start,
-                                chunk.clk_end
-                            );
-                            // Here, we reserve 1/8 of the shard size for common events. In other words,
-                            // we assume that no event will take up more than 1/8 of the shard's events.
-                            let record = tracing::debug_span!("allocating record").in_scope(|| {
-                                ExecutionRecord::new_preallocated(
-                                    program.clone(),
-                                    common_input.nonce,
-                                    opts.global_dependencies_opt,
-                                    opts.shard_size >> 3,
-                                )
-                            });
-                            let (_, mut record, _) = trace_chunk::<SP1Field>(
-                                program.clone(),
-                                opts.clone(),
-                                chunk,
-                                common_input.nonce,
-                                record,
-                            )
-                            .map_err(|e| {
-                                TaskError::Fatal(anyhow::anyhow!("failed to trace chunk: {}", e))
-                            })?;
-
-                            let deferred_record = record.defer(&opts.retained_events_presets);
-
-                            (record, Some(deferred_record), false)
-                        }
-                        TraceData::Memory(shard) => {
-                            tracing::debug!("global memory shard");
-                            let GlobalMemoryShard {
-                                final_state,
-                                initialize_events,
-                                finalize_events,
-                                page_prot_initialize_events,
-                                page_prot_finalize_events,
-                                previous_init_addr,
-                                previous_finalize_addr,
-                                previous_init_page_idx,
-                                previous_finalize_page_idx,
-                                last_init_addr,
-                                last_finalize_addr,
-                                last_init_page_idx,
-                                last_finalize_page_idx,
-                            } = *shard;
-                            let mut record = ExecutionRecord::new(
-                                program.clone(),
-                                common_input.nonce,
-                                opts.global_dependencies_opt,
-                            );
-                            record.global_memory_initialize_events = initialize_events;
-                            record.global_memory_finalize_events = finalize_events;
-                            record.global_page_prot_initialize_events = page_prot_initialize_events;
-                            record.global_page_prot_finalize_events = page_prot_finalize_events;
-
-                            let enable_untrusted_programs = program.enable_untrusted_programs;
-                            let enable_trap_handler = program.trap_context.is_some() as u32;
-                            let trap_context = program
-                                .trap_context
-                                .map_or([0, 0, 0], |addr| [addr, addr + 8, addr + 16]);
-                            let untrusted_memory = program
-                                .untrusted_memory
-                                .map_or([0, 0], |(start, end)| [start, end]);
-
-                            // Update the public values
-                            record.public_values.update_finalized_state(
-                                final_state.timestamp,
-                                final_state.pc,
-                                final_state.exit_code,
-                                enable_untrusted_programs as u32,
-                                enable_trap_handler,
-                                trap_context,
-                                untrusted_memory,
-                                final_state.public_value_digest,
-                                common_input.deferred_digest,
-                                final_state.proof_nonce,
-                            );
-                            // Update previous init and finalize addresses and page indices from the
-                            // oracle values received from the controller.
-                            record.public_values.previous_init_addr = previous_init_addr;
-                            record.public_values.previous_finalize_addr = previous_finalize_addr;
-                            record.public_values.previous_init_page_idx = previous_init_page_idx;
-                            record.public_values.previous_finalize_page_idx =
-                                previous_finalize_page_idx;
-
-                            // Update last init and finalize addresses and page indices from the
-                            // events of the shard.
-                            record.public_values.last_init_addr = last_init_addr;
-                            record.public_values.last_finalize_addr = last_finalize_addr;
-                            record.public_values.last_init_page_idx = last_init_page_idx;
-                            record.public_values.last_finalize_page_idx = last_finalize_page_idx;
-
-                            record.finalize_public_values::<SP1Field>(false);
-                            (record, None, false)
-                        }
-                        TraceData::Precompile(artifacts, code) => {
-                            tracing::debug!("precompile events: code {}", code);
-                            let mut main_record = ExecutionRecord::new(
-                                program.clone(),
-                                common_input.nonce,
-                                opts.global_dependencies_opt,
-                            );
-
-                            // [start, end)
-                            let mut total_events = 0;
-                            let mut indices = Vec::new();
-                            for artifact_slice in artifacts.iter() {
-                                let PrecompileArtifactSlice { start_idx, end_idx, .. } =
-                                    artifact_slice;
-                                indices.push(total_events);
-                                total_events += end_idx - start_idx;
-                            }
-
-                            main_record
-                                .precompile_events
-                                .events
-                                .insert(code, Vec::with_capacity(total_events));
-
-                            // Download all artifacts at once.
-                            let mut futures = Vec::new();
-                            for artifact_slice in &artifacts {
-                                let PrecompileArtifactSlice { artifact, .. } = artifact_slice;
-                                let client = artifact_client.clone();
-                                futures.push(async move {
-                                    client
-                                        .download::<Vec<(SyscallEvent, PrecompileEvent)>>(artifact)
-                                        .await
-                                });
-                            }
-
-                            // TODO: Better error handling here?
-                            let results = futures::executor::block_on(await_scoped_vec(futures))
-                                .map_err(|e| {
-                                    TaskError::Fatal(anyhow::anyhow!(
-                                        "failed to download precompile events: {}",
-                                        e
-                                    ))
-                                })?;
-
-                            for (i, events) in results.into_iter().enumerate() {
-                                // TODO: unwrap
-                                let events = events.unwrap();
-                                let PrecompileArtifactSlice { start_idx, end_idx, .. } =
-                                    artifacts[i];
-                                main_record
-                                    .precompile_events
-                                    .events
-                                    .get_mut(&code)
-                                    .unwrap()
-                                    .append(
-                                        &mut events
-                                            .into_iter()
-                                            .skip(start_idx)
-                                            .take(end_idx - start_idx)
-                                            .collect(),
-                                    );
-                            }
-
-                            // Set the precompile shard's public values to the initialized state.
-                            main_record.public_values.update_initialized_state(
-                                program.pc_start_abs,
-                                program.enable_untrusted_programs,
-                                program.trap_context,
-                                program.untrusted_memory,
-                            );
-
-                            (main_record, None, true)
-                        }
-                    };
+                    let (record, deferred_record, is_precompile) = shard_record(
+                        &program,
+                        &opts,
+                        common_input.nonce,
+                        common_input.deferred_digest,
+                        record,
+                        &artifact_client,
+                    )?;
 
                     Ok::<_, TaskError>((program, record, deferred_record, is_precompile))
                 }
@@ -697,10 +531,11 @@ where
                     let program_len = program.instructions.len();
                     let enable_untrusted_programs = program.enable_untrusted_programs;
                     let split_opts = tokio::task::spawn_blocking(move || {
-                        SplitOpts::new(&opts, program_len, enable_untrusted_programs)
+                        SplitOpts::try_new(&opts, program_len, enable_untrusted_programs)
                     })
                     .await
-                    .map_err(|e| TaskError::Fatal(e.into()))?;
+                    .map_err(|e| TaskError::Fatal(e.into()))?
+                    .map_err(|e| TaskError::Execution(ExecutionError::Split(e)))?;
                     let deferred_data =
                         DeferredEvents::defer_record(deferred_record, &artifact_client, split_opts)
                             .await?;
@@ -726,19 +561,7 @@ where
         let dependencies_in_trace = C::dependencies_in_trace();
         let record = tokio::task::spawn_blocking(move || {
             let _guard = span.enter();
-            // The prover's trace generation generates the dependencies of the chips that support
-            // it (see `MachineAir::dependencies_in_trace`), so they are skipped here.
-            let chips = dependencies_in_trace.then(|| {
-                record.dependencies_in_trace = true;
-                machine_clone
-                    .chips()
-                    .iter()
-                    .filter(|chip| !chip.dependencies_in_trace())
-                    .map(|chip| chip.name().to_string())
-                    .collect::<Vec<_>>()
-            });
-            let record_iter = std::iter::once(&mut record);
-            machine_clone.generate_dependencies(record_iter, chips.as_deref());
+            shard_dependencies(&machine_clone, &mut record, dependencies_in_trace);
             record
         })
         .await
@@ -805,41 +628,81 @@ where
             (None, Some(per_proof), Some(cell)) => Some((per_proof.clone(), cell.clone())),
             _ => None,
         };
-        let (proof, permit) = if let Some(pk_cache) = &pk_cache {
-            // We have a fixed PK cache - use get_or_init to ensure only one worker does setup
-            let pk = pk_cache
-                .get_or_try_init(|| async {
-                    tracing::info!("Initializing fixed PK cache");
-                    checked_core_setup::<C>(
-                        &self.core_prover,
-                        program.clone(),
-                        permits.clone(),
-                        Some(common_input.vk.vk.clone()),
-                    )
-                    .instrument(tracing::debug_span!("core setup"))
-                    .await
-                    .map(|(pk, _)| pk)
-                })
-                .await?;
+        // zk-miner: the shard prover stops between its phases once the proof is cancelled.
+        let mut record = record;
+        record.cancel = ProofCancel(Some(crate::worker::failure::cancel_flag(&proof_id)));
+        let proving = async {
+            if let Some(pk_cache) = &pk_cache {
+                // We have a fixed PK cache - use get_or_init to ensure only one worker does setup
+                let pk = pk_cache
+                    .get_or_try_init(|| async {
+                        tracing::info!("Initializing fixed PK cache");
+                        checked_core_setup::<C>(
+                            &self.core_prover,
+                            program.clone(),
+                            permits.clone(),
+                            Some(common_input.vk.vk.clone()),
+                        )
+                        .instrument(tracing::debug_span!("core setup"))
+                        .await
+                        .map(|(pk, _)| pk)
+                    })
+                    .await?;
 
-            tracing::debug!("Using fixed PK");
-            self.core_prover
-                .prove_shard_with_pk(pk.clone(), record, permits)
-                .instrument(tracing::debug_span!("core prove with pk"))
-                .await
-        } else {
-            // No fixed PK cache - always do setup and prove
-            let (_, proof, permit) = self
-                .core_prover
-                .setup_and_prove_shard(
-                    program.clone(),
-                    record,
-                    Some(common_input.vk.vk.clone()),
-                    permits,
+                tracing::debug!("Using fixed PK");
+                Ok::<_, TaskError>(
+                    self.core_prover
+                        .prove_shard_with_pk(pk.clone(), record, permits)
+                        .instrument(tracing::debug_span!("core prove with pk"))
+                        .await,
                 )
-                .instrument(tracing::debug_span!("core setup and prove"))
-                .await;
-            (proof, permit)
+            } else {
+                // No fixed PK cache - always do setup and prove
+                let (_, proof, permit) = self
+                    .core_prover
+                    .setup_and_prove_shard(
+                        program.clone(),
+                        record,
+                        Some(common_input.vk.vk.clone()),
+                        permits,
+                    )
+                    .instrument(tracing::debug_span!("core setup and prove"))
+                    .await;
+                Ok::<_, TaskError>((proof, permit))
+            }
+        };
+        // zk-miner: a shard prover's self-check failure (a typed panic payload) fails the task
+        // as fatal with its typed cause, and a cancelled shard fails as fatal. Any other panic
+        // unwinds.
+        let (proof, permit) = match std::panic::AssertUnwindSafe(proving).catch_unwind().await {
+            Ok(result) => result?,
+            Err(payload) => match sp1_hypercube::prover::self_check_failure_of(&*payload) {
+                Some(failure) => {
+                    let stage = match failure.check {
+                        sp1_hypercube::prover::ShardSelfCheck::Interactions => {
+                            crate::worker::FailureStage::ShardInteractions
+                        }
+                        sp1_hypercube::prover::ShardSelfCheck::Constraints => {
+                            crate::worker::FailureStage::ShardConstraints
+                        }
+                    };
+                    // Over device-generated traces the device may be at fault.
+                    let cause = if failure.traces_on_device {
+                        crate::worker::FailureCause::Unknown
+                    } else {
+                        crate::worker::FailureCause::GuestDeterministic
+                    };
+                    return Err(TaskError::Fatal(anyhow::Error::new(
+                        crate::worker::ProvingFailure { stage, cause, detail: failure.to_string() },
+                    )));
+                }
+                None if sp1_hypercube::prover::shard_cancelled(&*payload) => {
+                    return Err(TaskError::Fatal(anyhow::Error::new(
+                        sp1_hypercube::prover::ShardCancelled,
+                    )));
+                }
+                None => std::panic::resume_unwind(payload),
+            },
         };
         // Release the permit and update the metrics
         let duration = permit.release();
@@ -1406,6 +1269,145 @@ impl<A: ArtifactClient, W: WorkerClient, C: SP1ProverComponents> SP1CoreProver<A
 
         Self { prove_shard_engine, setup_engine }
     }
+}
+
+/// Builds a shard's record from the trace data the controller sent: core shards are traced and
+/// their precompile events deferred, memory shards get their global memory events and final public
+/// values, precompile shards their deferred events. Returns the record, the deferred part of a core
+/// shard's record, and whether it is a precompile shard. The full check run before proving
+/// (`crate::fullcheck`) builds its records with it too, so it checks the records the prover
+/// proves.
+pub(crate) fn shard_record<A: ArtifactClient>(
+    program: &Arc<Program>,
+    opts: &SP1CoreOpts,
+    nonce: [u32; sp1_hypercube::air::PROOF_NONCE_NUM_WORDS],
+    deferred_digest: [u32; 8],
+    record: TraceData,
+    artifact_client: &A,
+) -> Result<(ExecutionRecord, Option<ExecutionRecord>, bool), TaskError> {
+    let common_input = ShardRecordInput { nonce, deferred_digest };
+    Ok(match record {
+        TraceData::Core(chunk_bytes) => {
+            let chunk = match TraceChunk::decode_bincode(&chunk_bytes) {
+                Some(chunk) => chunk,
+                None => bincode::deserialize(&chunk_bytes).map_err(|e| {
+                    TaskError::Fatal(anyhow::anyhow!("failed to deserialize chunk: {}", e))
+                })?,
+            };
+            tracing::debug!("tracing chunk at clk range: {}..{}", chunk.clk_start, chunk.clk_end);
+            // Here, we reserve 1/8 of the shard size for common events. In other words,
+            // we assume that no event will take up more than 1/8 of the shard's events.
+            let record = tracing::debug_span!("allocating record").in_scope(|| {
+                ExecutionRecord::new_preallocated(
+                    program.clone(),
+                    common_input.nonce,
+                    opts.global_dependencies_opt,
+                    opts.shard_size >> 3,
+                )
+            });
+            let (_, mut record, _) = trace_chunk::<SP1Field>(
+                program.clone(),
+                opts.clone(),
+                chunk,
+                common_input.nonce,
+                record,
+            )
+            .map_err(|e| TaskError::Fatal(anyhow::anyhow!("failed to trace chunk: {}", e)))?;
+
+            let deferred_record = record.defer(&opts.retained_events_presets);
+
+            (record, Some(deferred_record), false)
+        }
+        TraceData::Memory(shard) => {
+            tracing::debug!("global memory shard");
+            let record = shard.into_record(
+                program.clone(),
+                common_input.nonce,
+                opts.global_dependencies_opt,
+                common_input.deferred_digest,
+            );
+            (record, None, false)
+        }
+        TraceData::Precompile(artifacts, code) => {
+            tracing::debug!("precompile events: code {}", code);
+            let mut main_record = ExecutionRecord::new(
+                program.clone(),
+                common_input.nonce,
+                opts.global_dependencies_opt,
+            );
+
+            // [start, end)
+            let mut total_events = 0;
+            let mut indices = Vec::new();
+            for artifact_slice in artifacts.iter() {
+                let PrecompileArtifactSlice { start_idx, end_idx, .. } = artifact_slice;
+                indices.push(total_events);
+                total_events += end_idx - start_idx;
+            }
+
+            main_record.precompile_events.events.insert(code, Vec::with_capacity(total_events));
+
+            // Download all artifacts at once.
+            let mut futures = Vec::new();
+            for artifact_slice in &artifacts {
+                let PrecompileArtifactSlice { artifact, .. } = artifact_slice;
+                let client = artifact_client.clone();
+                futures.push(async move {
+                    client.download::<Vec<(SyscallEvent, PrecompileEvent)>>(artifact).await
+                });
+            }
+
+            // TODO: Better error handling here?
+            let results = futures::executor::block_on(await_scoped_vec(futures)).map_err(|e| {
+                TaskError::Fatal(anyhow::anyhow!("failed to download precompile events: {}", e))
+            })?;
+
+            for (i, events) in results.into_iter().enumerate() {
+                // TODO: unwrap
+                let events = events.unwrap();
+                let PrecompileArtifactSlice { start_idx, end_idx, .. } = artifacts[i];
+                main_record.precompile_events.events.get_mut(&code).unwrap().append(
+                    &mut events.into_iter().skip(start_idx).take(end_idx - start_idx).collect(),
+                );
+            }
+
+            // Set the precompile shard's public values to the initialized state.
+            main_record.public_values.update_initialized_state(
+                program.pc_start_abs,
+                program.enable_untrusted_programs,
+                program.trap_context,
+                program.untrusted_memory,
+            );
+
+            (main_record, None, true)
+        }
+    })
+}
+
+/// The parts of the common prover input a shard's record needs.
+struct ShardRecordInput {
+    nonce: [u32; sp1_hypercube::air::PROOF_NONCE_NUM_WORDS],
+    deferred_digest: [u32; 8],
+}
+
+/// Generates a shard record's dependencies as the core worker does: with
+/// `dependencies_in_trace`, the chips that count their lookups while writing their traces are
+/// skipped here (see `MachineAir::dependencies_in_trace`).
+pub(crate) fn shard_dependencies(
+    machine: &Machine<SP1Field, RiscvAir<SP1Field>>,
+    record: &mut ExecutionRecord,
+    dependencies_in_trace: bool,
+) {
+    let chips = dependencies_in_trace.then(|| {
+        record.dependencies_in_trace = true;
+        machine
+            .chips()
+            .iter()
+            .filter(|chip| !chip.dependencies_in_trace())
+            .map(|chip| chip.name().to_string())
+            .collect::<Vec<_>>()
+    });
+    machine.generate_dependencies(std::iter::once(record), chips.as_deref());
 }
 
 #[cfg(test)]

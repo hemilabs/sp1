@@ -3,6 +3,7 @@
 mod cpu;
 mod memory_permit;
 mod permits;
+mod self_check;
 mod shard;
 mod simple;
 mod trace;
@@ -11,6 +12,7 @@ mod zerocheck;
 pub use cpu::*;
 pub use memory_permit::*;
 pub use permits::*;
+pub use self_check::*;
 pub use shard::*;
 pub use simple::*;
 use slop_merkle_tree::BnProver;

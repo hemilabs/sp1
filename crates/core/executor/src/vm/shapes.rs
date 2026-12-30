@@ -243,6 +243,19 @@ impl<M: ExecutionMode> ShapeChecker<M> {
         *self = Self::new(self.program_len, clk, self.sharding_threshold);
     }
 
+    /// The open shard's trace area so far, with the `MAXIMUM_PADDING_AREA + MAXIMUM_CYCLE_AREA`
+    /// slack it starts with.
+    #[must_use]
+    pub fn trace_area(&self) -> u64 {
+        self.trace_area
+    }
+
+    /// The open shard's largest chip height so far.
+    #[must_use]
+    pub fn max_height(&self) -> u64 {
+        self.max_height
+    }
+
     /// Check if the shard limit has been reached.
     ///
     /// # Returns

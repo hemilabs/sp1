@@ -31,11 +31,20 @@ use crate::{
     },
     septic_digest::SepticDigest,
     AirOpenedValues, Chip, ChipEvaluation, ChipOpenedValues, ChipStatistics,
-    ConstraintSumcheckFolder, GkrProverImpl, LogUpEvaluations, Machine, MachineVerifyingKey,
-    ShardContext, ShardOpenedValues, ShardProof, UntrustedConfig,
+    ConstraintSumcheckFolder, GkrProverImpl, LogUpEvaluations, Machine, MachineRecord,
+    MachineVerifyingKey, ShardContext, ShardOpenedValues, ShardProof, UntrustedConfig,
 };
 
 use super::{TraceGenerator, Traces};
+
+/// A shard's zerocheck openings and proof.
+type ZerocheckOutput<GC> = (
+    ShardOpenedValues<<GC as IopCtx>::F, <GC as IopCtx>::EF>,
+    PartialSumcheckProof<<GC as IopCtx>::EF>,
+);
+
+/// A shard's proof, and the permit it was proven under.
+pub type ShardProofAndPermit<GC, SC> = (ShardProof<GC, PcsProof<GC, SC>>, ProverPermit);
 
 /// The PCS proof type associated to a shard context.
 pub type PcsProof<GC, SC> = <<SC as ShardContext<GC>>::Config as MultilinearPcsVerifier<GC>>::Proof;
@@ -290,6 +299,9 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>> A
                 .unwrap()
         };
 
+        // zk-miner: a shard of a cancelled proof stops before each costly phase.
+        let cancel = record.cancel_flag();
+        super::stop_if_cancelled(cancel.as_ref());
         // Generate trace.
         let trace_data = self
             .inner
@@ -324,10 +336,11 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>> A
         let prover = self.clone();
         let (shard_proof, permit) = tokio::task::spawn_blocking(move || {
             let _span = tracing::debug_span!("prove shard with data").entered();
-            prover.prove_shard_with_data(shard_data, challenger)
+            prover.prove_shard_with_data_cancellable(shard_data, challenger, cancel.as_ref())
         })
         .await
-        .unwrap();
+        // A self-check failure (or any panic) keeps its payload for the worker to classify.
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
 
         (vk, shard_proof, permit)
     }
@@ -341,6 +354,9 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>> A
     ) -> (ShardProof<GC, PcsProof<GC, SC>>, ProverPermit) {
         let mut challenger = GC::default_challenger();
         pk.vk.observe_into(&mut challenger);
+        // zk-miner: a shard of a cancelled proof stops before each costly phase.
+        let cancel = record.cancel_flag();
+        super::stop_if_cancelled(cancel.as_ref());
         // Generate the traces.
         let main_trace_data = self
             .inner
@@ -354,10 +370,11 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>> A
         let prover = self.clone();
         tokio::task::spawn_blocking(move || {
             let _span = tracing::debug_span!("prove shard with data").entered();
-            prover.prove_shard_with_data(shard_data, challenger)
+            prover.prove_shard_with_data_cancellable(shard_data, challenger, cancel.as_ref())
         })
         .await
-        .unwrap()
+        // A self-check failure (or any panic) keeps its payload for the worker to classify.
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
     }
 
     async fn preprocessed_table_heights(
@@ -645,13 +662,117 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>>
         (shard_open_values, partial_sumcheck_proof)
     }
 
+    /// The shard's LogUp-GKR proof, then (zk-miner, unless `SP1_SHARD_SELF_CHECK=0`)
+    /// the verifier's GKR check of it on a clone of the transcript taken before the proof.
+    fn prove_logup_gkr_checked(
+        &self,
+        shard_chips: &BTreeSet<Chip<GC::F, SC::Air>>,
+        pk: &ProvingKey<GC, SC, Self>,
+        traces: &Traces<GC::F, CpuBackend>,
+        public_values: &[GC::F],
+        challenger: &mut GC::Challenger,
+    ) -> super::ShardGkrProof<GC> {
+        let checking = super::self_check_enabled().then(|| challenger.clone());
+        let proof = {
+            let _span = tracing::debug_span!("logup gkr proof").entered();
+            self.inner.logup_gkr_prover.prove_logup_gkr(
+                shard_chips,
+                &pk.preprocessed_data.preprocessed_traces,
+                traces,
+                public_values.to_vec(),
+                challenger,
+            )
+        };
+        if let Some(checking) = checking {
+            super::check_shard_interactions::<GC, SC>(
+                shard_chips,
+                traces,
+                self.inner.pcs_prover.max_log_row_count,
+                &proof,
+                public_values,
+                checking,
+            );
+        }
+        proof
+    }
+
+    /// The constraint batching challenges and the shard's zerocheck proof, then (zk-miner
+    /// self-check) the verifier's zerocheck check of it on a clone of the transcript taken before
+    /// the challenges, so before the evaluation proof.
+    fn zerocheck_checked(
+        &self,
+        shard_chips: &BTreeSet<Chip<GC::F, SC::Air>>,
+        pk: &ProvingKey<GC, SC, Self>,
+        traces: Traces<GC::F, CpuBackend>,
+        logup_gkr_proof: &super::ShardGkrProof<GC>,
+        public_values: &[GC::F],
+        challenger: &mut GC::Challenger,
+    ) -> ZerocheckOutput<GC> {
+        let checking = super::self_check_enabled().then(|| challenger.clone());
+        // Get the challenge for batching constraints.
+        let batching_challenge = challenger.sample_ext_element::<GC::EF>();
+        // Get the challenge for batching the evaluations from the GKR proof.
+        let gkr_opening_batch_challenge = challenger.sample_ext_element::<GC::EF>();
+
+        #[cfg(sp1_debug_constraints)]
+        {
+            crate::debug::debug_constraints_all_chips::<GC, _>(
+                &shard_chips.iter().cloned().collect::<Vec<_>>(),
+                &pk.preprocessed_data.preprocessed_traces,
+                &traces,
+                public_values,
+            );
+        }
+
+        // Generate the zerocheck proof.
+        let (open_values, zerocheck_proof) = {
+            let _span = tracing::debug_span!("zerocheck").entered();
+            self.zerocheck(
+                shard_chips,
+                pk.preprocessed_data.preprocessed_traces.clone(),
+                traces,
+                batching_challenge,
+                gkr_opening_batch_challenge,
+                &logup_gkr_proof.logup_evaluations,
+                public_values.to_vec(),
+                challenger,
+            )
+        };
+        if let Some(checking) = checking {
+            super::check_shard_constraints::<GC, SC>(
+                shard_chips,
+                self.inner.pcs_prover.max_log_row_count,
+                super::ZerocheckClaims {
+                    opened_values: &open_values,
+                    gkr_evaluations: &logup_gkr_proof.logup_evaluations,
+                    zerocheck_proof: &zerocheck_proof,
+                },
+                public_values,
+                checking,
+                false,
+            );
+        }
+        (open_values, zerocheck_proof)
+    }
+
     /// Generate a proof for a given execution record.
     #[allow(clippy::type_complexity)]
     pub fn prove_shard_with_data(
         &self,
         data: ShardData<GC, SC, C>,
-        mut challenger: GC::Challenger,
+        challenger: GC::Challenger,
     ) -> (ShardProof<GC, PcsProof<GC, SC>>, ProverPermit) {
+        self.prove_shard_with_data_cancellable(data, challenger, None)
+    }
+
+    /// zk-miner: [`Self::prove_shard_with_data`], stopping the shard
+    /// ([`super::ShardCancelled`]) between its phases once `cancel` is set.
+    pub fn prove_shard_with_data_cancellable(
+        &self,
+        data: ShardData<GC, SC, C>,
+        mut challenger: GC::Challenger,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> ShardProofAndPermit<GC, SC> {
         let ShardData { pk, main_trace_data } = data;
         let MainTraceData { traces, public_values, shard_chips, permit } = main_trace_data;
 
@@ -693,45 +814,26 @@ impl<GC: IopCtx, SC: ShardContext<GC>, C: DefaultJaggedProver<GC, SC::Config>>
             }
         }
 
-        let logup_gkr_proof = {
-            let _span = tracing::debug_span!("logup gkr proof").entered();
-            self.inner.logup_gkr_prover.prove_logup_gkr(
-                &shard_chips,
-                &pk.preprocessed_data.preprocessed_traces,
-                &traces,
-                public_values.clone(),
-                &mut challenger,
-            )
-        };
-        // Get the challenge for batching constraints.
-        let batching_challenge = challenger.sample_ext_element::<GC::EF>();
-        // Get the challenge for batching the evaluations from the GKR proof.
-        let gkr_opening_batch_challenge = challenger.sample_ext_element::<GC::EF>();
-
-        #[cfg(sp1_debug_constraints)]
-        {
-            crate::debug::debug_constraints_all_chips::<GC, _>(
-                &shard_chips.iter().cloned().collect::<Vec<_>>(),
-                &pk.preprocessed_data.preprocessed_traces,
-                &traces,
-                &public_values,
-            );
-        }
-
-        // Generate the zerocheck proof.
-        let (shard_open_values, zerocheck_partial_sumcheck_proof) = {
-            let _span = tracing::debug_span!("zerocheck").entered();
-            self.zerocheck(
-                &shard_chips,
-                pk.preprocessed_data.preprocessed_traces.clone(),
-                traces,
-                batching_challenge,
-                gkr_opening_batch_challenge,
-                &logup_gkr_proof.logup_evaluations,
-                public_values.clone(),
-                &mut challenger,
-            )
-        };
+        // zk-miner: each phase is followed by the verifier's own check of it (see
+        // `self_check`); a shard whose check fails stops before the evaluation proof.
+        super::stop_if_cancelled(cancel);
+        let logup_gkr_proof = self.prove_logup_gkr_checked(
+            &shard_chips,
+            &pk,
+            &traces,
+            &public_values,
+            &mut challenger,
+        );
+        super::stop_if_cancelled(cancel);
+        let (shard_open_values, zerocheck_partial_sumcheck_proof) = self.zerocheck_checked(
+            &shard_chips,
+            &pk,
+            traces,
+            &logup_gkr_proof,
+            &public_values,
+            &mut challenger,
+        );
+        super::stop_if_cancelled(cancel);
 
         // Get the evaluation point for the trace polynomials.
         let evaluation_point = zerocheck_partial_sumcheck_proof.point_and_eval.0.clone();

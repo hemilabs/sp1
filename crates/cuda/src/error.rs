@@ -35,6 +35,23 @@ impl CudaClientError {
     pub fn context(&mut self, ctx: impl Into<String>) {
         self.ctx = Some(ctx.into());
     }
+
+    /// The error variant.
+    #[must_use]
+    pub const fn variant(&self) -> &CudaClientErrorVariant {
+        &self.variant
+    }
+
+    /// The server's own error text, if the server returned an internal error: for a failed
+    /// proof, the prover's whole failure text (with a typed cause, `ProofFailed`'s wire form,
+    /// which `sp1_prover::worker::ProofFailed::from_wire` reads back).
+    #[must_use]
+    pub fn server_error_payload(&self) -> Option<&str> {
+        match &self.variant {
+            CudaClientErrorVariant::ServerError(text) => Some(text),
+            _ => None,
+        }
+    }
 }
 
 #[allow(non_snake_case)]

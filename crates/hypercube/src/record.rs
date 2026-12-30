@@ -21,6 +21,13 @@ pub trait MachineRecord: Default + Sized + Send + Sync + Clone {
         false
     }
 
+    /// zk-miner: the flag that cancels the proof this record belongs to, if it has one. A shard
+    /// prover checks it between its phases and stops a cancelled shard
+    /// (`prover::ShardCancelled`).
+    fn cancel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
     /// Returns the public values of the record.
     fn public_values<F: AbstractField>(&self) -> Vec<F>;
 

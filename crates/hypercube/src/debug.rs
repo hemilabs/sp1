@@ -258,3 +258,165 @@ impl<F: Field, EF: ExtensionField<F>> AirBuilderWithPublicValues
         self.public_values
     }
 }
+
+/// zk-miner: the first real row of `main` (in row order) on which `chip`'s
+/// AIR constraints fail, with the indices of the failing constraints; `None` when every row holds.
+///
+/// The callable form of [`debug_constraints`]: it takes the row-major traces the CPU trace
+/// generator writes (no [`Mle`] round trip), returns instead of logging, and stops at the first
+/// failure. SP1 Hypercube constraints are row-local (no transition window), so a row is checked
+/// on its own; padding rows are all zeros and are not checked, as in [`debug_constraints`].
+pub fn first_failing_row<F, EF, A>(
+    chip: &Chip<F, A>,
+    preprocessed: Option<&RowMajorMatrix<F>>,
+    main: &RowMajorMatrix<F>,
+    public_values: &[F],
+) -> Option<(usize, Vec<usize>)>
+where
+    F: Field,
+    EF: ExtensionField<F>,
+    A: MachineAir<F> + for<'a> Air<DebugConstraintBuilder<'a, F, EF>>,
+{
+    let width = main.width();
+    if width == 0 {
+        return None;
+    }
+    let height = main.height();
+    let pre_width = preprocessed.map_or(0, Matrix::width);
+    (0..height).into_par_iter().find_map_first(|i| {
+        let main_local = &main.values[i * width..(i + 1) * width];
+        let pre_local: &[F] = match preprocessed {
+            Some(p) if pre_width > 0 && i < p.height() => {
+                &p.values[i * pre_width..(i + 1) * pre_width]
+            }
+            _ => &[],
+        };
+        let mut builder = DebugConstraintBuilder::<F, EF> {
+            preprocessed: RowMajorMatrixView::new_row(pre_local),
+            main: RowMajorMatrixView::new_row(main_local),
+            public_values,
+            failing_constraints: Vec::new(),
+            num_constraints_evaluated: 0,
+            phantom: std::marker::PhantomData,
+        };
+        chip.eval(&mut builder);
+        (!builder.failing_constraints.is_empty()).then_some((i, builder.failing_constraints))
+    })
+}
+
+/// zk-miner: an interaction's kind and values, or (fingerprint mode) the
+/// kind and a keyed 64-bit hash of the values.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InteractionKey<F> {
+    /// The interaction kind.
+    pub kind: crate::InteractionKind,
+    /// The keyed hash of the values (fingerprint mode), else 0.
+    pub fingerprint: u64,
+    /// The values (exact mode), else empty.
+    pub values: Box<[F]>,
+}
+
+/// zk-miner: the sends (+) minus the receives (-) of `chip`'s interactions
+/// of the given scope over the real rows of `main`, keyed by kind and values: the count
+/// [`crate::debug_interactions`] makes (no random challenges), on row-major traces, in parallel
+/// over rows. Keys whose count is zero are dropped.
+///
+/// With `fingerprint`, a key holds a keyed hash of the values instead of the values (no
+/// allocation per interaction); the caller keys the hasher with a random per-process key and
+/// recovers the values of an unbalanced fingerprint with `only`: then only the interactions
+/// whose fingerprint is `only` are counted, in exact mode.
+pub fn interaction_counts<F, A, S>(
+    chip: &Chip<F, A>,
+    preprocessed: Option<&RowMajorMatrix<F>>,
+    main: &RowMajorMatrix<F>,
+    scope: crate::air::InteractionScope,
+    fingerprint: Option<&S>,
+    only: Option<u64>,
+) -> hashbrown::HashMap<InteractionKey<F>, F>
+where
+    F: Field + std::hash::Hash + Eq,
+    A: MachineAir<F>,
+    S: std::hash::BuildHasher + Sync,
+{
+    use std::hash::{Hash, Hasher};
+    const ROWS: usize = 1024;
+    let width = main.width();
+    let interactions: Vec<_> = chip
+        .sends()
+        .iter()
+        .filter(|s| s.scope == scope)
+        .map(|i| (i, true))
+        .chain(chip.receives().iter().filter(|r| r.scope == scope).map(|i| (i, false)))
+        .collect();
+    if width == 0 || interactions.is_empty() {
+        return hashbrown::HashMap::new();
+    }
+    let pre_width = preprocessed.map_or(0, Matrix::width);
+    let height = main.height();
+    let mut counts = (0..height.div_ceil(ROWS))
+        .into_par_iter()
+        .fold(hashbrown::HashMap::<InteractionKey<F>, F>::new, |mut acc, block| {
+            for row in block * ROWS..((block + 1) * ROWS).min(height) {
+                let main_row = &main.values[row * width..(row + 1) * width];
+                let pre_row: &[F] = match preprocessed {
+                    Some(p) if pre_width > 0 && row < p.height() => {
+                        &p.values[row * pre_width..(row + 1) * pre_width]
+                    }
+                    _ => &[],
+                };
+                for (interaction, is_send) in &interactions {
+                    let m: F = interaction.multiplicity.apply(pre_row, main_row);
+                    if m.is_zero() {
+                        continue;
+                    }
+                    let key = if let Some(s) = fingerprint {
+                        let mut h = s.build_hasher();
+                        interaction.kind.hash(&mut h);
+                        for v in &interaction.values {
+                            let x: F = v.apply(pre_row, main_row);
+                            x.hash(&mut h);
+                        }
+                        let fp = h.finish();
+                        match only {
+                            Some(o) if o != fp => continue,
+                            Some(_) => InteractionKey {
+                                kind: interaction.kind,
+                                fingerprint: fp,
+                                values: interaction
+                                    .values
+                                    .iter()
+                                    .map(|v| -> F { v.apply(pre_row, main_row) })
+                                    .collect(),
+                            },
+                            None => InteractionKey {
+                                kind: interaction.kind,
+                                fingerprint: fp,
+                                values: Box::new([]),
+                            },
+                        }
+                    } else {
+                        InteractionKey {
+                            kind: interaction.kind,
+                            fingerprint: 0,
+                            values: interaction
+                                .values
+                                .iter()
+                                .map(|v| -> F { v.apply(pre_row, main_row) })
+                                .collect(),
+                        }
+                    };
+                    *acc.entry(key).or_insert(F::zero()) += if *is_send { m } else { -m };
+                }
+            }
+            acc
+        })
+        .reduce(hashbrown::HashMap::new, |mut a, b| {
+            let (mut a, b) = if a.len() >= b.len() { (a, b) } else { (b, std::mem::take(&mut a)) };
+            for (k, v) in b {
+                *a.entry(k).or_insert(F::zero()) += v;
+            }
+            a
+        });
+    counts.retain(|_, v| !v.is_zero());
+    counts
+}

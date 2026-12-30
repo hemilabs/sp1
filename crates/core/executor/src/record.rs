@@ -30,7 +30,7 @@ use crate::{
         SyscallEvent, UTypeEvent,
     },
     program::Program,
-    ByteOpcode, Instruction, RetainedEventsPreset, RiscvAirId, SplitOpts, SyscallCode,
+    ByteOpcode, Instruction, RetainedEventsPreset, RiscvAirId, SplitError, SplitOpts, SyscallCode,
 };
 
 /// A record of the execution of a program.
@@ -155,6 +155,20 @@ pub struct ExecutionRecord {
     pub exit_code: u32,
     /// Use optimized `generate_dependencies` for global chip.
     pub global_dependencies_opt: bool,
+    /// zk-miner: the cancel flag of the proof this record is proven for, if any (never
+    /// serialized). A shard prover stops the record's shard once it is set.
+    #[serde(skip)]
+    pub cancel: ProofCancel,
+}
+
+/// zk-miner: a proof's cancel flag, shared by the records of its shards.
+#[derive(Clone, Debug, Default)]
+pub struct ProofCancel(pub Option<Arc<std::sync::atomic::AtomicBool>>);
+
+impl DeepSizeOf for ProofCancel {
+    fn deep_size_of_children(&self, _context: &mut deepsize2::Context) -> usize {
+        0
+    }
 }
 
 /// How many retired records' event buffers are kept for reuse (see [`ExecutionRecord::recycle`]).
@@ -391,7 +405,10 @@ impl ExecutionRecord {
 
     /// Splits the deferred [`ExecutionRecord`] into multiple [`ExecutionRecord`]s, each which
     /// contain a "reasonable" number of deferred events.
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// # Panics
+    ///
+    /// Where [`Self::try_split`] returns an error.
     pub fn split(
         &mut self,
         done: bool,
@@ -399,11 +416,33 @@ impl ExecutionRecord {
         can_pack_global_memory: bool,
         opts: &SplitOpts,
     ) -> Vec<ExecutionRecord> {
+        self.try_split(done, last_record, can_pack_global_memory, opts)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// zk-miner: [`Self::split`], with [`SplitError::ZeroSyscallThreshold`] for a precompile code
+    /// whose split threshold is 0. Checked before anything is taken from `self`.
+    #[allow(clippy::too_many_lines)]
+    pub fn try_split(
+        &mut self,
+        done: bool,
+        last_record: &mut ExecutionRecord,
+        can_pack_global_memory: bool,
+        opts: &SplitOpts,
+    ) -> Result<Vec<ExecutionRecord>, SplitError> {
+        for (syscall_code, events) in self.precompile_events.iter() {
+            opts.syscall_threshold_for(*syscall_code, events.len())?;
+        }
+
         let mut shards = Vec::new();
 
         let precompile_events = take(&mut self.precompile_events);
 
         for (syscall_code, events) in precompile_events.into_iter() {
+            // zk-miner: a code with no events has nothing to split (its threshold may be 0).
+            if events.is_empty() {
+                continue;
+            }
             let threshold: usize = opts.syscall_threshold[syscall_code];
 
             let chunks = events.chunks_exact(threshold);
@@ -608,7 +647,7 @@ impl ExecutionRecord {
             }
         }
 
-        shards
+        Ok(shards)
     }
 
     /// Return the number of rows needed for a chip, according to the proof shape specified in the
@@ -889,6 +928,10 @@ impl MachineRecord for ExecutionRecord {
 
     fn dependencies_in_trace(&self) -> bool {
         self.dependencies_in_trace
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel.0.clone()
     }
 
     fn stats(&self) -> HashMap<String, usize> {

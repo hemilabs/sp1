@@ -13,8 +13,10 @@ pub unsafe fn keccak_permute(
     arg2: u64,
 ) -> Result<Option<u64>, Interrupt> {
     let state_ptr = arg1;
+    // zk-miner: a non-zero arg2 is refused (`ecall_handler` noted it).
     if arg2 != 0 {
-        panic!("Expected arg2 to be 0, got {arg2}");
+        ctx.refuse_unprovable(crate::minimal::unprovable::SYSCALL_ARGUMENT_NOT_ZERO);
+        return Ok(None);
     }
 
     // We are doing 2 separate checks here, since KeccakPermutePageProtRecords

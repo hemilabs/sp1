@@ -14,9 +14,10 @@ mod server;
 struct Args {
     #[clap(long)]
     version: bool,
-    /// Print what this server can do, one capability per line ([`CAPABILITIES`]), then
-    /// `commit=<sha>` when the build knew its commit, and exit. A server older than this flag
-    /// refuses it.
+    /// Print what this server can do, one capability per line ([`CAPABILITIES`]), then one
+    /// `setting=NAME=VALUE` line per proving setting its environment sets
+    /// ([`PROVING_SETTINGS`]), then `commit=<sha>` when the build knew its commit, and exit. A
+    /// server older than this flag refuses it.
     #[clap(long)]
     capabilities: bool,
 }
@@ -45,7 +46,44 @@ const METAL_CAPABILITIES: &[&str] =
 ///   on the pipe whose name ends with `SP1_GPU_SERVER_PIPE_TOKEN` on Windows
 ///   (`sp1_cuda::client::socket_path`). A client that sets one of them can tell this server from
 ///   an older one, which would listen at the default place, where that client does not look.
-const COMMON_CAPABILITIES: &[&str] = &[sp1_cuda::client::SOCKET_FROM_ENV_CAPABILITY];
+/// - `failure-cause-v1`: a failed proof's error text carries its typed cause, in the closed form
+///   `sp1_prover::worker::ProofFailed::from_wire` reads (`controller task failed (cause:
+///   <cause>/<stage>)`), and a self-check failure over device-generated traces is `ambiguous`.
+/// - `proving-settings-v1`: the `setting=` lines below list the operator settings this server's
+///   environment sets that change how a proof is cut or checked ([`PROVING_SETTINGS`]), so a
+///   caller can compare them with the settings it expects.
+const COMMON_CAPABILITIES: &[&str] = &[
+    sp1_cuda::client::SOCKET_FROM_ENV_CAPABILITY,
+    sp1_cuda::client::FAILURE_CAUSE_CAPABILITY,
+    sp1_cuda::client::PROVING_SETTINGS_CAPABILITY,
+];
+
+/// The environment variables that change the shards a proof is cut into, the device trace
+/// generation, the compress tree's shape or the checks the prover runs on its own proof:
+/// - `SP1_GPU_ELEMENT_THRESHOLD`: the element threshold (the shard size tier), when set;
+/// - `SP1_GPU_TRACEGEN`: which chips' traces are generated on the device;
+/// - `SP1_WORKER_MAX_COMPOSE_ARITY`, `SP1_WORKER_MAX_REDUCE_ARITY`: the compress tree's arity;
+/// - `SP1_WORKER_VERIFY_INTERMEDIATES`: whether intermediate proofs are verified;
+/// - `SP1_SHARD_SELF_CHECK`: the shard self-checks and the controller's fail-fast checks.
+const PROVING_SETTINGS: &[&str] = &[
+    "SP1_GPU_ELEMENT_THRESHOLD",
+    "SP1_GPU_TRACEGEN",
+    "SP1_WORKER_MAX_COMPOSE_ARITY",
+    "SP1_WORKER_MAX_REDUCE_ARITY",
+    "SP1_WORKER_VERIFY_INTERMEDIATES",
+    "SP1_SHARD_SELF_CHECK",
+];
+
+/// The `setting=NAME=VALUE` lines for the [`PROVING_SETTINGS`] `var` finds set, in that order.
+fn proving_setting_lines(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    PROVING_SETTINGS
+        .iter()
+        .filter_map(|name| {
+            var(name)
+                .map(|value| format!("{}{name}={value}", sp1_cuda::client::PROVING_SETTING_PREFIX))
+        })
+        .collect()
+}
 
 /// The lines `--capabilities` prints first, for this build; [`COMMON_CAPABILITIES`] follow, then
 /// `commit=`.
@@ -166,6 +204,9 @@ async fn serve() {
         for capability in capabilities().iter().chain(COMMON_CAPABILITIES) {
             println!("{capability}");
         }
+        for line in proving_setting_lines(|name| std::env::var(name).ok()) {
+            println!("{line}");
+        }
         if let Some(commit) = option_env!("SP1_GPU_SERVER_COMMIT") {
             println!("commit={commit}");
         }
@@ -173,6 +214,9 @@ async fn serve() {
     }
 
     tracing::info!("host allocator: {}", sp1_gpu_host_alloc::host_allocator_name());
+    for line in proving_setting_lines(|name| std::env::var(name).ok()) {
+        tracing::info!("proving {line}");
+    }
     // Metal arm (docs/metal-port/PLAN.md H3, V5): the Metal build logs whether it runs without
     // the large-block cache (`restart_without_malloc_large_cache`); CUDA, HIP and SYCL
     // never set the variable and log nothing here.
@@ -248,8 +292,28 @@ mod tests {
         assert!(METAL_CAPABILITIES.iter().all(|c| c.contains('=')));
         // Every build reads where to listen from its environment, and says so in a line of its
         // own, which no build's list repeats.
-        assert_eq!(COMMON_CAPABILITIES, ["socket-from-env"]);
+        assert_eq!(
+            COMMON_CAPABILITIES,
+            ["socket-from-env", "failure-cause-v1", "proving-settings-v1"]
+        );
         assert!(COMMON_CAPABILITIES.iter().all(|c| !caps.contains(c)));
+    }
+
+    /// The proving settings are listed as set, in their order, and only those set.
+    #[test]
+    fn proving_settings_are_listed_as_set() {
+        assert!(proving_setting_lines(|_| None).is_empty());
+        let lines = proving_setting_lines(|name| match name {
+            "SP1_SHARD_SELF_CHECK" => Some("0".into()),
+            "SP1_GPU_ELEMENT_THRESHOLD" => Some("1234".into()),
+            _ => None,
+        });
+        assert_eq!(
+            lines,
+            ["setting=SP1_GPU_ELEMENT_THRESHOLD=1234", "setting=SP1_SHARD_SELF_CHECK=0"]
+        );
+        // Each line has an `=`, so a client looking for a capability name never matches it.
+        assert!(PROVING_SETTINGS.iter().all(|n| n.starts_with("SP1_")));
     }
 
     /// PLAN V0 S3: on Metal `CUDA_VISIBLE_DEVICES` is optional and only names the socket.

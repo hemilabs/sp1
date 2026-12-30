@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use slop_futures::pipeline::Pipeline;
 use sp1_core_executor::{
     events::{MemoryInitializeFinalizeEvent, MemoryRecord, PageProtInitializeFinalizeEvent},
-    CoreVM, ExecutionError, SP1CoreOpts, SyscallCode, UnsafeMemory,
+    CoreVM, ExecutionError, ExecutionRecord, Program, SP1CoreOpts, SyscallCode, UnsafeMemory,
 };
 use sp1_core_executor_runner::MinimalExecutorRunner;
 use sp1_core_machine::{executor::ExecutionOutput, io::SP1Stdin, riscv::RiscvAir};
@@ -154,6 +154,75 @@ pub struct GlobalMemoryShard {
     pub last_finalize_page_idx: u64,
 }
 
+impl GlobalMemoryShard {
+    /// zk-miner: the shard's execution record, with the public values the core worker proves it
+    /// with: the run's final state, `deferred_digest` (the digest reconstructed from the deferred
+    /// proofs given), and the shard's address and page bounds. The full check builds the same
+    /// record from the same shard.
+    pub fn into_record(
+        self,
+        program: Arc<Program>,
+        nonce: [u32; PROOF_NONCE_NUM_WORDS],
+        global_dependencies_opt: bool,
+        deferred_digest: [u32; DIGEST_SIZE],
+    ) -> ExecutionRecord {
+        let GlobalMemoryShard {
+            final_state,
+            initialize_events,
+            finalize_events,
+            page_prot_initialize_events,
+            page_prot_finalize_events,
+            previous_init_addr,
+            previous_finalize_addr,
+            previous_init_page_idx,
+            previous_finalize_page_idx,
+            last_init_addr,
+            last_finalize_addr,
+            last_init_page_idx,
+            last_finalize_page_idx,
+        } = self;
+        let enable_untrusted_programs = program.enable_untrusted_programs;
+        let enable_trap_handler = program.trap_context.is_some() as u32;
+        let trap_context =
+            program.trap_context.map_or([0, 0, 0], |addr| [addr, addr + 8, addr + 16]);
+        let untrusted_memory = program.untrusted_memory.map_or([0, 0], |(start, end)| [start, end]);
+        let mut record = ExecutionRecord::new(program, nonce, global_dependencies_opt);
+        record.global_memory_initialize_events = initialize_events;
+        record.global_memory_finalize_events = finalize_events;
+        record.global_page_prot_initialize_events = page_prot_initialize_events;
+        record.global_page_prot_finalize_events = page_prot_finalize_events;
+
+        // Update the public values
+        record.public_values.update_finalized_state(
+            final_state.timestamp,
+            final_state.pc,
+            final_state.exit_code,
+            enable_untrusted_programs as u32,
+            enable_trap_handler,
+            trap_context,
+            untrusted_memory,
+            final_state.public_value_digest,
+            deferred_digest,
+            final_state.proof_nonce,
+        );
+        // Update previous init and finalize addresses and page indices from the oracle values
+        // received from the controller.
+        record.public_values.previous_init_addr = previous_init_addr;
+        record.public_values.previous_finalize_addr = previous_finalize_addr;
+        record.public_values.previous_init_page_idx = previous_init_page_idx;
+        record.public_values.previous_finalize_page_idx = previous_finalize_page_idx;
+
+        // Update last init and finalize addresses and page indices from the events of the shard.
+        record.public_values.last_init_addr = last_init_addr;
+        record.public_values.last_finalize_addr = last_finalize_addr;
+        record.public_values.last_init_page_idx = last_init_page_idx;
+        record.public_values.last_finalize_page_idx = last_finalize_page_idx;
+
+        record.finalize_public_values::<SP1Field>(false);
+        record
+    }
+}
+
 pub struct ProveShardInput {
     pub elf: Vec<u8>,
     pub common_input: CommonProverInput,
@@ -248,7 +317,8 @@ where
         // Initialize the touched addresses map.
         let (all_touched_addresses, all_touched_pages, global_memory_handler) =
             global_memory(self.global_memory_buffer_size);
-        let (deferred_marker_tx, precompile_handler) = precompile_channel(&program, &opts);
+        let (deferred_marker_tx, precompile_handler) = precompile_channel(&program, &opts)
+            .map_err(|e| TaskError::Execution(ExecutionError::Split(e)))?;
         // Initialize the final vm state.
         let final_vm_state = FinalVmStateLock::new();
         let (final_state_tx, final_state_rx) = oneshot::channel::<FinalVmState>();

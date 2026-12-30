@@ -107,6 +107,8 @@ impl ReportGenerator {
             exit_code: self.exit_code,
             deferred_proofs_digest: None,
             provability: crate::Provability::NotTracked,
+            shard_plans: Vec::new(),
+            provability_report: None,
         }
     }
 

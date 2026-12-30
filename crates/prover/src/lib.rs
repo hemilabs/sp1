@@ -1,5 +1,8 @@
 pub mod build;
+pub mod complete;
 mod components;
+pub mod fullcheck;
+pub mod provability;
 pub mod recursion;
 pub mod shapes;
 mod types;

@@ -19,8 +19,16 @@ pub unsafe fn edwards_decompress_syscall(
     sign: u64,
 ) -> Result<Option<u64>, Interrupt> {
     let slice_ptr = arg1;
-    assert!(slice_ptr.is_multiple_of(8), "Pointer must be 8-byte aligned.");
-    assert!(sign <= 1, "Sign bit must be 0 or 1.");
+    // zk-miner: an unaligned pointer and a sign other than 0 or 1 are refused. The chip receives
+    // the sign as a bit.
+    if !slice_ptr.is_multiple_of(8) {
+        ctx.refuse_unprovable(unprovable::SYSCALL_POINTER);
+        return Ok(None);
+    }
+    if sign > 1 {
+        ctx.refuse_unprovable(unprovable::ED_DECOMPRESS_SIGN);
+        return Ok(None);
+    }
 
     let clk = ctx.get_current_clk();
     ctx.read_slice_check(slice_ptr + (COMPRESSED_POINT_BYTES as u64), WORDS_FIELD_ELEMENT)?;
@@ -48,7 +56,12 @@ pub unsafe fn edwards_decompress_syscall(
 
     // Compute actual decompressed X
     let compressed_y = CompressedEdwardsY(compressed_edwards_y);
-    let decompressed = decompress(&compressed_y).expect("curve25519 Decompression failed");
+    // zk-miner: a y with no x on the curve is refused; the chip's trace generation needs the
+    // square root.
+    let Some(decompressed) = decompress(&compressed_y) else {
+        ctx.refuse_unprovable(unprovable::ED_DECOMPRESS_NOT_SQUARE);
+        return Ok(None);
+    };
 
     let mut decompressed_x_bytes = decompressed.x.to_bytes_le();
     decompressed_x_bytes.resize(32, 0u8);

@@ -45,9 +45,30 @@ fn store(addr: u64, words: &[u64]) -> Vec<Instruction> {
     out
 }
 
-fn program(mut instructions: Vec<Instruction>) -> Program {
+fn program(instructions: Vec<Instruction>) -> Program {
+    let mut instructions = with_commits(instructions);
     add_halt(&mut instructions);
     Program::new(instructions, 0, 0)
+}
+
+/// `instructions`, then the sixteen commits `syscall_halt` makes (zero words), skipping a word
+/// the instructions commit themselves (an `li` of t0 to a commit code, then `li` a0, index).
+fn with_commits(mut instructions: Vec<Instruction>) -> Vec<Instruction> {
+    let mut taken = Vec::new();
+    for w in instructions.windows(2) {
+        let code = w[0].op_c & 0xffff_ffff;
+        if w[0].opcode == Opcode::ADDI && w[0].op_a == X5 as u8 && w[1].op_a == X10 as u8 {
+            taken.push((code, w[1].op_c));
+        }
+    }
+    for code in [SyscallCode::COMMIT, SyscallCode::COMMIT_DEFERRED_PROOFS] {
+        for i in 0..8 {
+            if !taken.contains(&(code as u64, i)) {
+                instructions.extend(syscall(code, i, 0));
+            }
+        }
+    }
+    instructions
 }
 
 /// The portable executor's note for `instructions` (then the halt), fed `inputs`.
@@ -60,7 +81,15 @@ fn note(instructions: &[Instruction], inputs: &[Vec<u8>]) -> Option<&'static str
     for input in inputs {
         executor.with_input(input);
     }
-    while executor.try_execute_chunk().unwrap().is_some() {}
+    // A run the executor refuses with a typed error counts as its note.
+    loop {
+        match executor.try_execute_chunk() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(sp1_core_executor::ExecutionError::Unprovable(_)) => return executor.unprovable(),
+            Err(e) => panic!("{e}"),
+        }
+    }
     assert!(executor.is_done());
     executor.unprovable()
 }
@@ -182,13 +211,8 @@ async fn a_trailing_hint_zero_over_a_stored_word_does_not_prove() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exit_code_past_the_modulus_does_not_prove() {
     let p = u64::from(SP1Field::ORDER_U32);
-    check(
-        unprovable::EXIT_CODE,
-        &syscall(SyscallCode::HALT, p, 0),
-        &syscall(SyscallCode::HALT, p - 1, 0),
-        &[],
-    )
-    .await;
+    let halt = |code: u64| [with_commits(Vec::new()), syscall(SyscallCode::HALT, code, 0)].concat();
+    check(unprovable::EXIT_CODE, &halt(p), &halt(p - 1), &[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

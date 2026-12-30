@@ -15,11 +15,13 @@ pub(crate) unsafe fn fp2_addsub_syscall<P: FpOpField>(
 ) -> Result<Option<u64>, Interrupt> {
     let x_ptr = arg1;
     if !x_ptr.is_multiple_of(8) {
-        panic!("x_ptr must be 8-byte aligned");
+        ctx.refuse_unprovable(unprovable::SYSCALL_POINTER);
+        return Ok(None);
     }
     let y_ptr = arg2;
     if !y_ptr.is_multiple_of(8) {
-        panic!("y_ptr must be 8-byte aligned");
+        ctx.refuse_unprovable(unprovable::SYSCALL_POINTER);
+        return Ok(None);
     }
 
     let num_words = <P as NumWords>::WordsCurvePoint::USIZE;
@@ -49,9 +51,14 @@ pub(crate) unsafe fn fp2_addsub_syscall<P: FpOpField>(
         ctx.note_unprovable(unprovable::FIELD_OPERATION);
     }
 
+    // zk-miner: on the reduced components, as for an Fp operation (the same values for any input
+    // the AIR accepts).
+    let (ac0, ac1, bc0, bc1) = (ac0 % modulus, ac1 % modulus, bc0 % modulus, bc1 % modulus);
     let (c0, c1) = match fp_op {
-        FieldOperation::Add => ((ac0 + bc0) % modulus, (ac1 + bc1) % modulus),
-        FieldOperation::Sub => ((ac0 + modulus - bc0) % modulus, (ac1 + modulus - bc1) % modulus),
+        FieldOperation::Add => ((&ac0 + &bc0) % modulus, (&ac1 + &bc1) % modulus),
+        FieldOperation::Sub => {
+            ((&ac0 + modulus - &bc0) % modulus, (&ac1 + modulus - &bc1) % modulus)
+        }
         _ => panic!("Invalid operation"),
     };
 

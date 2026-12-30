@@ -48,6 +48,14 @@ pub struct ExecutionReport {
     /// report of one gas chunk).
     #[serde(default)]
     pub provability: Provability,
+    /// zk-miner: the shards the prover cuts at each threshold the context asked for
+    /// (`SP1ContextBuilder::plan_shards`), in that order; empty when none was asked for.
+    #[serde(default)]
+    pub shard_plans: Vec<crate::plan::TierPlan>,
+    /// zk-miner: the integrated provability check's report, when the context asked for it
+    /// (`SP1ContextBuilder::provability_check`).
+    #[serde(default)]
+    pub provability_report: Option<crate::provability::ProvabilityReport>,
 }
 
 /// zk-miner: whether an execution can be proven, as far as the executor that ran it checked.
@@ -166,6 +174,12 @@ impl AddAssign for ExecutionReport {
         self.exit_code |= rhs.exit_code;
         if rhs.deferred_proofs_digest.is_some() {
             self.deferred_proofs_digest = rhs.deferred_proofs_digest;
+        }
+        if !rhs.shard_plans.is_empty() {
+            self.shard_plans = rhs.shard_plans;
+        }
+        if rhs.provability_report.is_some() {
+            self.provability_report = rhs.provability_report;
         }
         // Once a part is unprovable, the whole run is.
         self.provability += rhs.provability;
