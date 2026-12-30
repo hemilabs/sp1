@@ -243,8 +243,8 @@ where
             (
                 public_values.initial_timestamp,
                 public_values.last_timestamp,
-                public_values.previous_init_addr,
-                public_values.previous_finalize_addr,
+                public_values.previous_init_addr(),
+                public_values.previous_finalize_addr(),
             ),
             proof,
         );
